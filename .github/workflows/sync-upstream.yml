@@ -1,0 +1,71 @@
+name: Sync upstream
+
+on:
+  schedule:
+    # Daily 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Persist credentials so the fast-forward push can use GITHUB_TOKEN.
+          persist-credentials: true
+
+      - name: Fast-forward from HolyArrs/HolyArrs
+        env:
+          UPSTREAM_REPO: https://github.com/HolyArrs/HolyArrs.git
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "${UPSTREAM_REPO}"
+          git fetch --no-tags origin "${TARGET_BRANCH}"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+
+          local_sha="$(git rev-parse "origin/${TARGET_BRANCH}")"
+          upstream_sha="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+
+          echo "origin/${TARGET_BRANCH}=${local_sha}"
+          echo "upstream/${UPSTREAM_BRANCH}=${upstream_sha}"
+
+          if [[ "${local_sha}" == "${upstream_sha}" ]]; then
+            echo "Already in sync with upstream; nothing to do."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "${local_sha}" "${upstream_sha}"; then
+            echo "Fork tip is an ancestor of upstream; hard-resetting to upstream and pushing fast-forward only."
+            git reset --hard "${upstream_sha}"
+            # No --force: push must be a fast-forward. Divergent history must fail.
+            git push origin "HEAD:${TARGET_BRANCH}"
+            echo "Synced to ${upstream_sha}."
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "${upstream_sha}" "${local_sha}"; then
+            echo "Fork is ahead of upstream (contains commits not in upstream). Leaving fork unchanged."
+            exit 0
+          fi
+
+          echo "::error::Histories have diverged; refusing to sync or force-push."
+          echo "origin/${TARGET_BRANCH}=${local_sha}"
+          echo "upstream/${UPSTREAM_BRANCH}=${upstream_sha}"
+          echo "merge-base=$(git merge-base "${local_sha}" "${upstream_sha}" || true)"
+          exit 1
