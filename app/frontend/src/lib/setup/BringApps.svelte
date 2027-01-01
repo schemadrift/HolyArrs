@@ -87,7 +87,7 @@
 				<button class="app-hit" type="button" disabled={busy} onclick={() => bring.openImport(a.kind)} data-testid="welcome-import-{a.kind}" aria-label={did ? `${a.name}, ${t('welcome.choose.imported')}${look ? `, ${t('migrate.needsALook')}` : ''}` : look ? `${a.name}, ${t('migrate.needsALook')}` : a.name}></button>
 				<span class="app-tick" class:todo={!did && !look} aria-hidden="true">{#if did}<Icon name="check" size={14} stroke={2.5} />{:else if look}<Icon name="alert" size={14} stroke={2.5} />{/if}</span>
 				<span class="app-logos">{#each a.logos as l (l)}<img class="app-logo" src={bring.appLogo(l)} alt="" width="48" height="48" />{/each}</span>
-				<span class="app-name">{a.name}{#if did && bring.fromOf[a.kind]}<span class="from-tag" data-testid="welcome-import-{a.kind}-from">{t('downloads.hl.fromApp', { app: bring.fromOf[a.kind] })}</span>{/if}{#if w}<span class="app-count" data-testid="welcome-import-{a.kind}-count">{w}{#if look} · <button class="look-btn" type="button" disabled={busy} onclick={() => bring.openImport(a.kind)} data-testid="welcome-import-{a.kind}-look">{t('migrate.needsALook')}</button>{/if}</span>{:else if look}<span class="app-count" data-testid="welcome-import-{a.kind}-look">{t('migrate.needsALook')}</span>{:else if a.kind === 'seerr' && !did}<span class="app-hint" data-testid="welcome-import-seerr-hint">{t('welcome.choose.seerrFirst')}</span>{/if}</span>
+				<span class="app-name">{a.name}{#if did && bring.fromOf[a.kind]}<span class="from-tag" data-testid="welcome-import-{a.kind}-from">{t('downloads.hl.fromApp', { app: bring.fromOf[a.kind] })}</span>{/if}{#if w}<span class="app-count" data-testid="welcome-import-{a.kind}-count">{w}{#if look}{' · '}<button class="look-btn" type="button" disabled={busy} onclick={() => bring.openImport(a.kind)} data-testid="welcome-import-{a.kind}-look">{t('migrate.needsALook')}</button>{/if}</span>{:else if look}<span class="app-count" data-testid="welcome-import-{a.kind}-look">{t('migrate.needsALook')}</span>{:else if a.kind === 'seerr' && !did}<span class="app-hint" data-testid="welcome-import-seerr-hint">{t('welcome.choose.seerrFirst')}</span>{/if}</span>
 				{#if did}{@render rowActs(a.kind, k, a.name, w)}{/if}
 			</div>
 		{/each}
@@ -96,12 +96,12 @@
 	<!-- Sources and Downloads: one row per app in the same look; a ticked row says where an import brought it from. -->
 	<div class="apps" class:tiles={view === 'tiles'} role="group" data-testid="tool-rows">
 		{#each rows as r (r.key)}
-			<div class="app" class:on={r.done}>
-				<button class="app-hit" type="button" disabled={busy} onclick={r.open} data-testid="tool-{r.key}" aria-label={r.done ? `${r.name}, ${t('welcome.choose.imported')}` : r.name}></button>
-				<span class="app-tick" class:todo={!r.done} aria-hidden="true">{#if r.done}<Icon name="check" size={14} stroke={2.5} />{/if}</span>
+			<div class="app" class:on={r.done} class:look={r.look}>
+				<button class="app-hit" type="button" disabled={busy} onclick={r.open} data-testid="tool-{r.key}" aria-label={r.done ? `${r.name}, ${t('welcome.choose.imported')}` : r.look ? `${r.name}, ${t('settings.downloaders.state.paused')}` : r.name}></button>
+				<span class="app-tick" class:todo={!r.done && !r.look} aria-hidden="true">{#if r.done}<Icon name="check" size={14} stroke={2.5} />{:else if r.look}<Icon name="alert" size={14} stroke={2.5} />{/if}</span>
 				<span class="app-logos">{#if r.logo}<img class="app-logo" src={r.logo} alt="" width="48" height="48" />{:else}<span class="app-logo icon"><Icon name={r.icon ?? 'search'} size={26} /></span>{/if}</span>
-				<span class="app-name">{r.name}{#each r.from as f (f)}<span class="from-tag" data-testid="tool-{r.key}-from">{t('downloads.hl.fromApp', { app: f })}</span>{/each}{#if r.done && r.line}<span class="app-count">{r.line}</span>{/if}</span>
-				{#if r.done && r.manage && r.another}
+				<span class="app-name">{r.name}{#each r.from as f (f)}<span class="from-tag" data-testid="tool-{r.key}-from">{t('downloads.hl.fromApp', { app: f })}</span>{/each}{#if (r.done || r.look) && r.line}<span class="app-count">{r.line}</span>{/if}</span>
+				{#if (r.done || r.look) && r.manage && r.another}
 					<span class="acts pills">
 						<button class="pb" type="button" disabled={busy} onclick={r.manage} data-testid="tool-{r.key}-manage">{t('welcome.choose.manage')}</button>
 						<button class="pb" type="button" disabled={busy} onclick={r.another} data-testid="tool-{r.key}-another">{t('welcome.addAnother')}</button>
@@ -143,12 +143,12 @@
 	.manage-title:focus { outline: none; }
 	.manage-title { margin: 0; font: 600 18px/1.3 var(--font-ui); color: var(--ink, var(--text)); }
 	.copies { flex: 0 1 auto; min-height: 0; overflow-y: auto; display: grid; align-content: start; gap: 8px; margin: 0; padding: 0; list-style: none; }
-	.copy { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-radius: 14px; border: 1px solid var(--g-line, var(--line)); background: var(--g-bg, transparent); }
+	.copy { display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-radius: calc(14px * var(--radius-scale, 1)); border: 1px solid var(--g-line, var(--line)); background: var(--g-bg, transparent); }
 	.copy-words { flex: 1 1 auto; min-width: 0; display: grid; gap: 2px; }
 	.copy-addr { font: 600 15px/1.3 var(--font-ui); color: var(--ink, var(--text)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.copy .app-count { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	@media (max-width: 520px) { .copy { flex-wrap: wrap; } .copy-words { flex-basis: 100%; } }
-	.from-tag { display: inline-flex; align-items: center; margin-inline-start: 8px; padding: 1px 8px; border-radius: 999px; vertical-align: middle; font: 600 12px/1.4 var(--font-ui); color: rgb(var(--ink-rgb, 255 255 255) / 0.85); background: rgb(var(--ink-rgb, 255 255 255) / 0.12); }
+	.from-tag { display: inline-flex; align-items: center; margin-inline-start: 8px; vertical-align: middle; color: rgb(var(--ink-rgb, 255 255 255) / 0.85); background: rgb(var(--ink-rgb, 255 255 255) / 0.12); height: var(--tag-h); padding: var(--tag-pad); border-radius: var(--tag-r); font: var(--tag-font); }
 	.app-count { overflow-wrap: anywhere; display: block; margin-top: 2px; font: 400 13px/1.3 var(--font-ui); color: rgb(var(--ink-rgb, 255 255 255) / 0.72); }
 	@media (max-width: 1099px) { :global(.card.bring) .app-name { text-align: start; } }
 	@media (max-width: 520px) {
@@ -174,8 +174,8 @@
 	.app.look .app-tick { background: rgb(255 159 10); color: #1c1c1e; }
 	.app.look .app-count, .look-btn { color: rgb(255 179 64); font: 500 15px/1.3 var(--font-ui); }
 	.look-btn { position: relative; z-index: 2; padding: 0; border: 0; background: none; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
-	.look-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 4px; }
-	:global(.light) .app.look .app-count, :global(.light) .look-btn { color: rgb(180 83 9); }
+	.look-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: calc(4px * var(--radius-scale, 1)); }
+	:global(.light) .app.look .app-count, :global(.light) .look-btn { color: var(--wait-text); }
 	.app-hint { display: block; margin-top: 2px; font: 400 13px/1.3 var(--font-ui); color: rgb(var(--ink-rgb, 255 255 255) / 0.72); overflow-wrap: anywhere; }
 	/* One size for the line under the name in every state; the state shows in its colour only. */
 	.app-count, .app-hint, .app.look .app-count { font: 400 15px/1.3 var(--font-ui); }
@@ -192,7 +192,7 @@
 	}
 	/* Choose: two big cards side by side, words on top, art filling the rest. */
 	:global(.sheet > .card.choose) > .pick { margin: 0 !important; }
-	.pick { position: relative; display: flex; flex-direction: column; min-height: 320px; padding: 0; overflow: hidden; border-radius: 28px; border: 1px solid var(--g-line, var(--line)); background: var(--g-bg, var(--surface-2)); color: var(--ink, var(--text)); text-align: start; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
+	.pick { position: relative; display: flex; flex-direction: column; min-height: 320px; padding: 0; overflow: hidden; border-radius: calc(28px * var(--radius-scale, 1)); border: 1px solid var(--g-line, var(--line)); background: var(--g-bg, var(--surface-2)); color: var(--ink, var(--text)); text-align: start; cursor: pointer; transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out); }
 	.pick-words { position: relative; z-index: 1; display: grid; gap: 6px; padding: 26px 28px 8px; }
 	.pick-title { font: 700 clamp(24px, 3vh, 32px) / 1.15 var(--font-display, var(--font-ui)); letter-spacing: -0.01em; overflow-wrap: anywhere; }
 	.pick-desc { font: 400 16px/1.35 var(--font-ui); color: rgb(var(--ink-rgb, 255 255 255) / 0.72); text-wrap: pretty; }
@@ -204,12 +204,12 @@
 	@media (min-width: 1100px) {
 		/* Bring my apps: the nine apps fill the card, three by three. */
 		:global(.sheet.glass > .card.bring) > .apps { flex: 1 1 auto; min-height: 0; margin: 0 !important; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: 16px; }
-		:global(.card.bring) .app { min-height: 0; gap: 18px; font-size: 20px; border-radius: 22px; }
+		:global(.card.bring) .app { min-height: 0; gap: 18px; font-size: 20px; border-radius: calc(22px * var(--radius-scale, 1)); }
 		:global(.card.bring) .app-logo { width: 64px; height: 64px; }
 		.pick { min-height: 0; }
 	}
 	@media (max-width: 640px) {
-		.pick { min-height: 210px; border-radius: 22px; }
+		.pick { min-height: 210px; border-radius: calc(22px * var(--radius-scale, 1)); }
 		.pick-words { padding: 18px 20px 4px; }
 		.pick-title { font-size: 22px; }
 		.pick-desc { font-size: 15px; }
@@ -225,15 +225,19 @@
 		:global(.sheet.glass > .card.bring) > .apps { grid-template-columns: 1fr; gap: 10px; }
 		:global(.card.bring) .app { flex-wrap: nowrap; padding: 0 28px; gap: 24px; font-size: 20px; }
 		:global(.card.bring) .app-logo { width: 56px; height: 56px; }
+		/* Import, in a short window: the rows get smaller together, like the media servers'. Past that the list scrolls, so no row ever lies over Continue; it keeps room for one whole row. The 4 px keep the last row's focus ring whole. */
+		:global(.sheet.glass > .card.bring) > .apps[data-testid='welcome-import'] { min-height: 96px; overflow-y: auto; gap: clamp(4px, 1.1vh, 10px); margin-bottom: -4px !important; padding-bottom: 4px; }
+		:global(.card.bring) .apps[data-testid='welcome-import'] .app { min-height: 44px; font-size: clamp(16px, 2.3vh, 20px); }
+		:global(.card.bring) .apps[data-testid='welcome-import'] .app-logo { width: clamp(28px, 10vh - 36px, 56px); height: clamp(28px, 10vh - 36px, 56px); }
 	}
 	.acts button { min-height: 40px; }
 	.acts button:disabled, .pb:disabled { opacity: 0.5; cursor: not-allowed; }
 	@media (hover: hover) { .pb:hover:not(:disabled) { background: rgb(var(--ink-rgb, 255 255 255) / 0.12); } }
 	.pills { display: flex; gap: 6px; }
 	/* Sources and Downloads rows: the Parts row height, never stretched to fill the card (two apps stay two short rows). */
-	:global(.card.bring) > .apps[data-testid='tool-rows']:not(.tiles), :global(.sheet.glass > .card.bring) > .apps[data-testid='tool-rows']:not(.tiles) { flex: 0 0 auto; grid-auto-rows: 82px; align-content: start; }
+	:global(.card.bring) > .apps[data-testid='tool-rows']:not(.tiles), :global(.sheet.glass > .card.bring) > .apps[data-testid='tool-rows']:not(.tiles) { flex: 0 0 auto; grid-auto-rows: minmax(82px, auto); align-content: start; }
 	/* Manage and Add another: one fixed look on every step (Parts, Sources, Downloads), whatever size the row's own text is. */
-	.pills .pb, :global(.card.bring) .pills .pb { min-height: 40px; height: 40px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--g-line-hover, var(--line-strong)); background: none; color: var(--ink, var(--text)); font: 600 14px/1 var(--font-ui); letter-spacing: 0; white-space: nowrap; }
+	.pills .pb, :global(.card.bring) .pills .pb { min-height: 40px; height: 40px; padding: 0 16px; border-radius: var(--r-btn); border: 1px solid var(--g-line-hover, var(--line-strong)); background: none; color: var(--ink, var(--text)); font: 600 14px/1 var(--font-ui); letter-spacing: 0; white-space: nowrap; }
 	/* Tiles (Sources): the apps side by side like the media servers, logo and name centred, tick in the corner. */
 	:global(.card.bring) .apps.tiles, :global(.sheet.glass > .card.bring) > .apps.tiles { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); grid-auto-rows: auto; align-content: start; gap: 16px; }
 	:global(.card.bring) .apps.tiles .app { flex-direction: column; flex-wrap: nowrap; align-items: center; justify-content: center; min-height: 200px; padding: 20px 16px; gap: 10px; text-align: center; }

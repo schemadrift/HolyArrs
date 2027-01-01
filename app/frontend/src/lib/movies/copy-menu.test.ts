@@ -17,6 +17,9 @@ describe('movie copy menu', () => {
 	it('keeps removing a second Version, with or without a file', () => {
 		expect(copyActions({ main: false }, { Protected: false })).toEqual(['edition', 'protect', 'keepAdd', 'deleteFile', 'remove']);
 		expect(copyActions({ main: false }, undefined)).toEqual(['relink', 'remove']);
+		// Main goes, with a missing file or none, exactly when the server names the Version that takes over.
+		expect(copyActions({ main: true, hands_main_to: 2 }, { State: 'missing', Origin: 'imported' })).toEqual(['edition', 'protect', 'keepAdd', 'relink', 'remove']);
+		expect(copyActions({ main: true, hands_main_to: 2 }, undefined)).toEqual(['relink', 'remove']);
 		expect(copyActions({ main: true }, { State: 'missing', Origin: 'imported' })).toEqual(['edition', 'protect', 'keepAdd', 'relink']);
 	});
 

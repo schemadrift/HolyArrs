@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -33,6 +34,9 @@ var (
 	ErrBadDelay        = errors.New("gate_delay_days must be between 0 and 365")
 	ErrNoMetadataIDs   = errors.New("the movie has no TMDB id")
 	ErrUnknownWhyAdded = errors.New("unknown why_added")
+	ErrBadCustomName   = errors.New("custom_name must be at most 200 characters without control characters, for a movie or show")
+	ErrBadSeasonWords  = errors.New("a season takes up to 3 search names of up to 6 words each, and none may be just a number like Season 2, the show's own name or another season's name, unless the later season starts at a later number")
+	ErrBadSearchWords  = errors.New("search_words must be at most 3 entries of 3 to 120 characters, for a movie or show")
 )
 
 // AlreadyAddedError says the movie is already in the Library.
@@ -66,10 +70,15 @@ type AddOptions struct {
 	Aliases []string `json:"-"`
 	// MoreVersions are extra wanted copies (for example 4K) next to the main one.
 	MoreVersions []VersionInput `json:"more_versions"`
+	// Copies replaces the Movies and TV defaults when MoreVersions is nil.
+	Copies *Copies `json:"-"`
 	// Tags go onto the movie next to its Library folder's tags for new titles.
 	Tags []string `json:"tags"`
 	// MainFourK adds the main copy as the 4K copy, labelled 4K (a 4K ask).
 	MainFourK bool `json:"-"`
+	// UpgradeOverServer adds a movie a media server holds to get a better
+	// copy: only a Release better than the server's is taken.
+	UpgradeOverServer bool `json:"upgrade_over_server"`
 	// MainLine marks the main copy as the copy of a request line kept as
 	// its own copy, labelled MainLabel (when set).
 	MainLine  string `json:"-"`
@@ -91,7 +100,14 @@ type Adoption struct {
 	File         string // relative to the Library folder; "" when there is none
 	Size         int64
 	MediaInfo    map[string]any
+	// Split says why the movie waits in Review without a File: the videos
+	// there are its Parts.
+	Split string
+	Parts []AdoptVideo
 }
+
+// errAdoptMoved says a tidy, an undo or a person moved the file after the scan.
+var errAdoptMoved = errors.New("this file moved since the scan; scan again to see where it is now")
 
 // GateDefaults are the Release gate settings for new movies.
 type GateDefaults struct {
@@ -163,11 +179,68 @@ func TitleByTMDB(ctx context.Context, db database.Querier, tmdbID string) (int64
 	return id, err
 }
 
+// TitleByIMDB finds a movie Title by IMDb id; 0 when there is none.
+func TitleByIMDB(ctx context.Context, db database.Querier, imdbID string) (int64, error) {
+	var id int64
+	err := db.QueryRowContext(ctx, "SELECT id FROM titles WHERE kind = 'movie' AND state != 'removed' AND json_extract(source_ids, '$.imdb') = ?", imdbID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // OnNeverAdd reports whether a TMDB id is on the Never-add list.
 func OnNeverAdd(ctx context.Context, db database.Querier, tmdbID string) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx, "SELECT count(*) FROM never_add WHERE kind = 'movie' AND json_extract(source_ids, '$.tmdb') = ?", tmdbID).Scan(&n)
 	return n > 0, err
+}
+
+func removedTitleByIDSQL(idKind string) string {
+	// The JSON path is written out so SQLite uses the titles_<id> index.
+	return "SELECT id FROM titles WHERE kind = ? AND state = 'removed' AND json_extract(source_ids, '$." + idKind + "') = ? LIMIT 1"
+}
+
+// RemovedTitleByID reports whether a removed title of kind already has the
+// given external ID.
+func RemovedTitleByID(ctx context.Context, db database.Querier, kind, idKind, idValue string) (bool, error) {
+	if idValue == "" {
+		return false, nil
+	}
+	switch idKind {
+	case "tmdb", "tvdb", "tvmaze", "imdb":
+	default:
+		return false, nil
+	}
+	var id int64
+	err := db.QueryRowContext(ctx, removedTitleByIDSQL(idKind), kind, idValue).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// listForAdd is ListFolders, replaced in tests.
+var listForAdd = ListFolders
+
+// refuseMovie is the error for a movie that is already in the Library or on
+// the Never-add list. An add asks it before listing the folder, so a refusal
+// never waits for the disk, and again inside the write.
+func refuseMovie(ctx context.Context, db database.Querier, tmdbID string) error {
+	if id, err := TitleByTMDB(ctx, db, tmdbID); err != nil {
+		return err
+	} else if id != 0 {
+		return &AlreadyAddedError{TitleID: id}
+	}
+	if on, err := OnNeverAdd(ctx, db, tmdbID); err != nil {
+		return err
+	} else if on {
+		return ErrNeverAdd
+	}
+	return nil
 }
 
 // AddMovie adds a looked-up movie as a Title with its single Item, a main
@@ -209,20 +282,60 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 
 	// Pick the Library folder and check it on disk before taking the writer.
 	db := s.Read()
-	lf, hands, err := TitleFolder(ctx, s, opt.LibraryFolderID, "movie", by)
+	lf, hands, turn, err := TitleFolder(ctx, s, opt.LibraryFolderID, "movie", opt.PickRulesID, downloadPaths, opt.WhyAdded != "by_hand", by)
 	if err != nil {
 		return 0, err
 	}
+	defer DropTurn(turn)
 	if h := CheckUse(lf, downloadPaths); !hands && !h.Usable() {
 		return 0, &FolderError{Health: h}
 	}
 
+	ns, err := mediafiles.ReadNaming(ctx, db)
+	if err != nil {
+		return 0, err
+	}
+	if opt.Adopt != nil && opt.Adopt.File != "" {
+		opt.Adopt.MediaInfo = importer.InspectFacts(filepath.Join(lf.Path, filepath.FromSlash(opt.Adopt.File)), m.OriginalLanguage)
+		if edition := importer.FileEdition(opt.Adopt.File); edition != "" {
+			opt.Adopt.MediaInfo["edition"], opt.Adopt.MediaInfo["edition_source"] = edition, "name"
+		}
+	}
+	// A nil list takes the server's default copies; an empty one is the
+	// caller's own choice of none.
+	if opt.MoreVersions == nil {
+		c := opt.Copies
+		if c == nil {
+			d, err := DefaultCopies(ctx, db, "movie")
+			if err != nil {
+				return 0, err
+			}
+			c = &d
+		}
+		main := opt.PickRulesID
+		if main == 0 && lf.DefaultPickRules != nil {
+			main = *lf.DefaultPickRules
+		}
+		// A found file in 4K is the 4K copy: the other one is added.
+		found := opt.Adopt != nil && opt.Adopt.MediaInfo["resolution"] == "2160p"
+		mv, fourK, ok, err := SecondCopy(ctx, db, "movie", *c, main, opt.MainFourK || found, opt.MainLabel)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			opt.MainFourK, opt.MoreVersions = fourK, []VersionInput{mv}
+		}
+	}
 	if len(opt.MoreVersions) > 5 {
 		return 0, ErrTooManyVersions
 	}
-	for _, mv := range opt.MoreVersions {
+	for i, mv := range opt.MoreVersions {
 		if _, err := CleanLabel(mv.Label); err != nil {
 			return 0, err
+		}
+		if mv.LibraryFolderID == 0 {
+			mv.LibraryFolderID = RulesFolder(ctx, db, mv.PickRulesID, "movie")
+			opt.MoreVersions[i] = mv
 		}
 		if mv.LibraryFolderID != 0 && mv.LibraryFolderID != lf.ID {
 			if _, err := CheckVersionFolder(ctx, db, mv.LibraryFolderID, "movie", downloadPaths); err != nil {
@@ -231,16 +344,6 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 		}
 	}
 
-	ns, err := mediafiles.ReadNaming(ctx, db)
-	if err != nil {
-		return 0, err
-	}
-	if opt.Adopt != nil && opt.Adopt.File != "" {
-		opt.Adopt.MediaInfo = importer.InspectFacts(filepath.Join(lf.Path, filepath.FromSlash(opt.Adopt.File)))
-		if edition := importer.ParsedEdition(path.Base(opt.Adopt.File)); edition != "" {
-			opt.Adopt.MediaInfo["edition"], opt.Adopt.MediaInfo["edition_source"] = edition, "name"
-		}
-	}
 	ds := Dates{Cinema: m.CinemaDate, Digital: m.DigitalDate, Physical: m.PhysicalDate}
 	driver, opens := Gate(gate, delay, ds)
 	aliases := append([]string{}, opt.Aliases...)
@@ -248,10 +351,28 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 	if GateOpen(driver, opens, now) {
 		state = mediafiles.SlotWanted
 	}
-	unlock := s.LockFiles()
-	defer unlock()
-	var titleID int64
+	// Listing the Library folder can be slow, so it is done before taking the
+	// file lock and the writer: imports and other adds go on meanwhile. Which
+	// folders are taken is still checked inside the write.
 	fold := FoldsCase(lf.Path)
+	var onDisk FolderList
+	if opt.Adopt == nil && !lf.Flat {
+		if err := refuseMovie(ctx, db, tmdbID); err != nil {
+			return 0, err
+		}
+		onDisk = listForAdd(lf.Path, mediafiles.MovieFolder(ns, mediafiles.NameFacts{Title: m.Name, Year: max(m.Year, 0), TMDB: tmdbID, IMDB: m.IDs["imdb"], Genre: firstGenre(m.Genres)}))
+	}
+	unlock, err := s.LockFilesCtx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	if opt.Adopt != nil && opt.Adopt.File != "" {
+		if _, err := os.Lstat(filepath.Join(lf.Path, filepath.FromSlash(opt.Adopt.File))); errors.Is(err, os.ErrNotExist) {
+			return 0, errAdoptMoved
+		}
+	}
+	var titleID int64
 	err = s.Write(ctx, func(tx *sql.Tx) error {
 		if opt.Adopt != nil && opt.Adopt.SharedFolder {
 			owners, err := mediafiles.AdoptedFileOwners(ctx, tx, lf.ID, fold, opt.Adopt.File)
@@ -268,15 +389,8 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 				return err
 			}
 		}
-		if id, err := TitleByTMDB(ctx, tx, tmdbID); err != nil {
+		if err := refuseMovie(ctx, tx, tmdbID); err != nil {
 			return err
-		} else if id != 0 {
-			return &AlreadyAddedError{TitleID: id}
-		}
-		if on, err := OnNeverAdd(ctx, tx, tmdbID); err != nil {
-			return err
-		} else if on {
-			return ErrNeverAdd
 		}
 		prID := opt.PickRulesID
 		if prID == 0 && lf.DefaultPickRules != nil {
@@ -299,6 +413,11 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 		if _, err := database.Insert(tx, "titles", t, by); err != nil {
 			return err
 		}
+		if opt.UpgradeOverServer {
+			if err := mediafiles.SetUpgradeOverServer(tx, t.ID); err != nil {
+				return err
+			}
+		}
 		if err := syncMovieCollection(ctx, tx, t.ID, m); err != nil {
 			return err
 		}
@@ -314,27 +433,16 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 		if t.Year != nil {
 			year = *t.Year
 		}
-		folderName := mediafiles.MovieFolder(ns, mediafiles.NameFacts{Title: t.Name, Year: year, TMDB: t.SourceIDs["tmdb"], IMDB: t.SourceIDs["imdb"], Genre: firstGenre(t.Genres)})
+		folderName := "" // a flat Library folder: the movie is a file directly in it
 		if opt.Adopt != nil {
 			folderName = opt.Adopt.FolderName
-		} else if lf.Flat {
-			// A flat Library folder: the movie is a file directly in it.
-			folderName = ""
-		} else {
+		} else if !lf.Flat {
 			// Reuse a folder already there under a slightly different name
 			// (case, accents, dots), like shows do, so no second folder is made.
-			fold := FoldsCase(lf.Path)
-			taken := map[string]bool{}
-			if rows, err := tx.QueryContext(ctx, "SELECT folder_name FROM versions WHERE library_folder_id = ?", lf.ID); err == nil {
-				for rows.Next() {
-					var n string
-					if rows.Scan(&n) == nil {
-						taken[FolderKey(n, fold)] = true
-					}
-				}
-				rows.Close()
+			var err error
+			if folderName, err = onDisk.FindForAdd(ctx, tx, lf.ID, t, year, MainLabelFor(opt.MainFourK, opt.MainLabel), opt.MainFourK); err != nil {
+				return err
 			}
-			folderName = FindFolder(lf.Path, folderName, TitleFacts(t, year), func(d string) bool { return taken[FolderKey(d, fold)] })
 		}
 		v := &mediafiles.Version{TitleID: t.ID, Label: MainLabelFor(opt.MainFourK, opt.MainLabel), PickRulesID: prID, LibraryFolderID: lf.ID,
 			FolderName: folderName, KeepUpToDate: keep, IsMain: true, FourK: opt.MainFourK, AskLine: opt.MainLine, AudioLanguages: NewTitleAudio(&lf, opt.Adopt != nil)}
@@ -359,6 +467,11 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 				return err
 			}
 		}
+		if opt.Adopt != nil && opt.Adopt.Split != "" {
+			if err := mediafiles.MoveSlotTx(tx, sl.ID, mediafiles.SlotNeedsADecision, opt.Adopt.Split, by); err != nil {
+				return err
+			}
+		}
 		for _, mv := range opt.MoreVersions {
 			if _, err := AddVersionTx(ctx, tx, *t, mv, now, by); err != nil {
 				return err
@@ -367,12 +480,20 @@ func AddMovie(ctx context.Context, s *database.Store, m metadata.Movie, opt AddO
 		titleID = t.ID
 		return nil
 	})
+	if err == nil {
+		KeepTurn(ctx, s, turn)
+	}
 	return titleID, err
 }
 
 // applyMovie copies looked-up details onto a Title (not its gate choice).
 func applyMovie(t *mediafiles.Title, m metadata.Movie, now time.Time) {
-	t.Name, t.SortName = m.Name, SortName(m.Name)
+	// The source's name is always kept; the shown name follows it unless
+	// the user gave their own title.
+	t.ProviderName = m.Name
+	if t.CustomName == nil || *t.CustomName == "" {
+		t.Name, t.SortName = m.Name, SortName(m.Name)
+	}
 	ids := map[string]string{}
 	for k, v := range t.SourceIDs {
 		ids[k] = v
@@ -395,7 +516,8 @@ func applyMovie(t *mediafiles.Title, m metadata.Movie, now time.Time) {
 		t.OriginalLanguage = &l
 	}
 	t.CinemaDate, t.DigitalDate, t.PhysicalDate = m.CinemaDate, m.DigitalDate, m.PhysicalDate
-	t.Aliases = MergeAliases(t.Aliases, m.Name, m.OtherNames)
+	t.Aliases = MergeAliases(t.ProviderAliases(), m.Name, m.OtherNames)
+	t.KeepSearchWords()
 	t.Status = titleStatus(Stage(DatesOf(*t), now))
 	ApplyDetails(t, m.Backdrop, m.Logo, m.Genres, m.Rating, m.People, m.Runtime, m.Score, m.Votes)
 	t.Directors, t.Studio = append([]string{}, m.Directors...), m.Studio
@@ -461,7 +583,11 @@ func adoptFile(ctx context.Context, tx *sql.Tx, a Adoption, t mediafiles.Title, 
 	if err := database.Get(ctx, tx, "pick_rules", pickRulesID, &pr); err != nil {
 		return err
 	}
-	ge := mediafiles.OwnedReachesGoodEnoughFor(release, a.MediaInfo, t, pr.Body)
+	var v mediafiles.Version
+	if err := database.Get(ctx, tx, "versions", versionID, &v); err != nil {
+		return err
+	}
+	ge := mediafiles.OwnedFileReachesGoodEnough(*f, release, v, t, pr.Body)
 	if _, err := tx.Exec("UPDATE slots SET file_id = ?, good_enough = ? WHERE id = ?", fileID, ge, slotID); err != nil {
 		return err
 	}

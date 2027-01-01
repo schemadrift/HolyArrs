@@ -1,19 +1,19 @@
 <script lang="ts">
 	import { ask as askSure } from '#lib/ui/ask.svelte.ts';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
-	import { serverWords } from '#lib/core/i18n/server-words.ts';
 	// Choices for a download that needs a decision: one reason, one primary fix, the rest under More, and the plan behind Why. A season pack or album gets the same shape for the whole pack.
 	import Button from '#lib/ui/Button.svelte';
 	import Menu, { type MenuItem } from '#lib/ui/Menu.svelte';
 	import { decisionName, groupDecisions, manyWords, whyWords, type DecisionGroup } from './downloaders.ts';
-	import { importAgainBeside, retryMinutes, decisionFix, packImportAgain, noMatchKind, reasonKind, reasonWords, refusedLine, type Fix } from './decision-fix.ts';
+	import { againLabel, importAgainBeside, retryMinutes, decisionFix, packImportAgain, reasonKind, reasonWords, type Fix } from './decision-fix.ts';
+	import { packWaits, reasonLine } from './decision-reason.ts';
 	import { refreshDecisions } from './decisions.svelte.ts';
-	import { editionDecisionBody } from '../mediafiles/index.ts';
-	import { to } from '../core/paths.ts';
+	import { editionDecisionBody, readTags } from '../mediafiles/index.ts';
+		import { to } from '../core/paths.ts';
 	import { api, message } from '../core/api.ts';
 	import { toasts } from '../core/toasts.svelte.ts';
-	import { ago } from '../core/format.ts';
-	import { type Decision } from '../core/types.ts';
+	import { ago, bytes } from '../core/format.ts';
+	import { type Decision, type DecisionCopy } from '../core/types.ts';
 	import { session } from '../core/session.svelte.ts';
 	import { plainReason } from '../core/plain.ts';
 
@@ -22,6 +22,18 @@
 	let { items, ondone, onsearch, compact = false }: { items: Decision[]; ondone?: () => void; onsearch?: (slotID: number) => void; compact?: boolean } = $props();
 	const groups = $derived(groupDecisions(items));
 	const admin = $derived(session.can('settings'));
+	// What is on disk beside what arrived, each as one line of facts.
+	const sides = (d: Decision) => [['downloads.dp.onDisk', d.copy], ['downloads.dp.incoming', d.incoming]] as const;
+	const facts = (x: DecisionCopy) =>
+		[
+			x.size ? bytes(x.size) : '',
+			...readTags(x),
+			...(x.read?.edition ?? []),
+			x.runtime ? t('mediafiles.releaseSheet.minutes', { n: x.runtime }) : '',
+			x.read?.group ? `-${x.read.group}` : ''
+		]
+			.filter(Boolean)
+			.join(' · ');
 
 	type Action = 'search' | 'turn_down' | 'stop';
 	let busy = $state('');
@@ -62,14 +74,34 @@
 		}
 	}
 
-	// Import this file: the person says the download's one video is this movie. A movie with a file swaps it; the old one goes to Recently deleted.
+	// Import this file: the person says the download's one video is this movie. A movie with a file swaps it; the old one goes to Recently deleted, or is deleted for good when Delete files at once is on.
 	async function importFile(d: Decision, key: string) {
-		const ask = d.has_copy ? 'downloads.dp.askImportReplace' : 'downloads.dp.askImport';
+		const atOnce = d.has_copy && (await api.get<{ delete_at_once: boolean }>('/settings/files').then((r) => r.delete_at_once, () => false));
+		const ask = d.has_copy ? (atOnce ? 'downloads.dp.askImportReplaceForGood' : 'downloads.dp.askImportReplace') : 'downloads.dp.askImport';
 		if (!(await askSure(t(ask, { file: d.import_file ?? '', name: decisionName(d) }), { yes: t('ui.ask.import') }))) return;
 		busy = key;
 		try {
 			await api.post(`/needs-decision/${d.slot_id}/decide`, { action: 'import', replace: d.has_copy });
 			toasts.push(t('downloads.dp.imported', { name: decisionName(d) }), 'ok');
+			await refreshDecisions();
+			ondone?.();
+		} catch (e) {
+			toasts.push(t('downloads.dp.importFailed'), 'fail', { body: reasonWords(plainReason(message(e)).text) });
+			await refreshDecisions();
+		} finally {
+			busy = '';
+		}
+	}
+
+	// Replace it: the file HolyArrs did not place goes to Recently deleted and the download takes its place; it comes back if the import fails.
+	// Keep the one there: a rescan links that file to the movie or episode, and nothing on disk changes.
+	async function inTheWay(d: Decision, key: string, action: 'replace_in_the_way' | 'keep_in_the_way') {
+		const replace = action === 'replace_in_the_way';
+		if (replace && !(await askSure(t('downloads.dp.askReplaceInTheWay', { name: decisionName(d) }), { yes: t('downloads.dp.replaceIt') }))) return;
+		busy = key;
+		try {
+			await api.post(`/needs-decision/${d.slot_id}/decide`, { action });
+			toasts.push(t(replace ? 'downloads.dp.replacedInTheWay' : 'downloads.dp.keptInTheWay', { name: decisionName(d) }), 'ok');
 			await refreshDecisions();
 			ondone?.();
 		} catch (e) {
@@ -97,27 +129,11 @@
 	}
 
 	const primary = (d: Decision): Fix => decisionFix(d);
-	// Set edition only for an edition refusal; a file refused in place of the copy points to another Version.
-	function reasonLine(d: Decision): string {
-		if (d.reading) return t('downloads.dp.readingFolder');
-		const k = reasonKind(d);
-		if (k === 'edition') return t('downloads.dp.editionUnknown');
-		if (k === 'copy') return t('downloads.dp.copyInPlace');
-		// A file missing from the download says so, as Sonarr and Lidarr do; it is never blamed on another app.
-		if (k === 'taken' && !d.reason) return whyWords(d);
-		if (d.why === 'link_refused' && d.reason) return serverWords(d.reason.replace(/^not sent: /, ''));
-		if (k === 'nomatch') {
-			const m = noMatchKind(d.reason);
-			return t(m === 'episode' ? 'downloads.dp.noMatchEpisode' : m === 'track' ? 'downloads.dp.noMatchTrack' : 'downloads.dp.noMatchMovie');
-		}
-		// The server line, in the picked language (server-lines.json), names the refused file.
-		if (k === 'refused') return refusedLine(d.reason);
-		const r = d.reason ? reasonWords(plainReason(d.reason).text) : '';
-		return r || whyWords(d);
-	}
 	// Import files by hand, opened on the download's folder so its files can be matched.
 	const byHandHref = (d: Decision) => to(`/library/import-files?path=${encodeURIComponent(d.import_folder ?? '')}`);
 	const versionLabel = (d: Decision) => (d.versions > 1 ? t('downloads.dp.anotherVersion') : t('downloads.dp.addVersion'));
+	// The general line of a way it waits, or the reason itself when that line would be wrong: a reason the server does not sort, or a Release that was not sent for something else than the title's tags.
+	const whyLine = (d: Decision) => (d.reason && (d.why === 'other' || (d.why === 'not_sent' && !/^\s*not sent:/i.test(d.reason))) ? reasonLine(d) : whyWords(d));
 	function more(d: Decision, key: string, fix: Fix): MenuItem[] {
 		const out: MenuItem[] = [];
 				if (d.import_file && fix !== 'import') out.push({ label: t('downloads.dp.importFile'), onselect: () => importFile(d, key) });
@@ -165,22 +181,16 @@
 			busy = '';
 		}
 	}
-
-	function packLine(g: DecisionGroup): string {
-		const all = g.lead.pack ?? [];
-		const w = manyWords(g.lead.kind);
-		return t('downloads.dp.packLine', { n: g.items.length, total: all.length, many: w ? w.many : t('downloads.many.episodes') });
-	}
 </script>
 
 {#snippet whyBtn(key: string)}
 	<button class="whyb" type="button" aria-expanded={!!whyOpen[key]} aria-controls="why-{key}" onclick={() => (whyOpen[key] = !whyOpen[key])} data-testid="decision-why">{t('downloads.dp.why')}</button>
 {/snippet}
 
-{#snippet why(d: Decision, key: string)}
+{#snippet why(d: Decision, key: string, all: Decision[] = [d])}
 	{@const r = d.reason ? plainReason(d.reason) : null}
 	<div class="raw" id="why-{key}" hidden={!whyOpen[key]} data-testid="decision-why-box">
-		<p>{whyWords(d)}</p>
+		{#each new Set(all.map(whyLine)) as line (line)}<p>{line}</p>{/each}
 		{#if r && reasonKind(d) !== 'plain'}<p>{reasonWords(r.text)}</p>{/if}
 		{#if d.has_copy}<p>{t('downloads.dp.hasCopy')}</p>{/if}
 		{#if admin && d.release_name}<p class="mono">{t('downloads.dp.releaseColon', { name: d.release_name })}</p>{/if}
@@ -198,6 +208,21 @@
 			<span class="sub">· {d.version} · {ago(d.since)}</span>
 			{#if mins !== null}<span class="sub" data-testid="decision-retry">· {t('downloads.dp.retryIn', { count: mins })}</span>{/if}
 		</p>
+		{#if d.copy || d.incoming}
+			<dl class="cmp" data-testid="decision-compare">
+				{#each sides(d) as [label, side] (label)}
+					{#if side}
+						<div class="cmp-row">
+							<dt>{t(label)}</dt>
+							<dd>
+								<span class="cmp-meta">{facts(side)}</span>
+								{#if side.name}<span class="cmp-name mono">{side.name}</span>{/if}
+							</dd>
+						</div>
+					{/if}
+				{/each}
+			</dl>
+		{/if}
 		{#if done[key]}
 			<p class="state" role="status" data-testid="decision-done">{done[key]}</p>
 		{:else}
@@ -210,8 +235,11 @@
 					<Button size="sm" variant="primary" href={to('/settings/downloaders')} data-testid="decision-fix">{t('downloads.dp.openDownloaders')}</Button>
 				{:else if fix === 'import'}
 					<Button size="sm" variant="primary" onclick={() => importFile(d, key)} disabled={busy === key} busy={busy === key} data-testid="decision-fix">{t('downloads.dp.importFile')}</Button>
+				{:else if fix === 'replace'}
+					<Button size="sm" variant="primary" onclick={() => inTheWay(d, key, 'replace_in_the_way')} disabled={busy === key} busy={busy === key} data-testid="decision-fix">{t('downloads.dp.replaceIt')}</Button>
+					<Button size="sm" onclick={() => inTheWay(d, key, 'keep_in_the_way')} disabled={busy === key} data-testid="decision-keep-there">{t('downloads.dp.keepThere')}</Button>
 				{:else if fix === 'again'}
-					<Button size="sm" variant="primary" onclick={() => importAgain(d, key)} disabled={busy === key || !!d.reading} busy={busy === key} data-testid="decision-fix">{t('downloads.act.importAgain')}</Button>
+					<Button size="sm" variant="primary" onclick={() => importAgain(d, key)} disabled={busy === key || !!d.reading} busy={busy === key} data-testid="decision-fix">{againLabel(d)}</Button>
 				{:else if fix === 'match'}
 					<Button size="sm" variant="primary" href={byHandHref(d)} data-testid="decision-fix">{t('downloads.dp.importByHand')}</Button>
 				{:else if fix === 'hand'}
@@ -220,7 +248,7 @@
 					<Button size="sm" variant="primary" onclick={() => act(d, 'search', false, key)} disabled={busy === key} busy={busy === key} data-testid="decision-fix">{t('downloads.dp.searchAgain')}</Button>
 				{/if}
 				{#if importAgainBeside(d, fix)}
-					<Button size="sm" onclick={() => importAgain(d, key)} disabled={busy === key || !!d.reading} busy={busy === key} data-testid="decision-again">{t('downloads.act.importAgain')}</Button>
+					<Button size="sm" onclick={() => importAgain(d, key)} disabled={busy === key || !!d.reading} busy={busy === key} data-testid="decision-again">{againLabel(d)}</Button>
 				{/if}
 				<Menu label={t('downloads.dp.moreChoices')} variant="button" text={t('downloads.dp.more')} icon="chevronDown" items={more(d, key, fix)} width={240} align="start" />
 				{@render whyBtn(key)}
@@ -244,18 +272,20 @@
 		{#if g.pack}
 			{@const w = manyWords(d.kind)}
 			{@const again = packImportAgain(g.items)}
+			{@const pair = again && decisionFix(d) === 'folder'}
 			<div class="dec" data-testid="decision-pack">
-				<p class="line"><span class="why">{packLine(g)}.</span> <span class="sub">· {d.kind === 'artist' ? t('downloads.hp.album') : t('downloads.dp.seasonPack')} · {ago(d.since)}</span></p>
+				<p class="line"><span class="why">{packWaits(g.items)}.</span> <span class="sub">· {d.kind === 'artist' ? t('downloads.hp.album') : t('downloads.dp.seasonPack')} · {ago(d.since)}</span></p>
 				<div class="acts">
+					{#if pair}<Button size="sm" variant="primary" href={to('/settings/downloaders')}>{t('downloads.dp.openDownloaders')}</Button>{/if}
 					{#if again}
-						<Button size="sm" variant="primary" onclick={() => importAgain(d, g.key)} disabled={busy === g.key || g.items.some((x) => x.reading)} busy={busy === g.key} data-testid="decision-pack-fix">{t('downloads.act.importAgain')}</Button>
+						<Button size="sm" variant={pair ? undefined : 'primary'} onclick={() => importAgain(d, g.key)} disabled={busy === g.key || g.items.some((x) => x.reading)} busy={busy === g.key} data-testid="decision-pack-fix">{againLabel(d)}</Button>
 					{:else}
 						<Button size="sm" variant="primary" onclick={() => act(d, 'search', true, g.key)} disabled={busy === g.key} busy={busy === g.key} data-testid="decision-pack-fix">{t('downloads.dp.searchThese', { many: w?.many ?? '' })}</Button>
 					{/if}
 					<Menu label={t('downloads.dp.moreChoices')} variant="button" text={t('downloads.dp.more')} icon="chevronDown" items={packMore(d, g.key, again)} width={260} align="start" />
 					{@render whyBtn(g.key)}
 				</div>
-				{@render why(d, g.key)}
+				{@render why(d, g.key, g.items)}
 				<ul class="subs">
 					{#each g.items as x (x.slot_id)}<li>{@render one(x, `slot-${x.slot_id}`, true)}</li>{/each}
 				</ul>
@@ -274,13 +304,19 @@
 	.one { font-weight: 600; margin-right: 6px; }
 	.sub { color: var(--text-muted); }
 	.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-	.whyb { min-height: 32px; padding: 0 8px; border: 0; background: none; color: var(--text-muted); font: var(--t-footnote); cursor: pointer; border-radius: 6px; }
+	.whyb { min-height: 32px; padding: 0 8px; border: 0; background: none; color: var(--text-muted); font: var(--t-footnote); cursor: pointer; border-radius: var(--r-sm); }
 	.whyb:hover, .whyb[aria-expanded='true'] { color: var(--text); }
 	.whyb:hover { text-decoration: underline; text-underline-offset: 3px; }
 	.whyb:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.raw { display: grid; gap: 4px; padding: 8px 10px; border-radius: var(--r-btn); background: var(--surface-2); color: var(--text-muted); font: var(--t-footnote); overflow-wrap: anywhere; }
 	.raw[hidden] { display: none; }
 	.mono { font-family: var(--font-mono); }
+	.cmp { display: grid; gap: 4px; margin: 0; padding: 8px 10px; border-radius: var(--r-btn); background: var(--surface-2); font: var(--t-footnote); }
+	.cmp-row { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 8px; align-items: baseline; }
+	.cmp-row dt { color: var(--text-muted); font-weight: 600; }
+	.cmp-row dd { margin: 0; display: grid; gap: 2px; min-width: 0; }
+	.cmp-meta { color: var(--text); font-weight: 500; }
+	.cmp-name { color: var(--text-muted); overflow-wrap: anywhere; }
 	.ed { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 	.ed .input { flex: 1 1 180px; min-width: 0; height: 32px; }
 	.err { color: var(--fail-text); font: var(--t-footnote); }

@@ -1,6 +1,7 @@
 package mediafiles
 
 import (
+	"slices"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
@@ -31,33 +32,59 @@ type LibraryFolder struct {
 	// StandIn: not a real folder; a hands-off title with no Library folder
 	// of its kind points here (see StandInFolder).
 	StandIn bool `db:"stand_in"`
+	// Process is what a plugin changes in each new file after import
+	// (held back); empty changes nothing.
+	Process ProcessRecipe `db:"process_recipe,json"`
 }
+
+// ProcessRecipe is what a plugin changes in a new file after import. HolyArrs
+// works out the exact tracks from it, so every plugin follows the same rules.
+type ProcessRecipe struct {
+	// DefaultAudio marks the first audio track in this language (two
+	// letters) as the one players start with.
+	DefaultAudio string `json:"default_audio,omitempty"`
+	// KeepAudio drops the audio tracks outside the folder's languages for
+	// new titles. The last audio track is never dropped.
+	KeepAudio bool `json:"keep_audio,omitempty"`
+}
+
+// Empty says whether the recipe changes nothing.
+func (r ProcessRecipe) Empty() bool { return r.DefaultAudio == "" && !r.KeepAudio }
 
 // Title is one movie, show or artist in the Library.
 type Title struct {
 	database.Meta
-	Kind             string            `db:"kind"` // movie, show, artist
-	Name             string            `db:"name"`
-	SortName         string            `db:"sort_name"`
-	OriginalName     *string           `db:"original_name"`
-	Year             *int              `db:"year"`
-	Overview         *string           `db:"overview"`
-	OriginalLanguage *string           `db:"original_language"`
-	Aliases          []string          `db:"aliases,json"`
-	SourceIDs        map[string]string `db:"source_ids,json"`
-	MetadataSource   string            `db:"metadata_source"` // tmdb, tvmaze, tvdb, musicbrainz
-	EpisodeOrder     *string           `db:"episode_order"`
-	EpisodeGroupID   *string           `db:"episode_group_id"` // the TMDB episode order followed; nil: TMDB's own
-	KeepUpToDate     bool              `db:"keep_up_to_date"`
-	NewPartsPolicy   string            `db:"new_parts_policy"` // all, future_only, none
-	ReleaseGate      string            `db:"release_gate"`     // announced, in_cinemas, released
-	GateDelayDays    int               `db:"gate_delay_days"`
-	MusicTypes       []string          `db:"music_types,json"`
-	WhyAdded         string            `db:"why_added"`
-	Artwork          []string          `db:"artwork,json"`
-	RefreshedAt      *time.Time        `db:"refreshed_at"`
-	Status           string            `db:"status"` // announced, running, ended, released
-	State            string            `db:"state"`  // added, looked_up, active, removed, lookup_failed
+	Kind     string `db:"kind"` // movie, show, artist
+	Name     string `db:"name"`
+	SortName string `db:"sort_name"`
+	// CustomName is the user's own title; Name is then CustomName
+	// and ProviderName the metadata source's name, which searches use.
+	ProviderName     string   `db:"provider_name"`
+	CustomName       *string  `db:"custom_name"`
+	OriginalName     *string  `db:"original_name"`
+	Year             *int     `db:"year"`
+	Overview         *string  `db:"overview"`
+	OriginalLanguage *string  `db:"original_language"`
+	Aliases          []string `db:"aliases,json"`
+	// SearchWords are extra words the owner saved for searching; they are
+	// also kept among Aliases, see KeepSearchWords. SearchAdded are the
+	// ones the metadata source doesn't list, so only those leave Aliases.
+	SearchWords    []string          `db:"search_words,json"`
+	SearchAdded    []string          `db:"search_added,json"`
+	SourceIDs      map[string]string `db:"source_ids,json"`
+	MetadataSource string            `db:"metadata_source"` // tmdb, tvmaze, tvdb, musicbrainz
+	EpisodeOrder   *string           `db:"episode_order"`
+	EpisodeGroupID *string           `db:"episode_group_id"` // the TMDB episode order followed; nil: TMDB's own
+	KeepUpToDate   bool              `db:"keep_up_to_date"`
+	NewPartsPolicy string            `db:"new_parts_policy"` // all, future_only, none
+	ReleaseGate    string            `db:"release_gate"`     // announced, in_cinemas, released
+	GateDelayDays  int               `db:"gate_delay_days"`
+	MusicTypes     []string          `db:"music_types,json"`
+	WhyAdded       string            `db:"why_added"`
+	Artwork        []string          `db:"artwork,json"`
+	RefreshedAt    *time.Time        `db:"refreshed_at"`
+	Status         string            `db:"status"` // announced, running, ended, released
+	State          string            `db:"state"`  // added, looked_up, active, removed, lookup_failed
 	// Release dates from the metadata source (movies).
 	CinemaDate   *time.Time `db:"cinema_date"`
 	DigitalDate  *time.Time `db:"digital_date"`
@@ -76,10 +103,13 @@ type Title struct {
 	FutureFrom *time.Time `db:"future_from"`
 	// PackWindow is how many episodes ahead a season pack fetches (shows);
 	// 0 fetches the whole season.
-	PackWindow int     `db:"pack_window"`
-	Network    *string `db:"network"`
-	AirTime    *string `db:"air_time"`  // local, HH:MM
-	TimeZone   *string `db:"time_zone"` // IANA name
+	PackWindow int `db:"pack_window"`
+	// SeasonFolders is a show's own season folder choice: SeasonFoldersOn,
+	// SeasonFoldersOff, or "" to follow the naming setting (see ForShow).
+	SeasonFolders string  `db:"season_folders"`
+	Network       *string `db:"network"`
+	AirTime       *string `db:"air_time"`  // local, HH:MM
+	TimeZone      *string `db:"time_zone"` // IANA name
 	// Artists: the album choice made at add time (all, future, missing,
 	// latest, first, none), the extra album kinds and Pressing statuses
 	// that count (MusicTypes holds the main kinds), and details.
@@ -160,17 +190,59 @@ type Part struct {
 	UserRemoved    bool     `db:"user_removed"`
 	UserIncluded   bool     `db:"user_included"` // a person asked for it, past the album kinds and statuses
 	Disambiguation *string  `db:"disambiguation"`
+	// OtherNames are the names a person says Releases give this season.
+	OtherNames []SeasonWord `db:"other_names,json"`
+}
+
+// EpisodeAlias is what another provider numbers one episode here. When it
+// lists the episode as several parts, Episode is the first part's number and
+// Through the last one's: only all of them together are the episode, as half
+// of it is not. The zero value is no alias.
+type EpisodeAlias struct {
+	Season  int `json:"season"`
+	Episode int `json:"episode"`
+	Through int `json:"through,omitempty"`
+}
+
+func (a EpisodeAlias) last() int { return max(a.Episode, a.Through) }
+
+// Has says the number is the alias, or one of its parts.
+func (a EpisodeAlias) Has(season, episode int) bool {
+	return a.Episode > 0 && a.Season == season && episode >= a.Episode && episode <= a.last()
+}
+
+// heldBy says a release that names these episodes of a season names all of
+// the alias.
+func (a EpisodeAlias) heldBy(season int, episodes []int) bool {
+	if a.Episode <= 0 || a.Season != season {
+		return false
+	}
+	for n := a.Episode; n <= a.last(); n++ {
+		if !slices.Contains(episodes, n) {
+			return false
+		}
+	}
+	return true
 }
 
 // Numbers locates an Item inside its Title.
 type Numbers struct {
-	Season     *int `json:"season,omitempty"`
-	Episode    *int `json:"episode,omitempty"`
-	Absolute   *int `json:"absolute,omitempty"`
-	AltSeason  *int `json:"alt_season,omitempty"`
-	AltEpisode *int `json:"alt_episode,omitempty"`
-	Disc       *int `json:"disc,omitempty"`
-	Track      *int `json:"track,omitempty"`
+	Season     *int          `json:"season,omitempty"`
+	Episode    *int          `json:"episode,omitempty"`
+	Absolute   *int          `json:"absolute,omitempty"`
+	AltSeason  *int          `json:"alt_season,omitempty"`
+	AltEpisode *int          `json:"alt_episode,omitempty"`
+	Alias      *EpisodeAlias `json:"alias,omitempty"`
+	Disc       *int          `json:"disc,omitempty"`
+	Track      *int          `json:"track,omitempty"`
+}
+
+// OtherNumber is the Alias, or its zero value when there is none.
+func (n Numbers) OtherNumber() EpisodeAlias {
+	if n.Alias == nil {
+		return EpisodeAlias{}
+	}
+	return *n.Alias
 }
 
 // Item is the smallest wanted unit. A movie is its own single Item.
@@ -191,7 +263,7 @@ type Item struct {
 	// listing it.
 	AirDay *string `db:"air_day"`
 	// Episodes: AirDate is the exact air time; false when only the day is
-	// known and AirDate stands in for the day's end.
+	// known and AirDate stands in for the day's start (older rows: its end).
 	AirTimed  bool              `db:"air_timed"`
 	SourceIDs map[string]string `db:"source_ids,json"`
 	DroppedAt *time.Time        `db:"dropped_at"`
@@ -215,11 +287,21 @@ type Version struct {
 	AudioLanguages  []string `db:"audio_languages,json"`
 	// FourK marks the title's 4K copy (at most one a title).
 	FourK bool `db:"four_k"`
+	// DownloaderID pins this Version's downloads to one Downloader; nil uses
+	// the normal title tags and Downloader priority.
+	DownloaderID *int64 `db:"downloader_id"`
+	// Category is the Downloader category for this Version's downloads; empty
+	// uses the Downloader's own.
+	Category string `db:"category"`
 	// AskLine is the request line kept as its own copy that added this
 	// Version (an owner-added line's id), empty for any other copy.
 	AskLine string `db:"ask_line"`
 	// SharedFolder adopts only reviewed files, never the folder's other videos.
 	SharedFolder bool `db:"shared_folder"`
+	// NewEpisodes is what this Version does with an episode the show lists
+	// later: nil follows the episode and its season, "want" wants it here
+	// and "skip" leaves it out here, whatever the other Versions do.
+	NewEpisodes *string `db:"new_episodes"`
 }
 
 // Slot is one Item in one Version; the core loop state lives here.
@@ -263,8 +345,15 @@ type PlanStep struct {
 	// (a path pair with "Place a link" on).
 	Symlink        bool     `json:"symlink,omitempty"`
 	ReplacesFileID *int64   `json:"replaces_file_id,omitempty"`
+	ReplacesMore   []int64  `json:"replaces_more,omitempty"` // other files it replaces (two single episodes by one of both)
 	Confidence     float64  `json:"confidence"`
 	Why            []string `json:"why"`
+	// Unmatched marks a video the show has no episode for (a pack with more
+	// episodes than the show lists): the download stays until a person
+	// decides, as nothing else holds it (#2571).
+	Unmatched bool `json:"unmatched,omitempty"`
+	// Unread marks a music file whose track HolyArrs could not tell.
+	Unread bool `json:"unread,omitempty"`
 }
 
 // PlaceResult is the outcome for one file of an Import.

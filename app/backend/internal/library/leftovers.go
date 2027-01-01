@@ -58,6 +58,10 @@ func (s *Service) Leftovers(ctx context.Context, titleID int64) ([]LeftoverView,
 		v := LeftoverView{FileID: f.ID, RelativePath: f.RelativePath, Size: f.Size, Resolution: f.Quality.Resolution, Dismissed: f.LeftoverDismissed, Reason: "episode_not_listed"}
 		if f.LeftoverReason != nil && *f.LeftoverReason != "" {
 			v.Reason = *f.LeftoverReason
+		} else if f.Origin == "found" && movieExtraIn(path.Dir(f.RelativePath), path.Base(f.RelativePath)) {
+			// An extra beside a movie (a trailer) noted before extras had
+			// their own reason: no episode is missing it.
+			v.Reason = "extra"
 		}
 		if f.Origin != "found" {
 			v.Reason = "episode_not_listed"
@@ -82,7 +86,7 @@ func (s *Service) Leftovers(ctx context.Context, titleID int64) ([]LeftoverView,
 					return nil, err
 				}
 			}
-			v.Guess = guessByName(path.Base(f.RelativePath), eps, append([]string{t.Name, strings.Split(f.RelativePath, "/")[0]}, t.Aliases...)...)
+			v.Guess = guessByName(path.Base(f.RelativePath), eps, append([]string{t.Name, t.SearchName(), strings.Split(f.RelativePath, "/")[0]}, t.Aliases...)...)
 		case p.Show != nil && len(p.Show.Seasons) == 1 && len(p.Show.Episodes) > 0:
 			v.Guess = &LeftoverGuess{Season: p.Show.Seasons[0], Episodes: append([]int{}, p.Show.Episodes...)}
 		}
@@ -311,7 +315,6 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 	if f.ReleaseName != nil && *f.ReleaseName != "" {
 		release = *f.ReleaseName
 	}
-	ge := false
 	var t mediafiles.Title
 	if err := database.Get(ctx, tx, "titles", v.TitleID, &t); err != nil {
 		return err
@@ -327,9 +330,7 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 		if err := mediafiles.SetReleaseNameTx(ctx, tx, f.ID, release); err != nil {
 			return err
 		}
-		ge = mediafiles.ReachesGoodEnough(release, pr.Body)
 	} else {
-		ge = mediafiles.OwnedReachesGoodEnoughFor(release, f.MediaInfo, t, pr.Body)
 		// A found note has no Quality until it is linked; the name and the
 		// inspected facts give it, so the row shows the copy's quality.
 		if f.Quality.Resolution == 0 && f.Quality.Source == "" && f.Quality.Codec == "" && len(f.Quality.HDR) == 0 {
@@ -340,6 +341,7 @@ func (s *Service) matchEpisodesTx(ctx context.Context, tx *sql.Tx, f mediafiles.
 			}
 		}
 	}
+	ge := mediafiles.OwnedFileReachesGoodEnough(f, release, v, t, pr.Body)
 	state := mediafiles.SlotInLibrary
 	if !ge && v.KeepUpToDate {
 		state = mediafiles.SlotBetterWanted
@@ -454,6 +456,9 @@ func (s *Service) handleRescanTitle(ctx context.Context, r *jobs.Run) error {
 		if _, err := s.RefreshTitle(ctx, id, JobActor(r), &r.Job.ID); err != nil {
 			return fmt.Errorf("refresh: %w", err)
 		}
+	}
+	if err := s.waitTakeover(ctx, id); err != nil {
+		return err
 	}
 	res, err := s.RescanTitle(ctx, id, JobActor(r))
 	left := 0

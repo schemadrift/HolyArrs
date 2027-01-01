@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 )
 
 // Proxy limits, per plugin.
@@ -110,11 +112,15 @@ func (p *Proxy) Register(id string, hosts, owner []string) (*ProxyHandle, error)
 	if p.plugins == nil {
 		p.plugins = map[string]*ProxyHandle{}
 	}
-	if old := p.plugins[id]; old != nil {
-		old.Close()
-	}
+	// After a quick stop and start the stopped run's handle can still be here:
+	// it closes in the background once its process ended. Close takes p.mu, so
+	// it is called after the unlock.
+	old := p.plugins[id]
 	p.plugins[id] = h
 	p.mu.Unlock()
+	if old != nil {
+		old.Close()
+	}
 	go h.serve()
 	return h, nil
 }
@@ -337,7 +343,7 @@ func (h *ProxyHandle) handle(c net.Conn) {
 		out, why := h.dial(host, port)
 		if out == nil {
 			h.block(host, port, why)
-			io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+			io.WriteString(c, refusal(why))
 			return
 		}
 		if _, err := io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
@@ -389,7 +395,7 @@ func (h *ProxyHandle) handle(c net.Conn) {
 	out, why := h.dial(host, port)
 	if out == nil {
 		h.block(host, port, why)
-		io.WriteString(c, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		io.WriteString(c, refusal(why))
 		return
 	}
 	h.forward(c, br, out, r)
@@ -504,6 +510,23 @@ func (h *ProxyHandle) ownerPort(name string, port int) (owner, ok bool) {
 	return true, port == 443 || port == 80 || ports[port]
 }
 
+// Why an allowed host was not reached; every other reason is HolyArrs's own no.
+const (
+	whyNoName   = "name not found"
+	whyNoAnswer = "could not connect"
+)
+
+// refusal is the proxy's own answer for a host it did not connect to. The
+// header tells it from an answer of the far side, and a host that is down gets
+// 502, as 403 reads as a sign-in that was turned down.
+func refusal(why string) string {
+	status := "403 Forbidden"
+	if why == whyNoName || why == whyNoAnswer {
+		status = "502 Bad Gateway"
+	}
+	return "HTTP/1.1 " + status + "\r\nX-HolyArrs-Refused: " + why + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
 // dial checks the name and port, resolves the name, refuses unsafe answers
 // and dials the checked address. It returns the reason when it refuses.
 func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
@@ -527,6 +550,9 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 	default:
 		return nil, "not on its list"
 	}
+	if outbound.OfflineRefused(net.JoinHostPort(name, strconv.Itoa(port))) != nil {
+		return nil, "offline mode is on"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), proxyDialTimeout)
 	defer cancel()
 	var res Resolver = net.DefaultResolver
@@ -535,7 +561,7 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 	}
 	ips, err := res.LookupNetIP(ctx, "ip", name)
 	if err != nil || len(ips) == 0 {
-		return nil, "name not found"
+		return nil, whyNoName
 	}
 	own := h.p.Own
 	if own == nil {
@@ -561,7 +587,7 @@ func (h *ProxyHandle) dial(host string, port int) (net.Conn, string) {
 		last = err
 	}
 	_ = last
-	return nil, "could not connect"
+	return nil, whyNoAnswer
 }
 
 // pipe copies both ways until either side ends or stays idle too long.

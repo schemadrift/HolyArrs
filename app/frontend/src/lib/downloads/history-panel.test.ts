@@ -1,6 +1,7 @@
 import { panelView, pathBits, shortPath, whenText, type PanelContext } from './history-panel.ts';
 import { groupDownloads, type HistoryRow } from './history.ts';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { lang } from '#lib/core/i18n/i18n.svelte.ts';
 import type { EventRecord } from '../core/types.ts';
 
 let id = 0;
@@ -95,6 +96,7 @@ describe('panelView', () => {
 	});
 	it('a remove from the Downloader: files deleted, or kept and why', () => {
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { delete_files: true } })), ctx).line).toBe('Removed from downloader · files deleted');
+		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { delete_files: false, left: true } })), ctx).line).toBe('Left in the download app');
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { moved_out: true } })), ctx).line).toBe("Moved out of HolyArrs's category in the downloader");
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { outside: true } })), ctx).line).toBe('Removed outside HolyArrs');
 		expect(panelView(one(ev('download_removed', { DownloadID: 3, Data: { delete_files: false, kept: 'qBittorrent did not say where they are' } })), ctx).line).toBe('Removed from downloader · files kept: qBittorrent did not say where they are');
@@ -103,6 +105,11 @@ describe('panelView', () => {
 		const v = panelView(one(ev('renamed', { TitleID: 2, title_name: 'Blade Runner', Actor: { kind: 'job', id: 1 }, Data: { from: 'Blade Runner (1982)/a 720p.mkv', to: 'Blade Runner (1982)/a.mkv' } })), ctx);
 		expect([v.verb.word, v.line]).toEqual(['Renamed', '']);
 		expect(facts(v)).toEqual([['When', 'Today, 10:00 PM'], ['File', 'Blade Runner (1982)/a.mkv'], ['From', 'Blade Runner (1982)/a 720p.mkv']]);
+	});
+	it('a changed match: both names in full, also when they are the same as the title', () => {
+		const v = panelView(one(ev('match_changed', { TitleID: 2, title_name: 'Blade Runner', Actor: { kind: 'user', id: 2 }, actor_name: 'home', Data: { from: 'Blade Runner (1982)', to: 'Blade Runner (2049)' } })), ctx);
+		expect([v.verb.word, v.line]).toEqual(['Changed', 'Now matched to Blade Runner (2049), it was Blade Runner (1982)']);
+		expect(facts(v)).toEqual([['When', 'Today, 10:00 PM'], ['By', 'home']]);
 	});
 	it('an ask for a title not in the Library: no art, Artist, what was asked, By', () => {
 		const v = panelView(one(ev('ask_made', { Summary: 'Maya asked for Tame Impala, every album', Actor: { kind: 'user', id: 3 }, actor_name: 'Maya', Data: { albums: 'every album', artist: 'mbid:x', ask_id: 11, asked_by: 'Maya' } })), ctx);
@@ -171,6 +178,25 @@ describe('panelView', () => {
 		const r = panelView(one(ev('report_reopened', { TitleID: 2, title_name: 'The Matrix', Actor: { kind: 'user', id: 5 }, actor_name: 'agent-check', Data: { kind: 'subtitles', reopened_by: 'agent-check' } })), ctx);
 		expect(r.line).toBe('Opened again · Subtitles');
 	});
+	it('names Indexers and explains how to turn on feed monitoring in stored warnings', () => {
+		const message = 'No turned-on Source watches its newest list, so new releases are found only by searches';
+		for (const Summary of [message, `Sources: ${message}`]) {
+			const v = panelView(one(ev('health_broken', { Summary, Data: { state: 'warning', subject: 'Sources' } })), ctx);
+			expect(v.title).toBe('Indexers');
+			expect(v.line).toMatch(/^No enabled Indexer.*Turn on RSS monitoring/);
+		}
+	});
+
+	it('names Indexers for the automatic search warning, old and new wording, and by its check key', () => {
+		const old = 'No turned-on Source is used for automatic search, so missing items are never searched for on their own';
+		const now = 'No enabled Indexer is used for automatic searches, so missing titles are never searched for on their own. Turn on Automatic searches for at least one enabled Indexer.';
+		for (const [Summary, subject] of [[old, 'Sources'], [`Sources: ${old}`, 'Sources'], [now, 'Indexers']]) {
+			const v = panelView(one(ev('health_broken', { Summary, Data: { state: 'warning', subject, check: 'sources:auto' } })), ctx);
+			expect(v.title).toBe('Indexers');
+			expect(v.line).toMatch(/^No enabled Indexer.*Turn on Automatic searches/);
+		}
+	});
+
 	it('a health problem: its subject as title, the rest as the line, no Why', () => {
 		const v = panelView(one(ev('health_broken', { Summary: 'Downloader NZBGet (homelab test) does not answer: context deadline exceeded', Actor: { kind: 'system' }, Data: { kind: 'downloader', subject: 'NZBGet (homelab test)', state: 'error', message: 'Downloader NZBGet (homelab test) does not answer: context deadline exceeded' } })), ctx);
 		expect([v.verb.word, v.title, v.line]).toEqual(['Failed', 'Downloader NZBGet (homelab test)', 'Does not answer: context deadline exceeded']);
@@ -179,6 +205,12 @@ describe('panelView', () => {
 		expect([t.title, t.line, facts(t).map((f) => f[0])]).toEqual(['Trailer reader', 'Trailer lookups failing: update the reader', ['When']]);
 		const yt = panelView(one(ev('health_broken', { Summary: 'YouTube asks to confirm', Actor: { kind: 'system' }, Data: { subject: 'Trailer reader, last good lookup 5 Nov 08:21 UTC', message: 'YouTube asks to confirm' } })), ctx);
 		expect([yt.title, yt.line]).toEqual(['Trailer reader', 'YouTube asks to confirm']);
+		// #1554: a newer release says which one is out; the version in brackets is the title already.
+		const up = panelView(one(ev('health_broken', { Summary: 'HolyArrs 1.3.27 is out (this is 1.3.23)', Actor: { kind: 'system' }, Data: { check: 'update', kind: 'update', subject: 'HolyArrs 1.3.23', state: 'warning', message: 'HolyArrs 1.3.27 is out (this is 1.3.23)' } })), ctx);
+		expect([up.title, up.line, up.verb.word]).toEqual(['HolyArrs 1.3.23', 'HolyArrs 1.3.27 is out', 'Warning']);
+		// Another check keeps its bracket, which says what happened.
+		const dl = panelView(one(ev('health_broken', { Summary: 'x', Actor: { kind: 'system' }, Data: { check: 'downloader:1', subject: 'NZBGet', state: 'warning', message: 'Downloader NZBGet does not answer (connection refused)' } })), ctx);
+		expect(dl.line).toBe('Connection refused');
 		const bare = panelView(one(ev('health_broken', { Summary: 'Something broke', Actor: { kind: 'system' }, Data: { message: 'Something broke' } })), ctx);
 		expect([bare.title, bare.line, facts(bare).map((f) => f[0])]).toEqual(['Something broke', '', ['When']]);
 	});
@@ -236,5 +268,71 @@ describe('a pick that passed over the folder tags', () => {
 		const sent = ev('download_sent', { TitleID: 2, title_name: 'Dune', Data: { release: 'Dune.2021.1080p.WEB' } });
 		expect(panelView({ key: 'd1', head: sent, events: [sent, pick], steps: [{ key: 'sent', label: 'Sent', state: 'done' }] }, ctx).line).toContain(note);
 		expect(panelView(one(ev('release_chosen', { TitleID: 2, title_name: 'Dune', Summary: 'Chose Dune.2021.1080p.WEB out of 3 Releases' })), ctx).line).not.toContain('Source');
+	});
+});
+
+describe('media server failures', () => {
+	const view = (Data: Record<string, unknown>) => panelView(one(ev('media_server_failed', { Data })), ctx);
+
+	it('shows only the submitted Silo folder and suggests checking paths', () => {
+		const v = view({ media_server_kind: 'silo', http_status: 400, folder: '/mnt/tv/B', paths: ['/mnt/tv/A', '/mnt/tv/B/Deleted'], error_code: 'malformed_request', error: 'the server answered 400' });
+		expect(v.title).toBe('Silo rejected the folder scan (HTTP 400)');
+		expect(v.line).toContain('path pair');
+		expect(facts(v).slice(1)).toEqual([['Folder', '/mnt/tv/B'], ['Why', 'malformed_request']]);
+	});
+
+	it('keeps an old HTTP answer without guessing a server or a failed path', () => {
+		const v = view({ error: 'the server answered 400', paths: ['/a', '/b'] });
+		expect(v.title).toBe('The media server answered with HTTP 400');
+		expect(v.line).toBe('');
+		expect(facts(v)).toHaveLength(1);
+	});
+
+	it('keeps connection failures and sign-in advice distinct', () => {
+		expect(view({ error: 'Certificate not trusted. Use the name on its certificate, or http:// if it has none.' }).title).toMatch(/^Could not reach the media server · Certificate not trusted/);
+		expect(view({ error: 'No answer in time. Check the address, and that no firewall is in the way.' }).title).toMatch(/^Could not reach the media server · No answer in time/);
+		const v = view({ media_server_kind: 'silo', http_status: 403, error: 'Key or password refused. Check them, then test again.' });
+		expect(v.title).toContain('HTTP 403 · Key or password refused');
+		expect(v.line).toBe('');
+	});
+
+	it('keeps safe music server advice and drops raw Kodi messages', () => {
+		const error = "the music server's user may not start a library scan; give it the admin role";
+		expect(view({ error }).title).toContain('give it the admin role');
+		expect(view({ error: 'Kodi refused the call: https://secret@host' }).title).toBe('Kodi refused the call');
+	});
+
+	it('keeps a plugin server\'s own words, but none with an address', () => {
+		expect(view({ error: 'the library is locked' }).title).toBe('Could not update the media server · the library is locked');
+		expect(view({ error: 'Get http://user:pw@host failed' }).title).toBe('Could not update the media server');
+		expect(view({ error: 'It speaks https, not http. Start the address with https://.' }).title).toMatch(/^Could not reach the media server/);
+	});
+
+	it('does not call an absent scan endpoint a folder rejection', () => {
+		expect(view({ media_server_kind: 'silo', http_status: 404 }).title).toBe('The media server answered with HTTP 404');
+	});
+
+	it('never repeats arbitrary response text, codes or URLs in the details', () => {
+		const v = view({ media_server_kind: 'silo', error: '<html>secret</html>', folder: 'https://secret@host/tv', error_code: 'sa_secret' });
+		expect(JSON.stringify(v)).not.toContain('secret');
+	});
+});
+
+describe('another language (#2637)', () => {
+	const start = { value: lang.value, words: lang.words };
+	afterEach(() => {
+		lang.value = start.value;
+		lang.words = start.words;
+	});
+
+	it('names what a health row is about in the picked language, and leaves English and other names alone', () => {
+		const view = (subject: string, message: string) => panelView(one(ev('health_broken', { Summary: message, Actor: { kind: 'system' }, Data: { state: 'warning', subject, message } })), ctx);
+		const title = (subject: string, message: string) => view(subject, message).title;
+		const all = () => [title('Nyaa', 'Source Nyaa: HolyArrs could not reach it.'), title('NZBGet', 'Downloader NZBGet does not answer'), title('Trailer reader', 'YouTube asks to confirm')];
+		expect(all()).toEqual(['Source Nyaa', 'Downloader NZBGet', 'Trailer reader']);
+		lang.value = 'es';
+		lang.words = { 'server.health.does-not-answer': 'no responde' };
+		expect(all()).toEqual(['Nyaa', 'NZBGet', 'Trailer reader']);
+		expect(view('NZBGet', 'Downloader NZBGet does not answer').line).toBe('No responde');
 	});
 });

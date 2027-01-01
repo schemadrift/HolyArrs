@@ -1,6 +1,7 @@
 // Plain-words labels, warnings and paging for the Releases list and search status lines.
 import type { Reason, ReleasePage, ReleaseView } from '../core/types.ts';
 import { t } from '../core/i18n/i18n.svelte.ts';
+import { serverWords } from '../core/i18n/server-words.ts';
 
 export interface Pager {
 	from: number;
@@ -22,10 +23,15 @@ export interface ReleaseScope {
 const outcomeKeys = ['chosen', 'held', 'passed_over', 'refused', 'turned_down'];
 const outcomeWord = (k: string): string | undefined => (outcomeKeys.includes(k) ? t(`mediafiles.release.${k}`) : undefined);
 
+// A judged winner can still be picked. Only the saved state records a previous choice.
+export function allChosen(rows: Pick<ReleaseView, 'state'>[]): boolean {
+	return rows.length > 0 && rows.every((r) => r.state === 'chosen');
+}
+
 // A real state beats the judged outcome; an outcome alone is only what "would" happen.
 export function verdict(r: Pick<ReleaseView, 'state' | 'outcome'>): string {
 	if (r.state === 'turned_down') return t('mediafiles.release.turned_down');
-	if (r.state === 'chosen') return t('mediafiles.release.chosen');
+	if (r.state === 'chosen') return t('mediafiles.release.previouslyChosen');
 	if (r.state === 'held') return t('mediafiles.release.held');
 	if (r.outcome === 'chosen') return t('mediafiles.release.wouldChoose');
 	if (r.outcome === 'held') return t('mediafiles.release.wouldHold');
@@ -82,10 +88,19 @@ export function chooseWarnings(r: ReleaseView, slotState?: string, show = false,
 	return out;
 }
 
+// Whether choosing it goes over its indexer's pick limit, as the server listed it.
+export const overLimit = (r: Pick<ReleaseView, 'reasons'>): boolean => r.reasons.some((x) => x.code === 'limit.source_limit');
+
+// Adds what the server says a forced pick overrides, so the question names it.
+export function withForced(reasons: Reason[], said: unknown): Reason[] {
+	const more = Array.isArray(said) ? said.filter((x): x is string => typeof x === 'string' && !reasons.some((r) => r.text === x)) : [];
+	return [...reasons, ...more.map((text) => ({ code: 'force', effect: 'fail', text }))];
+}
+
 export function listedName(r: Pick<ReleaseView, 'title_name' | 'episode' | 'turned_down_for' | 'state' | 'album'>): string {
 	if (r.album) return [r.title_name, r.album].filter(Boolean).join(' – ');
 	const ep = r.state === 'turned_down' && r.turned_down_for ? r.turned_down_for : r.episode;
-	return [r.title_name, ep].filter(Boolean).join(' ');
+	return [r.title_name, serverWords(ep)].filter(Boolean).join(' ');
 }
 
 // Shows "from to total" bounds, clamping an offset that ran past the end.
@@ -182,4 +197,16 @@ export interface ReleaseCheck {
 	search(): Promise<number[]>;
 	/** Adds the movie and sends the release; rejects to keep the sheet open. */
 	pick(r: ReleaseView): Promise<void>;
+	/** The address that lists a checked release's files, read from its own .torrent. */
+	filesPath(r: ReleaseView): string;
+}
+
+// Rough age words for a release row: minutes under 1 hour, hours under 72 hours, then days, months and years.
+export function releaseAge(iso: string, now: number = Date.now()): string {
+	const ms = Math.max(0, now - Date.parse(iso));
+	const h = ms / 36e5;
+	if (h < 1) return t('mediafiles.releaseSheet.minutes', { n: Math.floor(ms / 6e4) });
+	if (h < 72) return t('mediafiles.releaseSheet.hours', { n: Math.floor(h) });
+	const d = h / 24;
+	return d < 60 ? t('mediafiles.releaseSheet.days', { n: Math.round(d) }) : d < 365 ? t('mediafiles.releaseSheet.months', { n: Math.round(d / 30) }) : t('mediafiles.releaseSheet.years', { n: Math.round(d / 365) });
 }

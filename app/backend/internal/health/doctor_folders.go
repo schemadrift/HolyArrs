@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,9 +17,11 @@ import (
 type Folder struct {
 	Role  string // "movie library", "show library", "music library", "downloads"
 	Path  string
-	State string // ok, missing, read_only, no_hardlink, low_space, slow
+	State string // ok, missing, read_only, no_hardlink, unknown, low_space, slow
 	Owner string // uid:gid, empty when unknown
 	Free  int64  // bytes, -1 when unknown
+	// Linked says a hardlink from a download folder was tried.
+	Linked bool
 	// Reason is library.CheckFolder's reason, when it gave one.
 	Reason string
 	// Budget is the time limit of the run that marked the folder slow
@@ -32,6 +35,7 @@ var doctorLabel = map[string]string{
 	"missing":     "missing",
 	"read_only":   "not writable",
 	"no_hardlink": "without hardlinks",
+	"unknown":     "not checked for hardlinks",
 	"low_space":   "low on space",
 	"slow":        "not checked (slow to answer)",
 }
@@ -44,14 +48,18 @@ func (f Folder) Check(uid, gid int) Check {
 		facts = append(facts, "owner "+f.Owner)
 	}
 	switch f.State {
-	case "ok", "no_hardlink", "low_space":
+	case "ok", "no_hardlink", "unknown", "low_space":
 		facts = append(facts, "writable")
 		if f.Free >= 0 {
 			facts = append(facts, Size(f.Free)+" free")
 		}
 	}
 	if f.Role != "downloads" && f.State == "ok" {
-		facts = append(facts, "hardlinks from downloads work")
+		if f.Linked {
+			facts = append(facts, "hardlinks from downloads work")
+		} else {
+			facts = append(facts, "hardlinks from downloads not tested")
+		}
 	}
 	if len(facts) > 0 {
 		text += ": " + strings.Join(facts, ", ")
@@ -71,6 +79,10 @@ func (f Folder) Check(uid, gid int) Check {
 		c.Status = StatusWarn
 		c.Text += "; no hardlinks from downloads, files will be copied"
 		c.Fix = "put downloads and the Library under one mount on one disk (for example /data/downloads and /data/media) so files are hardlinked, not copied"
+	case "unknown":
+		c.Status = StatusWarn
+		c.Text += "; hardlinks from downloads could not be tested: " + f.Reason
+		c.Fix = "check that the download folder is there and that HolyArrs can write in it, then run holyarrs doctor again"
 	case "low_space":
 		c.Status = StatusWarn
 		c.Fix = "free up space on the disk that holds " + f.Path
@@ -139,6 +151,7 @@ func CheckFolders(ctx context.Context, db database.Lister, savePath string, budg
 				links[i] = library.LinkPaths(ctx, db, f.Path, downloads, tags)
 			}
 			h := library.CheckUse(mediafiles.LibraryFolder{Path: f.Path, LookOnly: lookOnly[f.Path] && f.Role != "downloads"}, links[i])
+			f.Linked = !lookOnly[f.Path] && slices.ContainsFunc(links[i], func(p string) bool { return p != "" })
 			f.State, f.Reason, f.Free = h.State, h.Reason, h.FreeSpace
 			if f.State == "ok" && h.Reason != "" {
 				f.State = "low_space"
@@ -172,7 +185,7 @@ func CheckFolders(ctx context.Context, db database.Lister, savePath string, budg
 
 // Summary is the one start-up line, such as "folders: 4 ok, 1 not writable".
 func Summary(fs []Folder) string {
-	order := []string{"ok", "missing", "read_only", "no_hardlink", "low_space", "slow"}
+	order := []string{"ok", "missing", "read_only", "no_hardlink", "unknown", "low_space", "slow"}
 	n := map[string]int{}
 	for _, f := range fs {
 		n[f.State]++

@@ -68,12 +68,15 @@ type Show struct {
 type Season struct {
 	Number int    `json:"number"`
 	Name   string `json:"name,omitempty"`
+	// First is set on a name a person gave the season: the number its first
+	// episode has after that name.
+	First int `json:"-"`
 }
 
 // Episode is one episode in the source's aired numbering. AirDay is the
 // local day. AirDate is the exact air time in UTC when Timed; when only the
-// day is known it is the end of that day (so the episode never counts as
-// aired early) and Timed is false. AirDate is nil when even the day is
+// day is known it is the start of that day in UTC (the early check still
+// measures a post against it, with its grace) and Timed is false. AirDate is nil when even the day is
 // unknown.
 type Episode struct {
 	Season   int        `json:"season"`
@@ -137,15 +140,15 @@ func (s *Show) finish() {
 	sort.Slice(s.Seasons, func(i, j int) bool { return s.Seasons[i].Number < s.Seasons[j].Number })
 }
 
-// dayEnd is the air time used when only the day is known: the end of that
-// day in UTC, so an episode never counts as aired before its day is over.
-func dayEnd(day string) (*time.Time, string) {
+// dayStart is the air time used when only the day is known: the start of
+// that day in UTC, so a release posted on the air day is looked for at once
+// (the early check still measures a post against it, with its grace).
+func dayStart(day string) (*time.Time, string) {
 	t, ok := parseDay(day)
 	if !ok {
 		return nil, ""
 	}
-	end := t.AddDate(0, 0, 1)
-	return &end, t.Format("2006-01-02")
+	return &t, t.Format("2006-01-02")
 }
 
 // langs maps the language names and three-letter codes the sources use to
@@ -194,10 +197,11 @@ type getter struct {
 	ttl     time.Duration
 	agent   string // User-Agent, when set
 
-	mu    sync.Mutex
-	last  time.Time
-	cache map[string]cached
-	swept time.Time // when expired answers were last dropped
+	mu     sync.Mutex
+	last   time.Time
+	people turns // requests waiting for a slot
+	cache  map[string]cached
+	swept  time.Time // when expired answers were last dropped
 }
 
 // put keeps an answer (g.mu held). Expired answers are dropped at most once a
@@ -223,19 +227,12 @@ func (g *getter) wait(ctx context.Context) error {
 	if gap <= 0 {
 		gap = 250 * time.Millisecond
 	}
-	g.mu.Lock()
-	next := g.last.Add(gap)
-	if now := time.Now(); next.Before(now) {
-		next = now
-	}
-	g.last = next
-	g.mu.Unlock()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-time.After(time.Until(next)):
-		return nil
-	}
+	return g.people.wait(ctx, func() (d time.Duration) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.last, d = slot(g.last, gap)
+		return d
+	})
 }
 
 // errStatus carries a status code the caller maps to its own error.

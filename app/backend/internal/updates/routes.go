@@ -3,6 +3,7 @@ package updates
 import (
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 )
@@ -14,6 +15,8 @@ type Handlers struct {
 	// ImageVersion is the image's own program version ("Go back" without a
 	// kept download returns to it).
 	ImageVersion string
+	// opened is when these routes began to answer.
+	opened time.Time
 }
 
 // Routes adds the update routes.
@@ -40,7 +43,9 @@ func ViewFor(r *http.Request, u UpdateInfo) UpdateInfo {
 
 // get answers the last answer; it never asks the feed.
 func (h *Handlers) get(w http.ResponseWriter, r *http.Request) {
-	webserver.WriteJSON(w, http.StatusOK, ViewFor(r, h.Checker.Update(r.Context())))
+	u := h.Checker.Update(r.Context())
+	u.Outside = h.Checker.outside(r.Context())
+	webserver.WriteJSON(w, http.StatusOK, ViewFor(r, u))
 }
 
 // check asks the feed now; nothing is asked while the check is off.

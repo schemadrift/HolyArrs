@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/jobs"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/parts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
@@ -37,6 +39,15 @@ const (
 
 // Service runs the library's Jobs and the work behind the API.
 type Service struct {
+	// adoptGate keeps a rescan of a Library folder and the adopting of one
+	// folder apart: they run on separate workers, and a rescan seeing a title
+	// half adopted records its files as found before adoption takes them.
+	adoptGateOnce sync.Once
+	adoptGate     chan struct{}
+	takeover      atomic.Pointer[takenFolder] // set while the gate is held for an artist folder
+	// rescanPaused is set by tests only.
+	rescanPaused func(stage string)
+
 	Store    *database.Store
 	Queue    *jobs.Queue
 	Metadata metadata.Provider
@@ -50,11 +61,16 @@ type Service struct {
 	// ArtistImages reads Deezer's artist profiles (top songs, explicit
 	// marks) and Wikipedia bios; nil reads none.
 	ArtistImages *metadata.ArtistImages
-	// ImageServer is the metadata server's picture store (<base>/v1/img):
-	// the only source of artist photos, wide backgrounds and logos.
+	// OwnArt reads linked artist photos and release-group covers in own keys mode.
+	OwnArt OwnMusicArt
+	// ImageServer is the metadata server's picture store (<base>/metadata/v1/img).
 	ImageServer string
 	// SavePath is the Downloader save folder named at start, for health checks.
 	SavePath string
+	// OwnedOn names the media servers holding a movie or show in a library
+	// counted as owned (mediaservers.OwnedOn); automatic adds skip such a
+	// title (#1067). Nil checks none.
+	OwnedOn func(ctx context.Context, kind string, ids map[string]string) ([]string, error)
 	// AnimeNames gives an anime's other titles (AniList romaji, English,
 	// native) by kind (movie, show) and TMDB id, kept as the Title's aliases
 	// so Library search and release matching find them; nil or none: no
@@ -77,6 +93,16 @@ type Service struct {
 	// UnlinkDownloads lets go of the Downloader links matched to a deleted
 	// title, so they can match it again once it is re-added; nil keeps them.
 	UnlinkDownloads func(tx *sql.Tx, titleID int64) error
+	// SlotsDownloading says whether a download for any of the Slots is still
+	// in its Downloader's hands; a title's match is not changed meanwhile.
+	SlotsDownloading func(ctx context.Context, tx *sql.Tx, slotIDs []int64) (bool, error)
+	// ForgetMatch clears what the other parts of the app keep about the
+	// movie, show or artist a title was matched to, before it becomes
+	// another one: found Releases, watch history, requests.
+	ForgetMatch func(ctx context.Context, tx *sql.Tx, titleID int64) error
+	// VideoReplaced hears that a rescan found a video replaced in place, so
+	// the subtitles inside it are listed again; nil tells no one.
+	VideoReplaced func(ctx context.Context)
 
 	// checkedPaths is the Downloader folder list of the last full folder
 	// check; a timed check with another list runs the full test again.
@@ -203,6 +229,10 @@ func (s *Service) RunNextStep(ctx context.Context, r *jobs.Run, titleID int64) e
 	return fmt.Errorf("unknown next step %q", kind)
 }
 
+// lookingSlotsSQL finds one title's looking Slots from its items, with the +
+// for the same reason as in gateSlotsSQL.
+const lookingSlotsSQL = "item_id IN (SELECT id FROM items WHERE title_id = ?) AND +state IN ('wanted', 'better_wanted') ORDER BY id"
+
 // searchTitle queues a search for each of the Title's Slots that is past its
 // gate and looking (wanted or better_wanted). Slots not out yet are skipped.
 func (s *Service) searchTitle(ctx context.Context, titleID int64, by domain.Actor) error {
@@ -214,7 +244,7 @@ func (s *Service) searchTitle(ctx context.Context, titleID int64, by domain.Acto
 		return nil // albums are searched from stage 3.3
 	}
 	slots, err := database.Select[mediafiles.Slot](ctx, s.Store.Read(), "slots",
-		"item_id IN (SELECT id FROM items WHERE title_id = ?) AND state IN ('wanted', 'better_wanted') ORDER BY id", titleID)
+		lookingSlotsSQL, titleID)
 	if err != nil {
 		return err
 	}
@@ -255,6 +285,19 @@ func (s *Service) handleScan(ctx context.Context, r *jobs.Run) error {
 	var kind, state string
 	if err := db.QueryRowContext(ctx, "SELECT kind, state FROM titles WHERE id = ?", titleID).Scan(&kind, &state); err == nil && kind == "artist" && state == "removed" {
 		return nil // the artist was removed after this scan was queued
+	}
+	if parts.HandsOff(ctx, db) {
+		return s.scanHandsOff(ctx, r, titleID, kind)
+	}
+	// An artist's files already on disk are taken in before the next step
+	// searches for what is still missing.
+	if kind == "artist" {
+		if err := s.waitTakeover(ctx, titleID); err != nil {
+			return err
+		}
+		if _, err := s.RescanTitle(ctx, titleID, JobActor(r)); err != nil {
+			return err
+		}
 	}
 	vs, err := database.Select[mediafiles.Version](ctx, db, "versions", "title_id = ? ORDER BY id", titleID)
 	if err != nil {

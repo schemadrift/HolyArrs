@@ -144,6 +144,7 @@ describe('emptyOf', () => {
 		expect(emptyOf('active', '', '  dune ')).toMatchObject({ title: 'No matches for “dune”', action: { act: 'clear' } });
 		expect(emptyOf('done', '', '', 'artist')).toMatchObject({ title: 'No music downloads', action: { act: 'all' } });
 		expect(emptyOf('active', '', '', '', TABS, 'usenet').title).toBe('No Usenet downloads');
+		expect(emptyOf('active', '', '', '', TABS, 'soulseek').title).toBe('No Soulseek downloads');
 	});
 });
 
@@ -208,5 +209,14 @@ describe('a season pack taken a few episodes at a time', () => {
 	it('reads as usual while downloading or once every episode is taken', () => {
 		expect(statusWord({ phase: 'downloading', state: 'downloading', progress: 0.3, pack })).toBe('Downloading');
 		expect(statusWord({ phase: 'done', state: 'seeding', progress: 1, pack: { from: 1, to: 9, taken: 9, total: 9 } })).toBe('Seeding');
+	});
+});
+
+describe('a plugin working on a download', () => {
+	it('says Processing under the importing tab until the import starts', () => {
+		const held = { ...r(20, 'waiting_to_import', 'finished', 1), processing: true };
+		expect(statusWord(held)).toBe('Processing');
+		expect(stageOf(held)).toBe('importing');
+		expect(statusWord(r(21, 'waiting_to_import', 'finished', 1))).toBe('Importing');
 	});
 });

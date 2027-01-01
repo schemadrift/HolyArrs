@@ -5,6 +5,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,6 +40,9 @@ type StatusAnswer struct {
 	Known []string `json:"known"`
 	// MetadataUp says the metadata server answers.
 	MetadataUp bool `json:"metadata_up"`
+	// NoHardlink maps the text of a no-hardlink warning to its Library
+	// folder, so the row can offer "Copying is expected".
+	NoHardlink map[string]int64 `json:"no_hardlink,omitempty"`
 }
 
 type NamedState struct{ Name, State string }
@@ -94,8 +98,10 @@ var checkTarget = map[string]statusTarget{
 	"disk_space":     {"/settings/library-folders", "library", ""},
 	"source":         {"/settings/sources", "copies", ""},
 	"downloader":     {"/settings/downloaders", "copies", ""},
-	"backups":        {"/settings/backups", "maintenance", ""},
-	"update":         {"/settings/this-app", "general", ""},
+	// A send still unconfirmed, so the page does not read All set above it.
+	"unconfirmed_send": {"/settings/downloaders", "copies", ""},
+	"backups":          {"/settings/backups", "maintenance", ""},
+	"update":           {"/settings/this-app", "general", ""},
 }
 
 var stateTarget = map[string]statusTarget{
@@ -129,6 +135,11 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		if c.State == OK {
 			continue
 		}
+		// The live list includes failed tests and pauses, and can be newer
+		// than a saved connectivity check even after a successful retry.
+		if c.Kind == "source" && in.Sources != nil && strings.HasPrefix(c.Key, "source:") {
+			continue
+		}
 		text := c.Message
 		if text == "" {
 			text = "needs a look"
@@ -140,7 +151,18 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		if c.State == "error" {
 			sev = "error"
 		}
-		add(StatusItem{to.group, to.page, text, sev}, c.Kind+":"+c.Subject)
+		key := c.Kind + ":" + c.Subject
+		if c.Kind == "source" {
+			key = c.Key
+		}
+		add(StatusItem{to.group, to.page, text, sev}, key)
+		// A folder check only warns for no hardlinks; its other problems are errors.
+		if id, err := strconv.ParseInt(strings.TrimPrefix(c.Key, "library_folder:"), 10, 64); err == nil && c.State == Warning {
+			if a.NoHardlink == nil {
+				a.NoHardlink = map[string]int64{}
+			}
+			a.NoHardlink[text] = id
+		}
 	}
 	for _, s := range in.States {
 		to, ok := stateTarget[s.Kind]
@@ -161,7 +183,7 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		known("/settings/sources")
 		for _, s := range in.Sources {
 			switch s.State {
-			case sources.StateUnreachable, sources.StateAuthFailed:
+			case sources.StateUnreachable, sources.StateAuthFailed, sources.BlockSiteGone:
 				add(StatusItem{"copies", "/settings/sources", "The Source " + s.Name + " is not answering", "error"}, "source:"+s.Name)
 			case sources.KindRateLimited:
 				add(StatusItem{"copies", "/settings/sources", "The Source " + s.Name + " asked HolyArrs to slow down, so it waits a while", "warning"}, "source:"+s.Name)
@@ -185,6 +207,9 @@ func SettingsStatus(in StatusInput) StatusAnswer {
 		for _, d := range in.Downloaders {
 			if d.State == "not_answering" || d.State == "sign_in_refused" {
 				add(StatusItem{"copies", "/settings/downloaders", "The Downloader " + d.Name + " is not answering", "error"}, "downloader:"+d.Name)
+			}
+			if d.State == "stalled" {
+				add(StatusItem{"copies", "/settings/downloaders", "The Downloader " + d.Name + " stalled and has not moved since", "warning"}, "downloader:"+d.Name)
 			}
 		}
 	}
@@ -321,6 +346,8 @@ type StatusHandlers struct {
 	// was not understood (nil: not known).
 	MetadataMode func() (mode, bad string)
 	UpdateNewer  func(context.Context) bool
+	// StalledDownloaders is the Manager's answer, which knows live speeds (nil: the database alone).
+	StalledDownloaders func(context.Context, time.Time) (map[int64]time.Time, map[int64]string, error)
 	// SkipLocal and OutsideJoin are the sign-in settings (nil: no sign-in).
 	SkipLocal   func() bool
 	OutsideJoin func(context.Context) bool
@@ -388,43 +415,58 @@ func (a *StatusHandlers) statusInput(ctx context.Context, now time.Time) (Status
 	}
 	in.Folders = &folders
 	in.HandsOff = parts.HandsOff(ctx, db)
-	srcs, err := database.Select[domain.Source](ctx, db, "sources", "1=1 ORDER BY priority, name")
-	if err != nil {
-		return in, err
-	}
-	in.Sources = []NamedState{}
-	for _, s := range srcs {
-		state := sources.HealthOf(s).State
-		// Its own backoff for slowing down or a blocked address is a warning,
-		// not a Source that stopped answering.
-		if s.State == "paused" && s.PauseReason != nil && (*s.PauseReason == sources.KindRateLimited || *s.PauseReason == sources.KindBlocked) {
-			state = *s.PauseReason
+	if a.Engine.SourcesOn != nil && !a.Engine.SourcesOn() {
+		// The Sources part is off: no Source needs a fix, and none is missing,
+		// so skip reading sources, caps, and stranded counts altogether.
+		in.Checks = slices.DeleteFunc(in.Checks, func(c domain.HealthCheck) bool { return c.Kind == "source" })
+	} else {
+		srcs, err := database.Select[domain.Source](ctx, db, "sources", "1=1 ORDER BY priority, name")
+		if err != nil {
+			return in, err
 		}
-		if b := sources.BlockOf(s); b != "" {
-			state = b // a site's bot check or ban, not the local network
-		}
-		in.Sources = append(in.Sources, NamedState{s.Name, state})
-		if s.State != "disabled" {
-			if near, text := sources.NearCap(ctx, a.Store, s, now); near {
-				in.SourcesNear = append(in.SourcesNear, text)
+		in.Sources = []NamedState{}
+		for _, s := range srcs {
+			state := sources.HealthOf(s).State
+			// Its own backoff for slowing down or a blocked address is a warning,
+			// not a Source that stopped answering.
+			if s.State == "paused" && s.PauseReason != nil && (*s.PauseReason == sources.KindRateLimited || *s.PauseReason == sources.KindBlocked) {
+				state = *s.PauseReason
+			}
+			if b := sources.BlockOf(s); b != "" {
+				state = b // a site's bot check or ban, not the local network
+			}
+			in.Sources = append(in.Sources, NamedState{s.Name, state})
+			if s.State != "disabled" {
+				if near, text := sources.NearCap(ctx, a.Store, s, now); near {
+					in.SourcesNear = append(in.SourcesNear, text)
+				}
 			}
 		}
-	}
-	// A failed count says nothing rather than failing the whole status.
-	if _, text, err := sources.Stranded(ctx, a.Store); err == nil {
-		in.SourcesStranded = text
-	}
-	if a.Engine.SourcesOn != nil && !a.Engine.SourcesOn() {
-		// The Sources part is off: no Source needs a fix, and none is missing.
-		in.Sources, in.SourcesNear, in.SourcesStranded = nil, nil, ""
+		// A failed count says nothing rather than failing the whole status.
+		if _, text, err := sources.Stranded(ctx, a.Store); err == nil {
+			in.SourcesStranded = text
+		}
+		in.Checks = slices.DeleteFunc(in.Checks, func(c domain.HealthCheck) bool {
+			return c.Key == "sources:feed" || c.Key == "sources:auto"
+		})
+		for _, r := range sourceCoverage(srcs) {
+			in.Checks = append(in.Checks, domain.HealthCheck{Key: r.Key, Kind: r.Kind, Subject: r.Subject, State: r.State, Message: r.Message})
+		}
 	}
 	dls, err := database.Select[domain.Downloader](ctx, db, "downloaders", "removed = 0 ORDER BY priority, name")
 	if err != nil {
 		return in, err
 	}
+	stalledNow := a.StalledDownloaders
+	if stalledNow == nil {
+		stalledNow = func(ctx context.Context, now time.Time) (map[int64]time.Time, map[int64]string, error) {
+			return downloads.StalledDownloaders(ctx, db, now)
+		}
+	}
+	stalled, _, _ := stalledNow(ctx, now) // no answer leaves the health as it is
 	in.Downloaders = []NamedState{}
 	for _, d := range dls {
-		in.Downloaders = append(in.Downloaders, NamedState{d.Name, downloads.HealthOf(d, now).State})
+		in.Downloaders = append(in.Downloaders, NamedState{d.Name, downloads.StalledHealth(downloads.HealthOf(d, now), stalled[d.ID]).State})
 	}
 	if a.NewestBackup != nil {
 		if newest, ok := a.NewestBackup(); ok {

@@ -11,9 +11,13 @@ export function rove(node: HTMLElement) {
 		const list = cards();
 		if (active >= list.length) active = Math.max(0, list.length - 1);
 		list.forEach((c, i) => stops(c).forEach((el) => (el.tabIndex = i === active ? 0 : -1)));
+		// Cards without links leave nothing to Tab to, so the row itself takes the stop and arrow keys scroll it.
+		if (list.length) node.removeAttribute('tabindex');
+		else node.tabIndex = 0;
 	}
 	const cardOf = (t: EventTarget | null) => cards().findIndex((c) => c.contains(t as Node));
 	function focusin(e: FocusEvent) {
+		showFocused(e);
 		const i = cardOf(e.target);
 		if (i >= 0 && i !== active) {
 			active = i;
@@ -63,4 +67,10 @@ function stops(card: Element): HTMLElement[] {
 		if (!el.dataset.rove) el.dataset.rove = el.getAttribute('tabindex') === '-1' ? 'skip' : 'on';
 		return el.dataset.rove === 'on';
 	});
+}
+
+// A row scrolled sideways can hide the card Tab lands on; bring it into view (keyboard focus only, so clicks never jump).
+export function showFocused(e: FocusEvent) {
+	const el = e.target as HTMLElement;
+	if (el.matches?.(':focus-visible')) el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
 }

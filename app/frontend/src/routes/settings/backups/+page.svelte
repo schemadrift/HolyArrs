@@ -18,9 +18,15 @@
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { bytes, dateTime, words } from '#lib/core/format.ts';
 	import { session } from '#lib/core/session.svelte.ts';
+	import { serverWords } from '#lib/core/i18n/server-words.ts';
 	import { freshAsk } from '#lib/backups/index.ts';
 	import { recheckSettingsStatus } from '#lib/alerts/index.ts';
-	import { goto } from '$app/navigation';
+
+	// How a backup was made, in the picked language; an unknown kind as sent.
+	const kindWord = (kind: string) => {
+		const key = ({ scheduled: 'scheduled', manual: 'manual', update: 'update', 'pre-update': 'preUpdate' } as Record<string, string>)[kind];
+		return key ? t(`settings.backups.kind.${key}`) : words(kind);
+	};
 
 	type Preset = 'balanced' | 'light' | 'careful' | 'off';
 	const presets = $derived<{ key: Preset; name: string; about: string }[]>([
@@ -64,19 +70,16 @@
 	}
 	onMount(load);
 
-	// A backup file is the whole database: downloading it is a risky action, so a sign-in older than 10 minutes is asked for the password first (the box above the page), then Download works.
+	// A backup file is the whole database: downloading it is a risky action, so a sign-in older than 10 minutes is asked for the password first (Settings asks in a pop-up), then Download works.
 	function download(e: MouseEvent) {
 		if (!askFresh()) return;
 		e.preventDefault();
 	}
 
-	// Asks for a fresh password (or to set one first) and says so in a toast, so the click is never silent. Returns true when it asked.
+	// Asks for a fresh password (or to set one first), so the click is never silent. Returns true when it asked.
 	function askFresh(): boolean {
-		const need = freshAsk(session.s);
-		if (!need) return false;
+		if (!freshAsk(session.s)) return false;
 		window.dispatchEvent(new CustomEvent('holyarrs:reauth', { detail: { method: 'POST' } }));
-		if (need === 'set') toasts.push(t('settings.layout.setPasswordFirst'), 'warn', { body: t('settings.layout.setPasswordDesc'), action: { label: t('settings.layout.setPasswordLabel'), run: () => void goto(to('/account')) } });
-		else toasts.push(t('settings.layout.confirmPasswordLabel'), 'info', { body: t('settings.layout.confirmPasswordDesc') });
 		return true;
 	}
 
@@ -173,7 +176,7 @@
 	}
 </script>
 
-<svelte:head><title>{t('settings.backups.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.backups.label')} · HolyArrs</title></svelte:head>
 
 <PageHeader title={t('settings.backups.title')}>
 	{#snippet actions()}
@@ -213,7 +216,7 @@
 					<li>
 						<div class="grow">
 							<div class="mono small bname" title={b.name}>{b.name}</div>
-							<div class="xs muted">{dateTime(b.created_at)} · {bytes(b.size)} · {b.detail || words(b.kind)}</div>
+							<div class="xs muted">{dateTime(b.created_at)} · {bytes(b.size)} · {serverWords(b.detail) || kindWord(b.kind)}</div>
 						</div>
 						<AdminLinkButton variant="secondary" href={to(`/api/v1/backups/${encodeURIComponent(b.name)}`)} download onclick={download}>{t('settings.backups.download')}</AdminLinkButton>
 						<IconButton icon="trash" label={t('settings.backups.delete', { name: b.name })} tipSide="below-end" type="button" onclick={() => remove(b)} />

@@ -17,6 +17,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 )
 
@@ -50,6 +51,9 @@ func (l *Linker) countLibraries(ctx context.Context, m domain.MediaServer, libs 
 }
 
 func (l *Linker) libraryCount(ctx context.Context, m domain.MediaServer, lib Library) (int, bool) {
+	if m.Kind == "silo" || isPlugin(m) {
+		return 0, false // their library lists give no count
+	}
 	if m.Kind == "plex" {
 		b, err := l.do(ctx, m, http.MethodGet, "/library/sections/"+url.PathEscape(lib.Key)+"/all?X-Plex-Container-Start=0&X-Plex-Container-Size=0", nil)
 		if err != nil {
@@ -60,7 +64,7 @@ func (l *Linker) libraryCount(ctx context.Context, m domain.MediaServer, lib Lib
 			TotalSize *int `xml:"totalSize,attr"`
 			Size      *int `xml:"size,attr"`
 		}
-		if xml.Unmarshal(b, &mc) != nil || mc.XMLName.Local != "MediaContainer" {
+		if outbound.UnmarshalXML(b, &mc) != nil || mc.XMLName.Local != "MediaContainer" {
 			return 0, false
 		}
 		if mc.TotalSize != nil {
@@ -69,7 +73,7 @@ func (l *Linker) libraryCount(ctx context.Context, m domain.MediaServer, lib Lib
 		return 0, false
 	}
 	types := map[string]string{"movie": "Movie", "show": "Series", "music": "MusicArtist"}[lib.Kind]
-	b, err := l.do(ctx, m, http.MethodGet, "/Items?ParentId="+url.QueryEscape(lib.Key)+"&Recursive=true&IncludeItemTypes="+types+"&Limit=0", nil)
+	b, err := l.do(ctx, m, http.MethodGet, "/Items?ParentId="+url.QueryEscape(lib.Key)+"&Recursive=true&IncludeItemTypes="+types+"&CollapseBoxSetItems=false&Limit=0", nil)
 	if err != nil {
 		return 0, false
 	}
@@ -130,6 +134,10 @@ func (l *Linker) Libraries(ctx context.Context, m domain.MediaServer) ([]Library
 			}
 			out = append(out, Library{Key: f.ItemID, Title: f.Name, Kind: kind, Paths: paths})
 		}
+	case "silo":
+		return l.siloLibraries(ctx, m)
+	case "plugin":
+		return l.pluginLibraries(ctx, m)
 	default:
 		return nil, errors.New("this kind of server has no libraries to pick")
 	}
@@ -138,6 +146,26 @@ func (l *Linker) Libraries(ctx context.Context, m domain.MediaServer) ([]Library
 
 // Scan asks the server to look through the given libraries again.
 func (l *Linker) Scan(ctx context.Context, m domain.MediaServer, keys []string) error {
+	if m.Kind == "silo" {
+		return l.siloScan(ctx, m, keys)
+	}
+	if isPlugin(m) {
+		// A plugin is told about folders, not libraries: each picked
+		// library's own folders are looked at again.
+		libs, err := l.pluginLibraries(ctx, m)
+		if err != nil {
+			return err
+		}
+		var us []Update
+		for _, lib := range libs {
+			if slices.Contains(keys, lib.Key) {
+				for _, p := range lib.Paths {
+					us = append(us, Update{Path: p, Change: Modified, Kind: lib.Kind})
+				}
+			}
+		}
+		return l.pluginTell(ctx, m, us)
+	}
 	for _, k := range keys {
 		var err error
 		if m.Kind == "plex" {
@@ -150,6 +178,26 @@ func (l *Linker) Scan(ctx context.Context, m domain.MediaServer, keys []string) 
 		}
 	}
 	return nil
+}
+
+// readSections are the Plex libraries the scheduled jobs read: the picked
+// ones, or all of them when none of the picked is on the server.
+func (l *Linker) readSections(ctx context.Context, m domain.MediaServer) ([]plexSection, error) {
+	secs, err := l.plexSections(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	picked := pickedLibraries(ctx, l.Store.Read(), m.ID)
+	var out []plexSection
+	for _, s := range secs {
+		if slices.Contains(picked, s.Key) {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return secs, nil
+	}
+	return out, nil
 }
 
 func pickedLibraries(ctx context.Context, q database.Querier, id int64) []string {

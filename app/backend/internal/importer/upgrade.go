@@ -24,6 +24,11 @@ import (
 // HoldingDir is the folder name where replaced files wait before removal.
 const HoldingDir = ".holyarrs-replaced"
 
+// ProcessingDir is the hidden folder at the root of a Library folder where
+// plugins write changed files. It sits on the same disk as the videos, so
+// swapping a changed file in is a rename, never a copy of a whole film.
+const ProcessingDir = ".holyarrs-processing"
+
 type upgrade struct {
 	rules   mediafiles.PickRulesBody
 	old     *mediafiles.File
@@ -34,9 +39,7 @@ type upgrade struct {
 	copyWhy string
 }
 
-func plainStep(s string) string { return strings.ReplaceAll(s, "_", " ") }
-
-func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, root string, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int, original string) (upgrade, error) {
+func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver mediafiles.Version, d domain.Download, dr domain.Downloader, root string, plan []mediafiles.PlanStep, cands []Candidate, fakes fakeRules, minutes int, original string, names ...string) (upgrade, error) {
 	u := upgrade{facts: map[string]map[string]any{}}
 	var pr mediafiles.PickRules
 	if err := database.Get(ctx, db, "pick_rules", ver.PickRulesID, &pr); err != nil {
@@ -71,7 +74,7 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, u.copyWhy)
 			continue
 		}
-		if sourceNotPresent(root, cands, plan[i].SourceFile) {
+		if sourceNotPresent(root, cands, plan[i].SourceFile) || switchedOffAt(d, dr, root, plan[i].SourceFile) {
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
 			plan[i].Why = append(plan[i].Why, NotPresentYetWhy)
 			continue
@@ -81,7 +84,7 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, CopyingWhy)
 			continue
 		}
-		facts := InspectFacts(plan[i].SourceFile)
+		facts := InspectFacts(plan[i].SourceFile, original)
 		u.facts[plan[i].SourceFile] = facts
 		if sampleByLength(facts, fakes.lengthMinutes(minutes)) {
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
@@ -96,12 +99,20 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			continue
 		}
 		if why == "" && u.old != nil {
-			if edition, _ := u.old.MediaInfo["edition"].(string); edition != "" && EditionKey(edition) != EditionKey(fmt.Sprint(facts["edition"])) {
+			newer := releasename.Parse(u.relName, releasename.Hints{}).Edition
+			if edition, _ := facts["edition"].(string); edition != "" {
+				newer = []string{edition}
+			}
+			if old := mediafiles.CopyCut(u.old.RelativePath, u.old.MediaInfo); CutKey(old) != "" && !releasename.SameCut(newer, old) {
 				why = "the new edition differs from the copy in place; choose another Version"
 			}
 		}
 		if why != "" {
-			u.copyWhy = why
+			if w := fakes.wrongAudioWhy(why, plan[i].SourceFile, facts, ver.AudioLanguages); w != "" {
+				why, u.lie = w, w
+			} else {
+				u.copyWhy = why
+			}
 			plan[i].Method, plan[i].TargetPath = "refuse", ""
 			plan[i].Why = append(plan[i].Why, why)
 			continue
@@ -129,9 +140,15 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 			plan[i].Why = append(plan[i].Why, why)
 			continue
 		}
+		// Not a fake check, so it also counts with those turned off.
+		if why := splitMovieWhy(plan[i].SourceFile, cands, factInt(facts, "runtime_seconds"), minutes, names...); why != "" {
+			u.copyWhy = why
+			plan[i].Method, plan[i].TargetPath = "refuse", ""
+			plan[i].Why = append(plan[i].Why, why)
+			continue
+		}
 		if fakes.on {
-			langs := append(slices.Clone(u.rules.Language.Wanted), NameLanguages(plan[i].SourceFile)...)
-			langs = append(langs, releasename.Parse(u.relName, releasename.Hints{}).Languages...)
+			langs := append(slices.Concat(u.rules.Language.Wanted, ver.AudioLanguages), nameExcuses(plan[i].SourceFile, u.relName, facts)...)
 			if why := heldWhy(facts, minutes, original, langs); why != "" {
 				u.copyWhy = why
 				plan[i].Method, plan[i].TargetPath = "refuse", ""
@@ -147,40 +164,95 @@ func checkUpgrade(ctx context.Context, db *sql.DB, sl mediafiles.Slot, ver media
 	return u, nil
 }
 
+// CutKey is the EditionKey an upgrade compares with the copy in place, here and when a Release is chosen. A remaster is the same cut restored, a Criterion release names who put the disc out, and a release that names no cut is most likely the theatrical one, so none of them names a cut there.
+func CutKey(edition string) string {
+	switch k := releasename.EditionKey(edition); k {
+	case "remastered", "theatrical", "criterion":
+		return ""
+	default:
+		return k
+	}
+}
+
 func lieOf(name, relName string, hasOld bool, oldName string, rules mediafiles.PickRulesBody, facts map[string]any) string {
+	why, _ := lieWhy(name, relName, hasOld, oldName, rules, facts)
+	return why
+}
+
+// lieWhy is lieOf, and whether the file was refused because its header shows
+// a smaller picture than its name claims, so a pack can say more without
+// reading the reason back.
+func lieWhy(name, relName string, hasOld bool, oldName string, rules mediafiles.PickRulesBody, facts map[string]any) (string, bool) {
 	name = mediafiles.RemuxName(name, relName)
 	fStep, fIdx := mediafiles.StepOf(name, rules)
 	fp := releasename.Parse(name, releasename.Hints{}).Resolution
-	shown := mediafiles.Info{Width: factInt(facts, "width"), Height: factInt(facts, "height"), DisplayWidth: factInt(facts, "display_width")}
-	if real := shown.Resolution(); real > 0 {
-		claim := fp
+	pic := pictureOf(facts)
+	if size := pic.size(); size > 0 {
+		// A sure size in the Release name wins over the file name's.
+		claim, byRelease := fp, false
 		if relName != "" {
 			if rp := releasename.Parse(relName, releasename.Hints{}).Resolution; rp.Conf == releasename.Sure && rp.Value > 0 {
-				claim = rp
+				claim, byRelease = rp, true
 			}
 		}
-		if claim.Conf == releasename.Sure && claim.Value > real {
-			return fmt.Sprintf("file is %dp, name said %dp", real, claim.Value)
+		if claim.Conf == releasename.Sure && claim.Value > size {
+			return smallerWhy(pic, claim.Value, byRelease), true
 		}
 	} else if relName != "" {
 		rp := releasename.Parse(relName, releasename.Hints{}).Resolution
 		fr, rr := fp.Value, rp.Value
 		if fp.Conf == releasename.Sure && rp.Conf == releasename.Sure && fr > 0 && rr > fr {
-			return fmt.Sprintf("file is %dp, name said %dp", fr, rr)
+			return fmt.Sprintf("file is %dp, name said %dp", fr, rr), false
 		}
 	}
 	sure := releasename.Parse(name, releasename.Hints{}).Source.Conf == releasename.Sure
 	if fIdx >= 0 && sure && hasOld {
 		if oStep, oIdx := mediafiles.StepOf(oldName, rules); mediafiles.RankStep(rules, oIdx) > mediafiles.RankStep(rules, fIdx) {
-			return fmt.Sprintf("file is %s, lower than the copy in place (%s)", plainStep(fStep), plainStep(oStep))
+			return fmt.Sprintf("file is %s, lower than the copy in place (%s)", mediafiles.StepWord(fStep), mediafiles.StepWord(oStep)), false
 		}
 	}
 	if hasOld {
 		if step := belowRules(rules, oldName, name, relName); step != "" {
-			return fmt.Sprintf("file is %s, which this Version's Pick rules don't allow, so it can't replace the copy in place; choose another Version", plainStep(step))
+			return fmt.Sprintf("file is %s, which this Version's Pick rules don't allow, so it can't replace the copy in place; choose another Version", mediafiles.StepWord(step)), false
 		}
 	}
-	return ""
+	return "", false
+}
+
+// smallerWhy says the picture the header shows is smaller than the size a
+// name claimed, with the frame as read, so a 2560x1440 file is not called 1080p.
+func smallerWhy(pic picture, claim int, byRelease bool) string {
+	size := pic.size()
+	switch {
+	case pic.squeezed() && byRelease:
+		return fmt.Sprintf("file is %dp (%dx%d, shown as %dx%d), the Release name said %dp", size, pic.w, pic.h, pic.shown, pic.h, claim)
+	case pic.squeezed():
+		return fmt.Sprintf("file is %dp (%dx%d, shown as %dx%d), its file name said %dp", size, pic.w, pic.h, pic.shown, pic.h, claim)
+	case byRelease:
+		return fmt.Sprintf("file is %dp (%dx%d), the Release name said %dp", size, pic.w, pic.h, claim)
+	default:
+		return fmt.Sprintf("file is %dp (%dx%d), its file name said %dp", size, pic.w, pic.h, claim)
+	}
+}
+
+// rulesNamed leads the Pick rules name notAllowedAs ends a reason with.
+const rulesNamed = " it is not allowed by the Pick rules \""
+
+// notAllowedAs adds to a pack file's smaller picture the step it really is,
+// which these Pick rules leave out, so the person sees why it was not taken
+// as what it is.
+func notAllowedAs(why, step, rules string) string {
+	return why + "; as " + mediafiles.StepWord(step) + rulesNamed + rules + "\""
+}
+
+// WithoutRulesName is reason without the Pick rules name notAllowedAs put at
+// its end: the name is a person's own words ("copy in place", "Import 4K")
+// and must not be read as part of why a file waits.
+func WithoutRulesName(reason string) string {
+	if i := strings.Index(reason, rulesNamed); i >= 0 {
+		return reason[:i+len(rulesNamed)] + "\""
+	}
+	return reason
 }
 
 // belowRules returns the step the names parse to when it sits below every step the rules allow, so a file meant for a lower Version can't replace this Version's copy.
@@ -302,6 +374,8 @@ func holdPath(libPath, rel string, now time.Time) (string, error) {
 	for n := 1; ; n++ {
 		if _, err := os.Lstat(to); errors.Is(err, os.ErrNotExist) {
 			return to, nil
+		} else if err != nil {
+			return "", err
 		}
 		to = fmt.Sprintf("%s.%d", base, n)
 	}
@@ -345,6 +419,9 @@ func holdAside(libPath, rel string, now time.Time) (string, error) {
 func (im *Importer) reject(ctx context.Context, imp *mediafiles.Import, sl mediafiles.Slot, d domain.Download, why string, by domain.Actor,
 	hasFile, keepLooking bool) (mediafiles.SlotState, error) {
 	to := mediafiles.SlotRejected
+	if d.ReleaseID == nil {
+		to = mediafiles.SlotWanted // added outside: nothing would take it out of Rejected
+	}
 	if hasFile {
 		to = mediafiles.SlotInLibrary
 	}
@@ -354,7 +431,13 @@ func (im *Importer) reject(ctx context.Context, imp *mediafiles.Import, sl media
 			return err
 		}
 		if d.ReleaseID != nil {
-			if _, err := tx.Exec(`UPDATE releases SET state = 'turned_down', verdict = json_set(COALESCE(verdict, '{}'), '$.turned_down_reason', ?),
+			// A wrong language is wrong for this Version only: another one may want the Release.
+			if strings.HasPrefix(why, wrongAudioLead) {
+				if err := turnDownForTx(tx, *d.ReleaseID, []int64{sl.ID}, why, by); err != nil {
+					return err
+				}
+			} else if _, err := tx.Exec(`UPDATE releases SET state = 'turned_down',
+				verdict = json_remove(json_set(COALESCE(verdict, '{}'), '$.turned_down_reason', ?), '$.turned_down_slot_ids'),
 				updated_at = ?, updated_by = ? WHERE id = ?`, why, database.FormatTime(time.Now()), actorText(by), *d.ReleaseID); err != nil {
 				return err
 			}
@@ -386,3 +469,18 @@ func actorText(a domain.Actor) string {
 
 // InsideReal reports whether p is inside root after links are resolved.
 func InsideReal(root, p string) bool { return insideReal(root, p) }
+
+// originalsMatch says the download's own files are about the size its Release
+// claimed. When they are not, the originals are imported so they are refused.
+func (im *Importer) originalsMatch(ctx context.Context, db *sql.DB, d domain.Download) bool {
+	if d.ReleaseID == nil {
+		return true
+	}
+	var claimed int64
+	_ = db.QueryRowContext(ctx, "SELECT COALESCE(size, 0) FROM releases WHERE id = ?", *d.ReleaseID).Scan(&claimed)
+	var cands []Candidate
+	for _, f := range d.FilesSeen {
+		cands = append(cands, Candidate{Path: f.Name, Size: f.Size})
+	}
+	return im.refuseFakes(ctx, db).claimMismatch(claimed, cands) == ""
+}

@@ -137,6 +137,11 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 		s.RemotePathMappings = append(s.RemotePathMappings, RemotePathMapping{Host: clip(str(m["host"]), 200),
 			RemotePath: clip(str(m["remotepath"]), 1000), LocalPath: clip(str(m["localpath"]), 1000)})
 	}
+	for _, m := range in.sets["collections"] {
+		if boolean(m["monitored"]) {
+			s.Collections = append(s.Collections, Collection{TMDB: num(m["tmdbid"]), Name: clip(str(m["title"]), 200)})
+		}
+	}
 	s.Notifications = linkSafe(prov(in.sets["notifications"]), true)
 	s.Metadata = prov(in.sets["metadata"])
 	s.AppLinks = prov(in.sets["applinks"])
@@ -153,12 +158,17 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 			Reason: clip(str(m["message"]), 300), Episodes: blockedEpisodes(m["episodes"])})
 	}
 	if rows := in.sets["media"]; len(rows) > 0 {
-		v := first(rows[0], "autounmonitorpreviouslydownloadedmovies", "autounmonitorpreviouslydownloadedepisodes")
-		if v != nil {
+		setSetting := func(key string, val any) {
 			if s.Settings == nil {
 				s.Settings = map[string]any{}
 			}
-			s.Settings["unkeep_deleted"] = boolean(v)
+			s.Settings[key] = val
+		}
+		if v := first(rows[0], "autounmonitorpreviouslydownloadedmovies", "autounmonitorpreviouslydownloadedepisodes", "autounmonitorpreviouslydownloadedtracks"); v != nil {
+			setSetting("unkeep_deleted", boolean(v))
+		}
+		if v := str(rows[0]["downloadpropersandrepacks"]); v != "" {
+			setSetting("download_propers_and_repacks", v)
 		}
 	}
 	for _, m := range in.sets["appprofiles"] {
@@ -172,6 +182,7 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 	movieFiles := movieFileNames(in.sets["filequalities"])
 	past := pastByTitle(in.sets["past"])
 	off := episodesOffByTitle(in.sets["episodesoff"])
+	numbering := numberingByTitle(in.sets["episodenumbers"])
 	in.eachTitle(func(m map[string]any) {
 		t := r.title(m, profileName, labels)
 		t.Files = files[num(m["id"])]
@@ -188,6 +199,7 @@ func (r arrReader) build(in *arrRows) *Snapshot {
 		}
 		t.History = past[num(m["id"])]
 		t.EpisodesOff = off[num(m["id"])]
+		t.Numbering = numbering[num(m["id"])]
 		if t.Folder == "" {
 			t.Folder = folderOf(t.Path, s.Folders)
 		}
@@ -285,10 +297,13 @@ func (r arrReader) title(m map[string]any, profileName map[int64]string, labels 
 	case Radarr:
 		t.Kind, t.Name, t.Year = "movie", str(m["title"]), int(num(m["year"]))
 		t.Extra["minimum_availability"] = str(m["minimumavailability"])
+		t.Collection = num(m["collectiontmdbid"])
 	case Sonarr:
 		t.Kind, t.Name, t.Year = "show", str(m["title"]), int(num(m["year"]))
 		t.Extra["show_type"] = str(m["seriestype"])
-		t.Extra["season_folder"] = boolean(m["seasonfolder"])
+		if v, ok := m["seasonfolder"]; ok && v != nil {
+			t.Extra["season_folder"] = boolean(v)
+		}
 		if v := str(m["monitornewitems"]); v != "" {
 			t.Extra["new_seasons"] = v
 		}
@@ -432,7 +447,7 @@ func backupSpec(kind string, body map[string]any) map[string]any {
 		switch lk := strings.ToLower(k); lk {
 		case "name", "negate", "required":
 			m[lk] = v
-		case "order", "implementationname", "infolink":
+		case "", "order", "implementationname", "infolink":
 		default:
 			fields[strings.ToLower(k[:1])+k[1:]] = v
 		}
@@ -520,6 +535,7 @@ func provider(m map[string]any, labels func(any) []string) Provider {
 		set = fieldsToMap(f)
 	} else if o := obj(m["settings"]); o != nil {
 		set = o
+		flatSeedSettings(set)
 	}
 	enabled, seen := false, false
 	for k, v := range m {

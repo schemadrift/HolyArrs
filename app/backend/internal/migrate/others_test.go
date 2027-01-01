@@ -123,6 +123,69 @@ func TestProwlarrAPIAndBackup(t *testing.T) {
 	}
 }
 
+// Prowlarr indexers carry query/grab limits in baseSettings and RSS/search
+// toggles in their AppSyncProfile.
+func TestProwlarrPlanLimitsAndAppProfile(t *testing.T) {
+	s := &Snapshot{
+		Kind: Prowlarr,
+		AppProfiles: []map[string]any{
+			{"id": int64(2), "name": "Interactive Only", "enablerss": false, "enableautomaticsearch": false, "enableinteractivesearch": true},
+			{"id": int64(3), "name": "Hourly", "enablerss": true, "enableautomaticsearch": true, "enableinteractivesearch": true},
+		},
+		Indexers: []Provider{
+			{
+				ID: 1, Name: "CapDay", Kind: "Newznab", Protocol: "usenet", Enabled: true, Priority: 25,
+				Settings: map[string]any{
+					"baseUrl":                 "https://capday.example",
+					"link.appprofileid":       int64(2),
+					"baseSettings.queryLimit": int64(100),
+					"baseSettings.grabLimit":  int64(20),
+					"baseSettings.limitsUnit": "day",
+				},
+			},
+			{
+				ID: 2, Name: "CapHour", Kind: "Torznab", Protocol: "torrent", Enabled: true, Priority: 25,
+				Settings: map[string]any{
+					"baseUrl":                 "https://caphour.example",
+					"link.appprofileid":       int64(3),
+					"baseSettings.queryLimit": int64(50),
+					"baseSettings.grabLimit":  int64(10),
+					"baseSettings.limitsUnit": int64(1),
+				},
+			},
+		},
+	}
+	p := BuildPlan([]Input{{Snap: s}}, Choices{})
+	got := map[string]*SourcePlan{}
+	for _, g := range p.Groups {
+		if g.Name != GroupSources {
+			continue
+		}
+		for _, it := range g.Items {
+			got[it.Name] = it.Source
+		}
+	}
+	day := got["CapDay"]
+	if day == nil || day.Limits == nil || day.Limits.SearchesPerWindow != 100 || day.Limits.GrabsPerWindow != 20 || day.Limits.WindowSeconds != 86400 {
+		t.Fatalf("CapDay limits = %+v", day)
+	}
+	if day.UseFor == nil || day.UseFor.Feed || day.UseFor.AutoSearch || !day.UseFor.HandSearch {
+		t.Fatalf("CapDay use_for = %+v, want interactive only", day.UseFor)
+	}
+	hour := got["CapHour"]
+	if hour == nil || hour.Limits == nil || hour.Limits.SearchesPerWindow != 50 || hour.Limits.GrabsPerWindow != 10 || hour.Limits.WindowSeconds != 3600 {
+		t.Fatalf("CapHour limits = %+v", hour)
+	}
+	if hour.UseFor == nil || !hour.UseFor.Feed || !hour.UseFor.AutoSearch || !hour.UseFor.HandSearch {
+		t.Fatalf("CapHour use_for = %+v, want all enabled", hour.UseFor)
+	}
+	for _, ni := range p.NotMoved {
+		if strings.Contains(ni.From, "queryLimit") || strings.Contains(ni.From, "grabLimit") || strings.Contains(ni.From, "limitsUnit") {
+			t.Fatalf("limit key still reported as not imported: %+v", ni)
+		}
+	}
+}
+
 func TestBazarr(t *testing.T) {
 	key := "S3CR3T_BAZARR"
 	settings := map[string]any{
@@ -138,7 +201,9 @@ func TestBazarr(t *testing.T) {
 		"/api/system/languages": []any{map[string]any{"name": "English", "code2": "en", "code3": "eng", "enabled": true},
 			map[string]any{"name": "French", "code2": "fr", "code3": "fra", "enabled": false}, map[string]any{"name": "Dutch", "code2": "nl", "code3": "nld", "enabled": true}},
 		"/api/system/languages/profiles": []any{map[string]any{"profileId": 1, "name": "English", "cutoff": 1, "tag": "en",
-			"items": []any{map[string]any{"id": 1, "language": "en", "forced": "False", "hi": "True", "audio_exclude": "False"}}}},
+			"items": []any{map[string]any{"id": 1, "language": "en", "forced": "False", "hi": "True", "audio_exclude": "False"},
+				map[string]any{"id": 2, "language": "fr", "forced": "False", "hi": "False", "audio_exclude": "True"},
+				map[string]any{"id": 3, "language": "nl", "forced": "True", "hi": "False", "audio_only_include": "True"}}}},
 		"/api/system/settings": settings,
 	})
 	s := read(t, api(Bazarr, srv.URL, key))
@@ -146,6 +211,9 @@ func TestBazarr(t *testing.T) {
 	if s.Version != "1.5.3" || !slices.Equal(sub.Languages, []string{"en", "nl"}) || len(sub.Profiles) != 1 || sub.Profiles[0].Cutoff != "en" ||
 		!sub.Profiles[0].Languages[0].HI || sub.Profiles[0].Languages[0].Forced || sub.Defaults["serie_default_profile"] != int64(1) {
 		t.Fatalf("bazarr %+v", sub)
+	}
+	if w := profileWants(sub.Profiles[0]); len(w) != 3 || w[0].Audio != "" || w[1].Audio != "missing" || w[2].Audio != "present" {
+		t.Fatalf("audio conditions %+v", w)
 	}
 	if len(sub.Providers) != 2 || sub.Providers[0].Name != "opensubtitlescom" || sub.Providers[0].Settings["username"] != "bob" ||
 		!hasReentry(s, `subtitle site "opensubtitlescom": password`) || sub.Providers[1].Settings["verify_ssl"] != true {

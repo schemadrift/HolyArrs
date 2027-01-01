@@ -2,9 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ago, agoLong, bytes, date, duration, folderHealth, greeting, percent, tone, words } from './format.ts';
+import { ago, agoLong, bytes, date, duration, folderHealth, greeting, percent, protocolWord, tone, words } from './format.ts';
 
 describe('format', () => {
+	it('names a network, also one a plugin brings', () => {
+		expect(['usenet', 'torrent', 'direct', 'soulseek', 'real-debrid'].map(protocolWord)).toEqual(['Usenet', 'Torrent', 'HTTP / HTTPS', 'Soulseek', 'Real-debrid']);
+	});
 	it('calendar days keep their day in every time zone', () => {
 		expect(date('2023-11-21T00:00:00Z')).toContain('21');
 		expect(date('2023-11-21')).toContain('21');
@@ -44,6 +47,7 @@ describe('format', () => {
 		expect(tone('whatever')).toBe('idle');
 		expect(words('needs_a_decision')).toBe('Needs a decision');
 		expect(folderHealth('no_hardlink')).toContain('full copy');
+		expect(folderHealth('unknown')).toBe('Could not check hardlinks');
 		expect(greeting(9)).toBe('Good morning');
 		expect(greeting(20)).toBe('Good evening');
 	});
@@ -53,7 +57,12 @@ describe('tokens.css', () => {
 	const here = dirname(fileURLToPath(import.meta.url));
 	const ours = readFileSync(join(here, 'tokens.css'), 'utf8');
 	const block = (selector: RegExp) => ours.match(selector)?.[1] ?? '';
-	const declarations = (css: string) => Object.fromEntries([...css.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+	// A palette token may point at another one in the same block (--accent-text: var(--accent)); follow it.
+	const declarations = (css: string) => {
+		const found: Record<string, string> = Object.fromEntries([...css.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+		for (const key of Object.keys(found)) for (let ref; (ref = /^var\((--[\w-]+)\)$/.exec(found[key])) && found[ref[1]] && ref[1] !== key; ) found[key] = found[ref[1]];
+		return found;
+	};
 	const shared = declarations(block(/:root\s*\{([^}]+)\}/));
 	const light = declarations(block(/:root, \[data-theme='light'\]\s*\{([^}]+)\}/));
 	const dark = declarations(block(/:root\[data-theme='dark'\], \[data-theme='dark'\]\s*\{([^}]+)\}/));

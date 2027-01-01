@@ -1,6 +1,10 @@
 package mediafiles
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
+)
 
 // audioLabels are the display names of the audio codecs the release parser
 // and the media inspection read.
@@ -61,17 +65,34 @@ func HDRLabel(kinds string) string {
 // File's MediaInfo): a hash-named file says nothing in its name, and a mono
 // release rarely writes 1.0, while the inspection still knows. A label the
 // release name gave stays, as it is the finer of the two (DTS-HD MA against
-// the inspection's DTS).
+// the inspection's DTS), unless the inspection read a different codec: a
+// release named DD whose audio is really EAC3 is named EAC3.
+//
+// The channels come from the same audio track as the codec, also when the
+// release name gives others: a name can describe a track the file does not
+// have, or one that is not its main track.
 func (f *NameFacts) AddMedia(info map[string]any) {
-	if f.Audio == "" {
-		if ac, ok := info["audio_codec"].(string); ok && ac != "" {
-			f.Audio = AudioLabel(ac)
+	codec, _ := info["audio_codec"].(string)
+	channels, _ := info["audio_channels"].(string)
+	label := AudioLabel(codec)
+	if codec != "" {
+		// Only a codec we know replaces a release's label; an odd one
+		// (a server's "pcm_s24le") only fills a blank.
+		_, known := audioLabels[strings.ToLower(strings.TrimSpace(codec))]
+		if f.Audio == "" || known && !sameAudio(f.Audio, label) {
+			f.Audio, f.Channels = label, channels
+		} else if _, read := info["audio_track_list"]; read && known && channels != "" && speakers(f.Channels) != speakers(channels) {
+			// Facts from before the track list describe the first track, and
+			// the header counts a 4.1 track as 5.0: the release name stays then.
+			f.Channels = channels
 		}
 	}
+	// A release can identify Atmos where the container only gives its base codec.
+	if codec == "" || label == f.Audio {
+		f.AddAtmos(f.Release, f.Torrent)
+	}
 	if f.Channels == "" {
-		if ch, ok := info["audio_channels"].(string); ok {
-			f.Channels = ch
-		}
+		f.Channels = channels
 	}
 	if f.HDR == "" {
 		if h, ok := info["hdr"].(string); ok && h != "" {
@@ -80,10 +101,39 @@ func (f *NameFacts) AddMedia(info map[string]any) {
 	}
 }
 
+// AddAtmos adds Atmos to an EAC3 or TrueHD label when one of names (the
+// release, the download, the file's current name) says Atmos for that same
+// codec: the container header names only the base codec, as the Atmos badge
+// reads it (NameAudio).
+func (f *NameFacts) AddAtmos(names ...string) {
+	if f.Audio != "EAC3" && f.Audio != "TrueHD" {
+		return
+	}
+	for _, n := range names {
+		// Reading a name is slow next to this check; most names have no Atmos.
+		if low := strings.ToLower(n); !strings.Contains(low, "atmos") && !strings.Contains(low, "ddpa") {
+			continue
+		}
+		if a := releasename.Parse(n, releasename.Hints{}).Audio; a.Atmos && (a.Format == "" || AudioLabel(a.Format) == f.Audio) {
+			f.Audio += " Atmos"
+			return
+		}
+	}
+}
+
+// sameAudio says a release name's audio label and the inspection's name the
+// same codec, the release's possibly more finely.
+func sameAudio(release, inspected string) bool {
+	return release == inspected ||
+		inspected == "DTS" && strings.HasPrefix(release, "DTS") || // DTS-HD, DTS_X, DTS_ES
+		inspected == "PCM" && release == "LPCM"
+}
+
 // NeedsMedia says a pattern uses a word the inspection can fill and the
-// release name left empty, so an import reads the file before naming it.
+// release name left empty, or {audio} or {audio_channels}, which the file's
+// main audio track can correct, so an import reads the file before naming it.
 func (f NameFacts) NeedsMedia(patterns ...string) bool {
-	need := map[string]bool{"audio": f.Audio == "", "audio_channels": f.Channels == "", "hdr": f.HDR == "", "hdr_type": f.HDR == ""}
+	need := map[string]bool{"audio": true, "audio_channels": true, "hdr": f.HDR == "", "hdr_type": f.HDR == ""}
 	for _, p := range patterns {
 		for w, empty := range need {
 			if empty && UsesWord(p, w) {

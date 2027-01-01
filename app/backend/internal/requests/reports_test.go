@@ -132,7 +132,9 @@ func TestReportFixAndReopen(t *testing.T) {
 		t.Fatalf("all reports %+v", all)
 	}
 
-	// Fixing with a reply tells only ana: a message and the Alert.
+	// Fixing with a reply tells only ana: a message and the Alert. The
+	// report Alerts above go out first, so they are not counted as the fix's.
+	r.svc.Wait()
 	before := len(r.fake.all())
 	fixed, err := r.svc.FixReport(ctx, r.luis, v.ID, " swapped the file ")
 	if err != nil {
@@ -272,5 +274,25 @@ func TestReportOpenCap(t *testing.T) {
 	// Someone else is not held by ana's cap.
 	if _, err := r.svc.Report(ctx, r.bo, ReportInput{TitleID: show.title, Kind: "other"}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReportViewIncludesBackdrop(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	movie := addCopies(t, r.st, "movie", "Heat", []mediafiles.Numbers{{}}, []string{"HD"}, true)
+	const want = "/t/p/w1280/heat-bg.jpg"
+	if err := r.st.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec("UPDATE titles SET backdrop = ? WHERE id = ?", want, movie.title)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.svc.Report(ctx, r.ana, ReportInput{TitleID: movie.title, Kind: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Backdrop != want {
+		t.Fatalf("Backdrop = %q, want %q", v.Backdrop, want)
 	}
 }

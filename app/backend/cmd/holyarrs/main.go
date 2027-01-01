@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/arrapi"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/updates"
 
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/downloads"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/health"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
@@ -39,16 +42,14 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/migrate"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
-
-	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/subtitles"
-
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/files"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/jobs"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/logs"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/secrets"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/subtitles"
 )
 
 // serve runs HolyArrs until ctx ends or a restart is asked for.
@@ -67,8 +68,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		return err
 	}
 	// The app log for the log viewer: every line also goes to a capped
-	// file in the config folder, secrets masked; the program output (docker
-	// logs) is masked the same way.
+	// file in the config folder; it and the docker logs have secrets masked.
 	applogs, err := logs.Open(filepath.Join(c.ConfigDir, "logs"))
 	if err != nil {
 		if nw := database.NotWritable(c.ConfigDir, err); nw != nil {
@@ -144,8 +144,16 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	if _, err := backups.ApplyStaged(c.ConfigDir); err != nil {
 		return fmt.Errorf("restore: %w", err)
 	}
-	s, err := database.Open(c.ConfigDir, database.Options{OnUpdating: func() { updating.Store(true) }, CacheKiB: startup.LowMemoryPick(0, 4000), ReaderCacheKiB: startup.LowMemoryPick(0, 2000),
-		WriteCap: startup.WriteCap()})
+	open := func() (*database.Store, error) {
+		release := func() {}
+		defer func() { release() }()
+		return database.Open(c.ConfigDir, database.Options{OnUpdating: func() { updating.Store(true); release = updateRun.Hold() }, CacheKiB: startup.LowMemoryPick(0, 4000), ReaderCacheKiB: startup.LowMemoryPick(0, 2000),
+			WriteCap: startup.WriteCap()})
+	}
+	s, err := open()
+	if err != nil && putBackUnrun(c.ConfigDir, err, func() func() { updating.Store(true); return updateRun.Hold() }) {
+		s, err = open()
+	}
 	if err != nil {
 		if !needsPerson(err) {
 			return err
@@ -158,6 +166,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		log.Printf("holyarrs: not started: %v", err)
 		// Older than the data: the page may offer to put back the data
 		// from before the update; once it has, stop so the app starts on it.
+		waitForPerson(err)
 		putBackDone := make(chan struct{})
 		swap.set(webserver.UnderURLBase(c.URLBase, refusedHandler(c.ConfigDir, err, putBackDone)))
 		select {
@@ -177,8 +186,8 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		return fmt.Errorf("part switches: %w", err)
 	}
 	// A base saved in Settings is used when the start setting is left
-	// unset; HOLYARRS_URL_BASE=/ forces none.
-	if _, set := os.LookupEnv(webserver.URLBaseEnv); !set && !c.urlBaseFlag && c.URLBase == "" {
+	// unset or blank; HOLYARRS_URL_BASE=/ forces none.
+	if strings.TrimSpace(os.Getenv(webserver.URLBaseEnv)) == "" && !c.urlBaseFlag && c.URLBase == "" {
 		if saved := webserver.SavedURLBase(ctx, s.Read()); saved != "" {
 			c.URLBase = saved
 			log.Printf("holyarrs: URL base %s (saved in Settings)", saved)
@@ -227,28 +236,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		if !keyNeedsPerson(err) {
 			return err
 		}
-		// Hold the page until the key file can be read (a late share
-		// mount, an owner fixed on the host), then exit so the restart
-		// policy starts the app with it.
-		log.Printf("holyarrs: not started: %v", err)
-		swap.set(webserver.UnderURLBase(c.URLBase, keyHeldHandler(err, c.ConfigDir)))
-		p := named
-		if p == "" {
-			p = filepath.Join(c.ConfigDir, secrets.KeyFile)
-		}
-		t := time.NewTicker(keyRecheck)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return err
-			case <-t.C:
-				if _, rerr := secrets.LoadKey("", p); rerr == nil {
-					log.Printf("holyarrs: the master key file %s can be read now; exiting so the app starts again with it", p)
-					return err
-				}
-			}
-		}
+		return holdForKey(ctx, swap, c, named, err)
 	}
 	vault, err := openVault(ctx, s, key)
 	if err != nil {
@@ -276,13 +264,12 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	loop(jobs.Loop{Name: "log_secrets", Label: "Log masking", Every: time.Minute, Run: refreshLogSecrets})
 	bm := &backups.Manager{Store: s, Dir: c.ConfigDir, Version: version, CheckKey: func(p string) error { return secrets.CheckFile(p, key) },
 		Key: key, KeyFromEnv: os.Getenv(secrets.EnvKeyFile) != "", Stop: ctx}
-	if _, err := bm.AdoptMigrationCopies(); err != nil {
-		log.Printf("backup: %v", err)
-	}
-	if err := bm.AfterStart(ctx); err != nil {
+	if err := bm.Began(ctx); err != nil {
 		return err
 	}
-	loop(jobs.Loop{Name: "backups", Label: "Backups", Every: 10 * time.Minute, Deadline: 2 * time.Hour, Run: bm.Pass})
+	// Run also makes the backups an update leaves to do, so the app serves
+	// while they are made: hours, on a large library and a hard disk.
+	loop(jobs.Loop{Name: "backups", Label: "Backups", Every: 10 * time.Minute, Deadline: 6 * time.Hour, Run: bm.Run})
 	if err := ensure(ctx, s, c); err != nil {
 		return fmt.Errorf("setup: %w", err)
 	}
@@ -325,7 +312,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 			return sources.Transport(cfg), nil
 		},
 		SourceHeader: sources.FileHeaders(vault),
-		FromVault:    vault.Get, PluginEngine: pluginDownloader(phooks)}
+		FromVault:    vault.Get, PluginEngine: pluginDownloader(phooks), PluginServe: pluginServed(phooks)}
 	// Background download reader: one reader per Downloader inside the
 	// "downloads" loop; the Manager and the Downloads view read its snapshots.
 	dls := &downloads.Sync{Store: &downloads.Store{}, DB: s, Manager: dm, Lines: downloads.TorrentLines}
@@ -338,9 +325,12 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	}
 	// Safe mode holds every part's work already; it says nothing about Sources.
 	sourcesOn := func() bool { return c.SafeMode || pc.On(parts.Sources) }
-	sr := &sources.Searcher{Store: s, Live: hub, Secrets: vault, Queue: q, LinkHash: downloads.LinkHash, PackReady: dm.PackReady, HasDownloader: dm.HasDownloader, SettleGone: dm.SettleGone, SourcesOn: sourcesOn, SendWait: 20 * time.Second, OnChosen: func(ctx context.Context, slotID, releaseID int64) {
+	siteList := siteCards(c)
+	sr := &sources.Searcher{Store: s, Live: hub, Secrets: vault, Queue: q, PackReady: dm.PackReady, HasDownloader: dm.HasDownloader, DeadRoutes: dm.DeadRoutes, SettleGone: dm.SettleGone, OnTurnedDown: dm.OnTurnedDown, NoDownloadWaited: downloads.NoDownloadWaitedSQL, LiveTorrents: dm.LiveTorrents, SharesTorrent: dm.SharesTorrent, DownloadLive: dm.IsLive, SourcesOn: sourcesOn, SendOutside: sendOutside(dm), SendWait: 20 * time.Second, OnChosen: func(ctx context.Context, slotID, releaseID int64) {
 		enqueue(ctx, downloads.KindGrab, domain.Subject{Type: "slot", ID: slotID}, map[string]any{"release_id": releaseID}, downloads.GrabKey(slotID, releaseID))
 	}}
+	// Check releases reads a checked torrent's files the way the stored ones are read.
+	sr.ReleaseFiles = func(ctx context.Context, rel domain.Release) (any, error) { return dm.ReleaseFilesOf(ctx, rel) }
 	// A rejected Import turned its Release down: remove the Download from
 	// its Downloader (when failed downloads are removed) and search that
 	// Slot again. The Download comes from the importer, since the Slot no
@@ -350,19 +340,22 @@ func serve(ctx context.Context, c config, o runOpts) error {
 			log.Printf("remove rejected download %d: %v", downloadID, err)
 		}
 	}
+	// Archives that held only programs: the download fails as one with the
+	// programs loose in it does.
+	im.OnUnpacked = dm.FailUnpacked
 	im.OnRejected = func(ctx context.Context, slotID int64) {
 		enqueue(ctx, jobs.KindSearchSlot, domain.Subject{Type: "slot", ID: slotID}, nil, fmt.Sprintf("search_slot:%d", slotID))
 	}
-	// A finished Import: clear a Usenet download out of its Downloader, and
-	// move a torrent to its category after import. ClearFinished acts only on
-	// Usenet, so the two never meet.
+	// A finished Import: clear a Usenet or plugin download out of its
+	// Downloader, and move a torrent to its category after import.
+	// ClearFinished never acts on torrents, so the two never meet.
 	im.OnImported = func(ctx context.Context, downloadID int64) {
 		dm.ClearFinished(ctx, downloadID)
 		dm.MoveAfterImport(ctx, downloadID)
 	}
-	// An upgrade replaced a Library file: the torrent that gave it may move
-	// to its category for replaced torrents.
-	im.OnReplaced = dm.MoveReplaced
+	// An upgrade replaced Library files: the torrents that gave them (including
+	// cross-seeds and adopted files) may move to their category for replaced torrents.
+	im.OnReplacedFiles = wireReplaced(dm)
 	// Another app took a download's files before its import: a Library
 	// rescan links the copy that app placed in the Title's folder (one found
 	// movie video, or episode files by their numbers).
@@ -374,12 +367,18 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	// Finished Usenet files move into the Library unless HolyArrs may not
 	// change that Downloader.
 	im.MayMove = func(d domain.Downloader) bool { return !downloads.ReadOnlyFor(d) }
+	library.MayMove = im.MayMove
 	// A failed Download: search its Slot for the next Release (a failed
 	// season pack: one season search for its episodes).
 	dm.OnFailed = func(ctx context.Context, slotID int64) {
 		if err := sr.QueueAfterFailure(ctx, slotID, domain.System); err != nil {
 			log.Printf("search after a failed download: %v", err)
 		}
+	}
+	// A send that failed on the Downloader's side is sent again, or picked
+	// again, once that Downloader answers.
+	dm.Resend = func(ctx context.Context, slotID, releaseID int64) error {
+		return sr.Resend(ctx, slotID, releaseID, domain.System)
 	}
 	wireImports(dm, q)
 	sr.Register(q)
@@ -398,6 +397,14 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		}
 		return err
 	})
+	// HolyArrs addresses set by the Docker settings are blocked in offline mode too;
+	// one pointing at any other host (the owner's own) is left alone.
+	for _, u := range []string{metadata.ServiceURL(), c.PluginListURL, c.CardListURL, c.ThemeListURL, updates.DefaultURL} {
+		outbound.AddHolyArrsURL(u)
+	}
+	if outbound.Offline() {
+		log.Printf("network: %s is on: no calls to HolyArrs servers (metadata, add-on and app updates)", outbound.EnvOffline)
+	}
 	hosted, err := metadata.NewHosted(vault)
 	if err != nil {
 		return fmt.Errorf("metadata server: %w", err)
@@ -415,15 +422,20 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	hosted.Gate.SetCountryCount(health.CountInstall(ctx, s.Read()))
 	var md metadata.Provider = hosted.TMDB()
 	showMD := showSources(vault, hosted)
-	var artistMD metadata.ArtistProvider = musicSource(s, version)
-	// Music lookups go through the metadata server only: an install never
-	// asks MusicBrainz itself. A MusicBrainz stand-in (tests) is asked
-	// directly; HOLYARRS_DIRECT_SOURCES=1 (developers only) keeps the real
-	// MusicBrainz behind the server for its fallbacks.
-	if os.Getenv("HOLYARRS_MUSICBRAINZ_URL") == "" {
-		artistMD = hosted.Service.Artists(ownMusic(s, version, hosted))
+	directMusic := ownMusic(s, version, hosted)
+	artistMD := hosted.Service.Artists(directMusic)
+	// Tests with a configured stand-in can use it in server mode as well.
+	if os.Getenv("HOLYARRS_MUSICBRAINZ_URL") != "" {
+		artistMD = musicSource(s, version)
 	}
 	pictures := artistImages()
+	// Own keys mode uses Deezer and Wikipedia directly. The developer
+	// stand-in also overrides the metadata server's profile lookups.
+	serverDeezer, serverDeezerAlbum, serverBio := hosted.Service.MusicDeezerArtist, hosted.Service.MusicDeezerAlbum, hosted.Service.MusicArtistBio
+	if pictures != nil {
+		serverDeezer, serverDeezerAlbum, serverBio = nil, nil, nil
+	}
+	musicSources := ownPictures(musicDeps(hosted.Service, serverDeezer, serverDeezerAlbum, serverBio), hosted, version)
 	// Pictures come from public addresses only; a picture stand-in named
 	// by HOLYARRS_DEEZER_URL (tests) may be on this machine.
 	artworkHTTP := library.ArtworkClient()
@@ -439,10 +451,15 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	}
 	sources.UserAgent = "HolyArrs/" + version
 	library.UseSubtitleNames(subtitles.Names{})
+	sr.SearchMovies = md.Search
 	lib := &library.Service{Store: s, Queue: q, Metadata: md, Live: hub, SavePath: c.SavePath, ArtistImages: pictures,
-		ImageServer: hosted.Service.Base() + "/v1/img",
+		OwnArt:      library.OwnMusicArt{Enabled: hosted.Modes.Direct, Artists: directMusic, Deezer: musicSources.OwnPictures},
+		ImageServer: hosted.Service.Base() + "/metadata/v1/img",
 		Artwork: &library.ArtworkCache{Dir: filepath.Join(c.ConfigDir, "artwork"), Allowed: library.PictureSources(hosted.Service.Base()),
-			HTTP: artworkHTTP, Fallback: library.TMDBPassThrough(hosted.Service.Base())}}
+			HTTP: artworkHTTP, OwnMusic: hosted.Modes.Direct, Fallback: library.TMDBPassThrough(hosted.Service.Base()), Server: hosted.Service.Base()}}
+	lib.OwnedOn = func(ctx context.Context, kind string, ids map[string]string) ([]string, error) {
+		return mediaservers.OwnedOn(ctx, s.Read(), kind, ids)
+	}
 	// An upgrade whose folder pattern holds file words renames its folder.
 	cleared := im.OnImported
 	im.OnImported = func(ctx context.Context, downloadID int64) {
@@ -466,39 +483,54 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		return m.AltNames(name)
 	}
 	lib.Artists, lib.DownloadRunning, lib.UnlinkDownloads = artistMD, downloads.RunningTx, downloads.UnlinkTitleTx
+	lib.SlotsDownloading, lib.ForgetMatch = downloads.SlotsDownloadingTx, forgetMatch
+	library.SetPendingDownloads(downloads.PendingDownloads(s.Read())) // storage groups count what running downloads will take
 	lib.Register(q)
 	startLibraryChores(ctx, lib, q)
 	// Moves from the old apps: a part that is off is left out; safe mode refuses them at the API.
 	mover := &migrate.Mover{Store: s, Library: lib, Queue: q, Secrets: vault, PartOn: func(p string) bool { return !c.SafeMode && pc.On(parts.Part(p)) }}
 	mover.Register(q)
 	go migrate.SweepTemp(os.TempDir(), time.Now()) // backup copies a stop cut off are removed
+	// From here on this start may change files.
+	if err := s.MarkWork(ctx); err != nil {
+		return err
+	}
 	// A move or undo whose Job a crash left behind is failed, so it never
 	// blocks the next one; one whose Job is still there resumes.
 	if err := mover.Recover(ctx); err != nil {
 		log.Printf("moves cut off by a stop: %v", err)
 	}
+	recovering := time.Now() // media servers are told of these renames once they are watched
 	if c.SafeMode {
 		log.Printf("safe mode: renames cut off by a stop are finished on the next normal start")
 	} else if n, err := lib.RecoverRenames(ctx, domain.System); err != nil || n > 0 {
 		log.Printf("renames cut off by a stop: %d finished, error %v", n, err)
 	}
-	ol := &requests.OutsideLists{Store: s, Queue: q, Library: lib, Metadata: md, TMDBRoute: hosted.ListRoute, TraktAuth: traktAuth(vault), TraktBase: os.Getenv("HOLYARRS_TRAKT_URL"),
+	ol := &requests.OutsideLists{Store: s, Queue: q, Library: lib, Metadata: md, TMDBRoute: hosted.ListRoute, Asks: readyCheck.Load, RequestsOn: func() bool { return pc.On(parts.Wishlist) }, TraktAuth: traktAuth(vault), SimklAuth: &metadata.SimklAuth{Secrets: vault, Base: os.Getenv("HOLYARRS_SIMKL_URL")}, TraktBase: os.Getenv("HOLYARRS_TRAKT_URL"),
 		MDBListBase: os.Getenv(metadata.EnvMDBListURL), MDBListSite: os.Getenv("HOLYARRS_MDBLIST_SITE_URL"), MDBListKey: hosted.KeyReader(metadata.KeyMDBList)} // TraktAuth gives the Trakt key
 	ol.Register(q)
 	q.ProbeSchedule(requests.OutsideListSync, ol.ProbeSync)
-	he := &health.Engine{Store: s, Version: version, UnreadUserLists: func(ctx context.Context) map[string]string { return accounts.UnreadUserLists(ctx, s.Read()) }, ConfigUnmapped: unmapped, ConfigDir: c.ConfigDir, Publish: func(topic string, data any) { hub.Publish(topic, data) },
+	he := &health.Engine{Store: s, Version: version, StartedAt: time.Now(), UnreadUserLists: func(ctx context.Context) map[string]string { return accounts.UnreadUserLists(ctx, s.Read()) }, ConfigUnmapped: unmapped, ConfigDir: c.ConfigDir, Publish: func(topic string, data any) { hub.Publish(topic, data) },
 		Backups: backupsHealth(bm), SourcesOn: sourcesOn, SavePath: c.SavePath}
 	uc := newUpdateChecker(s)
-	switching := wireInstaller(c, s, uc, stop)
+	switching := wireInstaller(c, s, uc, bm, stop)
+	uc.Installer.Announce = announceRestart(hub, uc.Installer)
 	WireUpdateChecks(he, uc)
 	he.Register(q)
-	// History clean-up: once a day, old Events past their keep time.
+	// A Source or Downloader that answers again clears its Health row at once.
+	sr.OnRecovered = func(ctx context.Context) { he.Recovered(ctx, "source") }
+	dm.OnAnswering = func(ctx context.Context) { he.Recovered(ctx, "downloader") }
+	// History clean-up: once a day, old Events past their keep time and old
+	// finished Jobs nothing reads any more.
 	q.Handle(database.KindCleanHistory, func(ctx context.Context, r *jobs.Run) error {
 		n, err := s.PruneEvents(ctx, database.ReadHistoryKeep(ctx, s.Read()), time.Now().UTC())
-		r.SetResult(map[string]any{"removed": n})
-		return err
+		old, jerr := sources.PruneJobs(ctx, s, time.Now().UTC())
+		// The same daily pass keeps the stored answers packed and within their limit.
+		packed, dropped, serr := newStorage(s, lib).Enforce(ctx)
+		r.SetResult(map[string]any{"removed": n, "jobs": old, "packed": packed, "dropped": dropped})
+		return errors.Join(err, jerr, serr)
 	})
-	cleanup := newCleanup(s, q, lib) // clean-up rules: their daily run
+	cleanup, saved := newCleanup(s, q, lib), newSavedTrailers(s, q, pc) // clean-up rules and saved trailers
 	// Old search results: once a day, Releases nothing needs.
 	q.Handle(sources.KindCleanReleases, func(ctx context.Context, r *jobs.Run) error {
 		n, err := sources.PruneReleases(ctx, s, time.Now().UTC())
@@ -510,9 +542,8 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	bridges := &sources.BridgeService{Store: s, Vault: vault}
 	q.Handle(sources.BridgeKindCheck, bridges.HandleCheck)
 	q.ProbeSchedule(sources.BridgeKindCheck, bridges.Probe)
-	// Plex watchlists (Requests): registered here with the other kinds; the
-	// reader is set once Requests and sign-in are up, and a pass before
-	// that finds nothing to do.
+	// Plex watchlists (Requests): registered here with the other kinds; the reader
+	// is set once Requests and sign-in are up (a pass before that does nothing).
 	var watchlists atomic.Pointer[requests.Watchlists]
 	q.Handle(requests.KindPlexWatchlists, func(ctx context.Context, r *jobs.Run) error {
 		if w := watchlists.Load(); w != nil {
@@ -527,16 +558,16 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		}
 		return false, nil, nil
 	})
+	wetrakrs := registerWetrakr(q)
 	// Subtitles: searches after imports and better copies, two schedules.
 	subs := &subtitles.Service{Store: s, Live: hub, Vault: vault}
 	subs.Register(q)
-	if !c.SafeMode {
-		s.OnEvent(func(e domain.Event) {
-			if pc.On(parts.Subtitles) {
-				subs.OnEvent(e)
-			}
-		})
+	lib.VideoReplaced = func(ctx context.Context) {
+		if pc.On(parts.Subtitles) {
+			_ = subs.QueueLook(ctx) // a timed look finds it too
+		}
 	}
+	proc := newProcessor(s, q, hub, c.SafeMode, pc, subs) // a plugin changes new files after import (held back)
 	im.OnLowSpace = he.LowSpace
 	// Slots a crash left searching go back to looking before any Job runs
 	// (in safe mode nothing searches; the next normal start does it).
@@ -550,12 +581,15 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	}
 	var pluginEvents atomic.Pointer[plugins.Engine] // set once the plugins start below; their sites are wired before any Job runs
 	wireSourcePlugins(phooks.Broker, pluginEvents.Load, s.Read())
+	wireProcessPlugins(proc, phooks.Broker, pluginEvents.Load)
 	wireImportCheck(im, phooks.Broker, pluginEvents.Load, he)
+	wireReleasePolicy(sr, phooks, pluginEvents.Load, optional)
+	wirePluginLists(ol, phooks.Broker, pluginEvents.Load)
 	if err := q.Start(ctx); err != nil {
 		return err
 	}
 	defer q.Stop()
-	for p, label := range map[jobs.Pool]string{jobs.PoolCore: "Core workers", jobs.PoolIO: "Search and download workers", jobs.PoolHeavy: "Import and scan workers", jobs.PoolMigrate: "Import from other apps worker", jobs.PoolTranslate: "Subtitle translation worker", jobs.PoolMake: "Subtitle plugin worker"} {
+	for p, label := range map[jobs.Pool]string{jobs.PoolCore: "Core workers", jobs.PoolIO: "Search and download workers", jobs.PoolHeavy: "Import and scan workers", jobs.PoolMigrate: "Import from other apps worker", jobs.PoolTranslate: "Subtitle translation worker", jobs.PoolMake: "Subtitle plugin worker", jobs.PoolRescan: "Library rescan worker", jobs.PoolProcess: "File change plugin worker"} {
 		if pools[p] == 0 {
 			reg.Set(jobs.StageKey("jobs_"+string(p)), "stage", label, jobs.Off, notStarted)
 			continue
@@ -572,6 +606,8 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		_, err := q.RunSchedules(ctx, time.Now().UTC())
 		return err
 	}})
+	// Right after start, a Source that cannot be reached is tried again once its 1-minute wait is over (looked at every 15 seconds).
+	optional(jobs.Loop{Name: "startup_retry", Label: "Source retries after start", Every: 15 * time.Second, Run: sr.RetryStartup})
 	optional(jobs.Loop{Name: "stranded_imports", Label: "Stranded imports", Every: 10 * time.Minute, Run: func(ctx context.Context) error {
 		n, err := im.RequeueStranded(ctx, func(ctx context.Context, id int64) {
 			enqueue(ctx, importer.KindImport, domain.Subject{Type: "download", ID: id}, nil, fmt.Sprintf("import:%d", id))
@@ -579,13 +615,13 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		if n > 0 {
 			log.Printf("stranded show downloads: queued %d imports again", n)
 		}
-		return err
+		return errors.Join(err, im.SweepCutOff(ctx))
 	}})
 	optional(jobs.Loop{Name: "watch_folders", Label: "Watched folders", Every: importer.WatchEvery, Deadline: time.Hour, Run: im.WatchPass})
 	optional(jobs.Loop{Name: "gates", Label: "Release gates", Every: time.Minute, Run: lib.GatesPass})
 	optional(jobs.Loop{Name: "omdb_scores", Label: "IMDb, Rotten Tomatoes and Metacritic scores", Every: library.OMDbEvery, Run: lib.OMDbPass})
 	optional(jobs.Loop{Name: "trakt_ratings", Label: "Trakt ratings", Every: library.TraktEvery, Run: lib.TraktPass})
-	au, err := startAuth(ctx, s, vault, c, unmapped != "")
+	au, configFile, err := startAuth(ctx, s, vault, c, unmapped != "")
 	if err != nil {
 		return authRefused(err, hold)
 	}
@@ -598,8 +634,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		stop()
 	}
 	// exitApp is the controls' whole-app restart, restart in safe mode and
-	// shut down: the server stops cleanly and main exits, so Docker's
-	// restart policy starts the app again (unless the policy is "no").
+	// shut down: the server stops cleanly and main exits, so Docker's restart policy starts the app again (unless the policy is "no").
 	var exitCode atomic.Int32
 	exitCode.Store(-1)
 	exitApp := func(how string) error {
@@ -621,22 +656,24 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		return nil
 	}
 	sender := &alerts.Sender{Store: s, Vault: vault, Lang: func(ctx context.Context) string { return accounts.OwnerLanguage(ctx, s.Read()) },
-		Pictures: hosted.Service.Base() + "/v1/img"}
+		Pictures: hosted.Service.Base() + "/metadata/v1/img"}
 	sender.Tap = func(m alerts.Message) { tellPlugins(pluginEvents.Load(), m) }
 	sender.Watch(ctx)
+	go sender.RunSummary(ctx)
 	sender.WatchPlugins(ctx, func(ev string, id int64, p alerts.Payload) {
 		if pe := pluginEvents.Load(); pe != nil {
 			pe.DeliverEvent(ev, id, p)
 		}
 	})
-	media := &mediaservers.Linker{Store: s, Vault: vault, Paused: c.SafeMode, Asked: requests.AskedForLabels(s),
-		Langs: mediaservers.TrackLanguages{Norm: subtitles.NormLanguage, Match: subtitles.LangMatches, Three: subtitles.ThreeLetter}, Trakt: ol.TraktAuth}
+	media := &mediaservers.Linker{Store: s, Vault: vault, Paused: c.SafeMode, Hold: proc.Hold, Asked: requests.AskedForLabels(s), Favs: requests.FavouriteList(s), PluginServer: pluginMediaServer(phooks),
+		Langs: mediaservers.TrackLanguages{Norm: subtitles.NormLanguage, Match: subtitles.LangMatches, Three: subtitles.ThreeLetter}, Trakt: ol.TraktAuth, Simkl: ol.SimklAuth}
 	reg.AlsoWait(func() { media.Stop(); media.Wait() })
 	au.SetMediaLinks(accounts.MediaLinks{Servers: media.LinkServers, Accounts: media.ServerAccounts, Linked: media.ReadWatchHistorySoon,
-		Forget: func(ctx context.Context, kind string) error { return mediaservers.RemoveKind(ctx, s, vault, kind) }, Libraries: media.AccountLibraries, Make: media.MakeAccount, Unmake: media.RemoveAccount})
+		Forget: func(ctx context.Context, kind string) error { return mediaservers.RemoveKind(ctx, s, vault, kind) }, Libraries: media.AccountLibraries, Make: media.MakeAccount, Unmake: media.RemoveAccount, Template: media.TemplateAccount, TurnOff: media.TurnOffAccount, Plex: media.PlexServers, PlexMachine: media.PlexMachine, Owners: media.OwnerServers})
 	reg.AlsoWait(he.Wait)
 	if !c.SafeMode {
 		media.Watch(ctx)
+		media.CatchUp(ctx, recovering)
 		lib.WatchIDFiles()
 	}
 	optional(jobs.Loop{Name: "pack_watched", Label: "Season packs watched check", Every: 15 * time.Minute, Run: func(ctx context.Context) error {
@@ -647,15 +684,26 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		return media.AdvancePacks(ctx, ids, dm.Advance)
 	}})
 	optional(jobs.Loop{Name: "watch_history", Label: "Watch history read", Every: 30 * time.Minute, Run: media.CheckPeopleAndHistory}) // removed people; history only while it is on
-	optional(jobs.Loop{Name: "owned_titles", Label: "Owned titles read", Every: 30 * time.Minute, Run: media.ReadOwned})               // only libraries counted as owned
-	optional(jobs.Loop{Name: "plex_labels", Label: "Plex labels", Every: 15 * time.Minute, Run: media.LabelPass})                      // only while the owner keeps it on
-	optional(jobs.Loop{Name: "default_tracks", Label: "Default tracks", Every: 15 * time.Minute, Run: media.TracksPass})               // only while the owner keeps it on
+	optional(jobs.Loop{Name: "plex_playback", Label: "Playback", Every: mediaservers.PlaybackPollInterval, Deadline: 20 * time.Second, Run: media.PollPlayback})
+	optional(jobs.Loop{Name: "owned_titles", Label: "Owned titles read", Every: 30 * time.Minute, Run: media.ReadOwned}) // only libraries counted as owned
+	optional(jobs.Loop{Name: "plex_labels", Label: "Plex labels", Every: 15 * time.Minute, Run: media.LabelPass})        // only while the owner keeps it on
+	media.Art = lib
+	optional(jobs.Loop{Name: "plex_artwork", Label: "Plex posters and artwork", Every: 30 * time.Minute, Run: media.ArtworkPass})           // only while the owner keeps it on
+	optional(jobs.Loop{Name: "default_tracks", Label: "Default tracks", Every: 15 * time.Minute, Run: media.TracksPass})                    // only while the owner keeps it on
+	optional(jobs.Loop{Name: "media_favourites", Label: "Jellyfin and Emby favourites", Every: 15 * time.Minute, Run: media.FavouritePass}) // only while the owner keeps it on
 	defer sender.Wait()
-	requestsSvc := &requests.Service{Store: s, Library: lib, Metadata: md, Alerts: sender, Live: hub, AnimeMap: hosted.Service.AnimeMap}
+	requestsSvc := &requests.Service{Store: s, Library: lib, Metadata: md, Alerts: sender, Live: hub, AnimeMap: hosted.Service.AnimeMap, Unfavourite: media.Unfavourite}
 	readyCheck.Store(requestsSvc)
 	optional(jobs.Loop{Name: "wishlist", Label: "Requests ready check", Every: 30 * time.Second, Run: func(ctx context.Context) error {
 		requestsSvc.FillAskDetailsLater() // imported asks' names, until found
-		if _, err := requestsSvc.CheckReady(ctx); err != nil {
+		_, err := requestsSvc.CheckReady(ctx)
+		return err
+	}})
+	// Follows go with the title's part, so their notices run on their own and
+	// keep going while the Requests are off. A followed movie may also be told
+	// by the ready check above; each follower still hears it once.
+	optional(jobs.Loop{Name: "follow_notices", Label: "Follow notices", Every: 30 * time.Second, Run: func(ctx context.Context) error {
+		if _, err := requestsSvc.TellMovieFollows(ctx); err != nil {
 			return err
 		}
 		if _, err := requestsSvc.SendEpisodeNotices(ctx); err != nil {
@@ -671,7 +719,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 		Token: au.PlexToken, ClientID: au.PlexClientID, Owner: au.PlexOwnerLink,
 		PlexTV: env(accounts.EnvPlexURL, requests.DefaultPlexTV), Community: env("HOLYARRS_PLEX_COMMUNITY_URL", requests.DefaultPlexCommunity)}
 	watchlists.Store(plexWatch)
-	requestsSvc.WatchAdd = plexWatch.Push
+	wetrakr := startWetrakr(requestsSvc, vault, version, plexWatch.Push, wetrakrs)
 	go requestsSvc.BackfillParts(context.Background())
 	requestsSvc.WatchEpisodes()
 	requestsSvc.WatchTMDBFollows()
@@ -683,29 +731,26 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	}
 	reg.Set(jobs.StageKey("events"), "stage", "Event hooks", jobs.Running, "")
 	defer requestsSvc.Wait()
-	// Deezer marks and artist bios come from the metadata server; only the
-	// direct stand-in (a Deezer stand-in in tests, or
-	// HOLYARRS_DIRECT_SOURCES=1) is asked directly.
-	serverDeezer, serverDeezerAlbum, serverBio := hosted.Service.MusicDeezerArtist, hosted.Service.MusicDeezerAlbum, hosted.Service.MusicArtistBio
-	if pictures != nil {
-		serverDeezer, serverDeezerAlbum, serverBio = nil, nil, nil
-	}
 	// Artist packages are copied to disk on a schedule (no credential sent);
 	// the hosted music source answers from them first.
 	pkgs, own := &music.PackageSync{Store: s, Source: hosted.Service}, ownExtras(hosted)
 	hosted.Service.SetLocalMusic(pkgs)
-	// Plugins stop before run returns, so none outlives HolyArrs (also in
-	// safe mode, where one can still be started by hand).
+	// Plugins stop before run returns, so none outlives HolyArrs (also in safe mode, where one can still be started by hand).
 	pe := startPlugins(ctx, c, key, version, phooks, sender)
+	pe.Removed = pluginRemoved(ctx, dm)
 	pluginEvents.Store(pe)
+	uc.MetadataOn, uc.AddonUpdatesOn = hosted.Modes.Server, pe.AutoUpdatesOn
 	defer pe.StopAll()
+	runSiteCards(ctx, siteList, pe, s.Read(), hub)
+	au.SetPluginThemes(pe.Themes)
+	packs := newThemePacks(c, pe, au)
 	langs := newLanguages(c, pe, func() bool { return accounts.HasOwner(ctx, s.Read()) })
-	a := buildHandlers(services{Plugins: pe, PluginHooks: phooks, Languages: langs, Bridges: bridges, Packages: pkgs, Library: lib, Lists: ol, Store: s, Queue: q, Live: hub, Metadata: md, Version: version, Auth: au, Backups: bm, Restart: restart,
-		Secrets: vault, TraktBase: os.Getenv("HOLYARRS_TRAKT_URL"), MetadataUp: metadataUp(hosted), MetadataOwnTMDB: func(ctx context.Context) bool { return hosted.OwnKey || hosted.Fallback.Ready(ctx) }, MetadataModes: hosted.Modes, MetadataTest: hosted.TestKey, MetadataEnvKey: hosted.OwnKey, ServiceTop: hosted.Service.ServiceTop, TrailerPick: func(ctx context.Context, kind, id, lang string) (string, error) {
+	a := buildHandlers(services{Plugins: pe, PluginHooks: phooks, Languages: langs, ThemePacks: packs, Bridges: bridges, SiteCards: siteList, Packages: pkgs, Library: lib, Lists: ol, Store: s, Queue: q, Live: hub, Metadata: md, Version: version, Auth: au, Backups: bm, Restart: restart,
+		Secrets: vault, TraktBase: os.Getenv("HOLYARRS_TRAKT_URL"), MetadataUp: metadataUp(hosted), MetadataOwnTMDB: func(ctx context.Context) bool { return hosted.OwnKey || hosted.Fallback.Ready(ctx) }, MetadataModes: hosted.Modes, OwnAddresses: hosted.OwnAddresses, MetadataTest: hosted.TestKey, MetadataEnvKey: hosted.OwnKey, ServiceTop: hosted.Service.ServiceTop, TrailerPick: func(ctx context.Context, kind, id, lang string) (string, error) {
 			t, err := hosted.Service.TrailerPick(ctx, kind, id, lang)
 			return t.Key, err
-		}, AnimeMap: hosted.Service.AnimeMap, ExtraArt: metadata.ModeArt(hosted.Modes, hosted.Service.Art, own.Art), ImageBase: hosted.Service.Base() + "/v1/img", MusicControl: hosted.Service.Control, ArtistVideos: hosted.Service.ArtistVideos, ExtraRatings: phooks.WithPluginRatings(metadata.ModeRatings(hosted.Modes, hosted.Service.Ratings, own.Ratings)), CountryCount: hosted.Gate.SetCountryCount, WikiTitle: hosted.Service.WikiTitle, WikiPerson: hosted.Service.WikiPerson, AwardWinners: hosted.Service.AwardWinners, Alerts: sender, Asks: requestsSvc, Watchlists: plexWatch, Search: sr, Downloads: dm, DLSync: dls, Health: he, Updates: uc, Media: media, Cleanup: cleanup, Subtitles: subs, States: reg, SafeMode: c.SafeMode, Parts: pc, ExitApp: exitApp, Mover: mover,
-		Log: applogs, ConfigDir: c.ConfigDir, SavePath: c.SavePath, URLBase: c.URLBase, Deps: ownPictures(musicDeps(hosted.Service, serverDeezer, serverDeezerAlbum, serverBio), hosted, version)})
+		}, AnimeMap: hosted.Service.AnimeMap, ExtraArt: metadata.ModeArt(hosted.Modes, hosted.Service.Art, own.Art), ImageBase: hosted.Service.Base() + "/metadata/v1/img", MusicControl: hosted.Service.Control, ArtistVideos: hosted.Service.ArtistVideos, PluginDetails: phooks.PluginDetails, ExtraRatings: phooks.WithPluginRatings(metadata.ModeRatings(hosted.Modes, hosted.Service.Ratings, own.Ratings)), CountryCount: hosted.Gate.SetCountryCount, WikiTitle: hosted.Service.WikiTitle, WikiPerson: hosted.Service.WikiPerson, AwardWinners: hosted.Service.AwardWinners, Alerts: sender, Asks: requestsSvc, Watchlists: plexWatch, Wetrakr: wetrakr, Search: sr, Downloads: dm, DLSync: dls, Health: he, Updates: uc, Media: media, Cleanup: cleanup, Subtitles: subs, States: reg, SafeMode: c.SafeMode, Parts: pc, ExitApp: exitApp, Mover: mover,
+		Log: applogs, ConfigDir: c.ConfigDir, SavePath: c.SavePath, URLBase: c.URLBase, Deps: musicSources})
 	// "Count this install" rides on every request to the metadata server.
 	a.ApplyCountryCount(ctx)
 	// The arr API's webhook records hear of every import, as Alerts do.
@@ -722,7 +767,7 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	for _, l := range a.MusicLoops() {
 		optional(l)
 	}
-	for _, l := range a.Trailers().Loops() {
+	for _, l := range append(a.Trailers().Loops(), saved.loop(a.Trailers())) {
 		optional(l)
 	}
 	startTrailers(a.Trailers(), he)
@@ -738,63 +783,16 @@ func serve(ctx context.Context, c config, o runOpts) error {
 	// The first start of a new version brings the language packs up to date
 	// before the app opens, so people keep seeing their language.
 	keepLanguages(ctx, langs, func() []string { return accounts.AccountLanguages(ctx, s.Read()) })
-	swap.set(routes(a, c))
+	app := configured(ctx, routes(a, c), a, au, s, configFile)
+	swap.set(app)
+	defer startRequestsListener(ctx, c, app)()
 	logs.Alwaysf("holyarrs %s: config %s, listening on %s%s", version, c.ConfigDir, ln.Addr(), c.URLBase)
 	if o.ready != nil {
 		o.ready(reg, ln.Addr().String())
 	}
-	markReady(ctx, ln.Addr().String()+c.URLBase)
+	markReady(ctx, ln.Addr().String())
 	if err := <-served; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	if restarting.Load() {
-		return errRestart
-	}
-	if switching.Load() {
-		return errSwitch
-	}
-	if code := exitCode.Load(); code >= 0 {
-		return errAppExit{int(code)}
-	}
-	return nil
-}
-
-func main() {
-	plugins.RunSandboxHelper()
-	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
-		os.Exit(healthcheckCmd())
-	}
-	if len(os.Args) > 1 && (os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-h") {
-		printHelp(os.Stdout)
-		return
-	}
-	// FILE__, UMASK and PUID/PGID come first, for the server and for every
-	// command that opens the database, so a root docker exec never leaves
-	// root-owned files. Started as root on Linux this restarts as PUID:PGID.
-	if err := startup.StartRunAs(configDirArg(os.Args[1:])); err != nil {
-		log.Printf("holyarrs: %v", err)
-		os.Exit(1)
-	}
-	// After FILE__ so FILE__HOLYARRS__AUTH__APIKEY works too.
-	applyArrNames()
-	if code, ok := subcommand(os.Args[1:]); ok {
-		os.Exit(code)
-	}
-	c, err := parseFlags(os.Args[1:], os.Stderr)
-	if err != nil {
-		os.Exit(2)
-	}
-	launchUpdate(c)
-	var ex errAppExit
-	if err := run(c); errors.Is(err, errRestart) {
-		log.Printf("holyarrs: stopping so the restore is put in place on the next start")
-		os.Exit(exitRestart)
-	} else if errors.Is(err, errSwitch) {
-		switchVersion()
-	} else if errors.As(err, &ex) {
-		log.Printf("holyarrs: stopped as asked for from the controls (exit %d)", ex.code)
-		os.Exit(ex.code)
-	} else if err != nil {
-		log.Fatalf("holyarrs: %v", err)
-	}
+	return stopReason(&restarting, switching, &exitCode)
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { changed } from './sheet-form.ts';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	// Chip list with a text box that turns typed words into tags, and a list of tags already in use under it.
 	import { onMount, tick } from 'svelte';
@@ -38,8 +39,11 @@
 		value = addTags(value, text);
 		text = '';
 	}
+	// A tag added or taken off with a press counts as a change, like typing one.
+	const said = () => changed(input?.parentElement);
 	function pick(tag: string) {
 		value = addTags(value, tag);
+		said();
 		text = '';
 		close();
 	}
@@ -76,6 +80,7 @@
 			close();
 		} else if (e.key === 'Backspace' && !text && value.length) {
 			value = value.slice(0, -1);
+			said();
 		}
 	}
 
@@ -113,7 +118,7 @@
 <div class="ti" data-testid={testid}>
 	{#if value.length}
 		<div class="chips" role="group" aria-label={t('ui.tagInput.tags')}>
-			{#each value as t (t)}<Chip label={t} onremove={disabled ? undefined : () => (value = value.filter((x) => x !== t))} />{/each}
+			{#each value as t (t)}<Chip label={t} onremove={disabled ? undefined : () => ((value = value.filter((x) => x !== t)), said())} />{/each}
 		</div>
 	{/if}
 	<input
@@ -167,12 +172,12 @@
 	/* The same panel as Popover and Menu. */
 	.list {
 		position: fixed; z-index: 70; max-width: calc(100vw - 24px); max-height: min(40dvh, 264px); overflow: auto; overscroll-behavior: contain;
-		padding: 6px; border-radius: 14px; background: var(--surface-1); color: var(--text);
+		padding: 6px; border-radius: calc(14px * var(--radius-scale, 1)); background: var(--surface-1); color: var(--text);
 		box-shadow: var(--shadow-lift), 0 0 0 1px light-dark(var(--line), transparent);
 	}
 	:global(html[data-tint]) .list { background: color-mix(in srgb, var(--tint-bg, #1d1d22) 86%, #fff); color: #fff; }
-	.opt { display: flex; align-items: center; min-height: 36px; padding-inline: 10px; border-radius: 8px; font: var(--t-callout); font-size: 15px; cursor: pointer; overflow-wrap: anywhere; }
+	.opt { display: flex; align-items: center; min-height: 36px; padding-inline: 10px; border-radius: calc(8px * var(--radius-scale, 1)); font: var(--t-callout); font-size: 15px; cursor: pointer; overflow-wrap: anywhere; }
 	.opt:hover { background: var(--surface-3); }
-	.opt.on { background: var(--surface-3); box-shadow: inset 0 0 0 2px var(--accent); }
+	.opt.on { background: var(--surface-3); box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--text) 35%, transparent); }
 	@media (pointer: coarse) { .opt { min-height: 44px; } }
 </style>

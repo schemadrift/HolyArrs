@@ -530,3 +530,90 @@ func TestProxyStripsUnknownUpgrade(t *testing.T) {
 		t.Errorf("h2c upgrade reached the far side: %q", got)
 	}
 }
+
+// A quick stop and start registers a plugin again while its last handle is
+// still open: the new one takes over and the old listener closes.
+func TestProxyRegisterTwice(t *testing.T) {
+	p := &Proxy{}
+	first, err := p.Register("t", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		h   *ProxyHandle
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		h, err := p.Register("t", nil, nil)
+		done <- result{h, err}
+	}()
+	var second *ProxyHandle
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		second = r.h
+	case <-time.After(5 * time.Second):
+		t.Fatal("registering the same plugin again hangs")
+	}
+	defer second.Close()
+	if !first.closed.Load() {
+		t.Error("the old handle is still open")
+	}
+	first.Close() // the stopped run's own late close
+	second.block("x.example.com", 443, "test")
+	if n, _ := p.Blocked("t"); n != 1 {
+		t.Errorf("blocked = %d, want 1: the new handle is not the registered one", n)
+	}
+}
+
+// Offline mode: the plugin proxy refuses HolyArrs names before any lookup,
+// even when one is on the plugin's list; other names still go through.
+func TestProxyOfflineRefusesHolyArrs(t *testing.T) {
+	t.Setenv("HOLYARRS_OFFLINE", "on")
+	r := newProxyRig(t, []string{"api.holyarrs.com", "listed.example.com"}, nil)
+	pub := []netip.Addr{netip.MustParseAddr("93.184.216.34")}
+	r.answer["api.holyarrs.com"], r.answer["listed.example.com"] = pub, pub
+	if got := r.connect(t, "api.holyarrs.com:443", r.h.token); got != 403 {
+		t.Fatalf("HolyArrs name while offline = %d, want 403", got)
+	}
+	if r.calls["api.holyarrs.com"] != 0 {
+		t.Fatal("HolyArrs name looked up while offline")
+	}
+	if got := r.connect(t, "listed.example.com:443", r.h.token); got != 200 {
+		t.Fatalf("other name while offline = %d, want 200", got)
+	}
+}
+
+// A host that is allowed but down is not a refusal: 403 would read as a
+// sign-in the far side turned down. A refusal says it came from HolyArrs.
+func TestProxyTellsDownFromRefused(t *testing.T) {
+	r := newProxyRig(t, nil, []string{"down.home.arpa:9091", "gone.home.arpa:9091"})
+	r.answer["down.home.arpa"] = []netip.Addr{netip.MustParseAddr("10.0.0.1")}
+	r.p.Dial = func(context.Context, string, string) (net.Conn, error) { return nil, errors.New("refused") }
+	pu := "http://p:" + r.h.token + "@" + r.h.Addr().String()
+	c := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return url.Parse(pu) }}}
+	for _, tc := range []struct {
+		host, why string
+		want      int
+	}{
+		{"down.home.arpa:9091", "could not connect", 502},
+		{"gone.home.arpa:9091", "name not found", 502},
+		{"other.home.arpa:9091", "not on its list", 403},
+		{"down.home.arpa:22", "port not allowed", 403},
+	} {
+		if got := r.connect(t, tc.host, r.h.token); got != tc.want {
+			t.Errorf("CONNECT %s = %d, want %d", tc.host, got, tc.want)
+		}
+		resp, err := c.Get("http://" + tc.host + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if why := resp.Header.Get("X-HolyArrs-Refused"); resp.StatusCode != tc.want || why != tc.why {
+			t.Errorf("GET %s = %d %q, want %d %q", tc.host, resp.StatusCode, why, tc.want, tc.why)
+		}
+	}
+}

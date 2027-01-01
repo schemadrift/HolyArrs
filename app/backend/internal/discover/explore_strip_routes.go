@@ -16,6 +16,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/jobs"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	engine "github.com/HolyArrs/holyarrs/app/backend/internal/suggest"
 )
@@ -120,7 +121,7 @@ func (h *Handlers) exploreStrip(w http.ResponseWriter, r *http.Request) {
 	now := h.Explore.Now()
 	moment, _ := ExploreMoment(r, now)
 	member := h.UserID(r)
-	max := h.KidMax(r)
+	max := h.KidMax(r).Max
 	rows, ok := StripRows(r)
 	if !ok {
 		webserver.Fail(w, http.StatusBadRequest, "at most 40 row values of up to 80 characters")
@@ -245,7 +246,7 @@ func (h *Handlers) stripTasteRefs(ctx context.Context, member int64, kid bool, n
 			return t, err
 		}
 	}
-	if err := read(`SELECT t.kind, json_extract(t.source_ids, '$.tmdb'), t.genres FROM follows f JOIN titles t ON t.id = f.title_id
+	if err := read(`SELECT t.kind, `+mediafiles.CardID("t.")+`, t.genres FROM follows f JOIN titles t ON t.id = f.title_id
 		WHERE f.user_id = ? AND t.kind IN ('movie', 'show')`, libScan(1), member); err != nil {
 		return nil, err
 	}
@@ -254,7 +255,7 @@ func (h *Handlers) stripTasteRefs(ctx context.Context, member int64, kid bool, n
 		return nil, err
 	}
 	if !kid {
-		if err := read(`SELECT kind, json_extract(source_ids, '$.tmdb'), genres FROM titles
+		if err := read(`SELECT kind, `+mediafiles.CardID("")+`, genres FROM titles
 			WHERE kind IN ('movie', 'show') AND state != 'removed' AND json_extract(source_ids, '$.tmdb') IS NOT NULL
 			ORDER BY created_at DESC, id DESC LIMIT 200`, libScan(0.25)); err != nil {
 			return nil, err
@@ -306,7 +307,7 @@ func (h *Handlers) stripTaste(ctx context.Context, member int64, kid bool, now t
 					t.Genres = kw.Genres
 				}
 			}
-		} else if len(missing) < stripKeywordFetches {
+		} else if len(missing) < stripKeywordFetches && metadata.OnTMDB(ref.kind, ref.tmdbID) {
 			missing = append(missing, ref)
 		}
 		titles = append(titles, t)

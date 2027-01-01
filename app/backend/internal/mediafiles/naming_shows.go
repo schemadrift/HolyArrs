@@ -112,11 +112,12 @@ var EpisodeNamer func(tmdbID string, season int, lang string) map[int]string
 // language, where it has them. Only aired order: the other orders number
 // episodes differently than TMDB's seasons.
 func episodesInLanguage(s NamingSettings, f EpisodeFacts) EpisodeFacts {
-	if s.TitleLanguage == "" || s.TitleLanguage == "en" || f.TMDB == "" || EpisodeNamer == nil ||
+	id := TrustedTMDB("show", f.TMDB, f.TVDB, f.TVmaze)
+	if s.TitleLanguage == "" || s.TitleLanguage == "en" || id == "" || EpisodeNamer == nil ||
 		(f.Order != OrderAired && f.Order != "") || len(f.Titles) == 0 {
 		return f
 	}
-	names := EpisodeNamer(f.TMDB, f.Season, s.TitleLanguage)
+	names := EpisodeNamer(id, f.Season, s.TitleLanguage)
 	if len(names) == 0 {
 		return f
 	}
@@ -165,8 +166,10 @@ func EpisodeFile(s NamingSettings, f EpisodeFacts) string {
 }
 
 // SeasonFolder names the folder of one season ("" when season folders are
-// off); season 0 goes to the specials folder.
-func SeasonFolder(s NamingSettings, season int) string {
+// off); season 0 goes to the specials folder. The pattern may use the
+// show's own words (name, year, ids), never a file's, so one season stays
+// in one folder.
+func SeasonFolder(s NamingSettings, show NameFacts, season int) string {
 	s.fillShows()
 	s = s.For(PartShows)
 	if !s.SeasonFolders {
@@ -175,7 +178,23 @@ func SeasonFolder(s NamingSettings, season int) string {
 	if season == 0 {
 		return capName(clean(s, s.SpecialsFolder), MaxComponent)
 	}
-	return capName(renderVals(s, s.SeasonFolderPattern, map[string]string{"season": fmt.Sprint(season), "season_padded": fmt.Sprintf("%02d", season)}), MaxComponent)
+	show = inLanguage(s, "show", show)
+	show = NameFacts{Title: show.Title, Year: show.Year, TMDB: show.TMDB, TVDB: show.TVDB, IMDB: show.IMDB, lang: show.lang}
+	vals := values(show)
+	vals["season"], vals["season_padded"] = fmt.Sprint(season), fmt.Sprintf("%02d", season)
+	// A season folder is found again by its name: the show name in it stays as it was.
+	vals[keyOldWords] = "1"
+	// A long show name is shortened, never the season number after it.
+	long := "title"
+	for _, w := range []string{"sort_title", "title_year", "sort_title_year"} {
+		if UsesWord(s.SeasonFolderPattern, w) {
+			long = w
+		}
+	}
+	if long == "title_year" && strings.Contains(wordKey(s.SeasonFolderPattern), "cleantitleyear") {
+		long = "title" // {Series CleanTitleYear} is made from it
+	}
+	return fit(s, s.SeasonFolderPattern, vals, long, MaxComponent)
 }
 
 // ShowFolder renders a show folder name from the show folder pattern.
@@ -194,5 +213,5 @@ func ShowFolder(s NamingSettings, f NameFacts) string {
 // with forward slashes: the show folder, the season folder, the file. An
 // import and a rename both use it, so a rename preview is what a rename does.
 func EpisodePath(s NamingSettings, showFolder string, f EpisodeFacts) string {
-	return path.Join(showFolder, SeasonFolder(s, f.Season), EpisodeFile(s, f))
+	return path.Join(showFolder, SeasonFolder(s, f.NameFacts, f.Season), EpisodeFile(s, f))
 }

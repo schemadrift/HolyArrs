@@ -511,6 +511,11 @@ func TestOptionalJournalDoesNotBindReusedIDs(t *testing.T) {
 			if err := database.Get(ctx, w.s.Read(), "slots", w.slotID, &sl); err != nil {
 				t.Fatal(err)
 			}
+			// The new rows must be stamped later than the old ones; a coarse
+			// clock (Windows) can hand out the same time otherwise.
+			for !time.Now().UTC().After(rel.CreatedAt) || !time.Now().UTC().After(sl.CreatedAt) {
+				time.Sleep(time.Millisecond)
+			}
 			if err := w.s.Write(ctx, func(tx *sql.Tx) error {
 				if _, err := tx.Exec("UPDATE downloader_attempts SET state = ? WHERE id = ?", state, old.ID); err != nil {
 					return err
@@ -526,6 +531,11 @@ func TestOptionalJournalDoesNotBindReusedIDs(t *testing.T) {
 				if _, err := database.Insert(tx, "slots", &sl, domain.System); err != nil {
 					return err
 				}
+				// A Slot id is never handed out again on its own, so put it back.
+				if _, err := tx.Exec("UPDATE slots SET id = ? WHERE id = ?", w.slotID, sl.ID); err != nil {
+					return err
+				}
+				sl.ID = w.slotID
 				if _, err := database.Insert(tx, "releases", &rel, domain.System); err != nil {
 					return err
 				}
@@ -690,6 +700,11 @@ func TestOptionalJournalPackDoesNotBindRecreatedSecondarySlot(t *testing.T) {
 			if _, err := database.Insert(tx, "slots", &second, domain.System); err != nil {
 				return err
 			}
+			// A Slot id is never handed out again on its own, so put it back.
+			if _, err := tx.Exec("UPDATE slots SET id = ? WHERE id = ?", originalID, second.ID); err != nil {
+				return err
+			}
+			second.ID = originalID
 			_, err := tx.Exec("UPDATE slots SET created_at = ? WHERE id = ?", database.FormatTime(originalCreated.Add(time.Hour)), second.ID)
 			return err
 		}); err != nil {

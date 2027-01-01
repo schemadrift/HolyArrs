@@ -22,14 +22,23 @@ var (
 	reMultiSeason = regexp.MustCompile(`(?i)\bS(\d{1,2})` + sep + `?-` + sep + `?S(\d{1,2})\b`)
 	// "S01-03", "S01.S02.S03", "Season 1-3", "Seasons 1 - 3", "Seasons 1 to 3".
 	reSeasonRange = regexp.MustCompile(`(?i)\b(?:S(\d{1,2})-(\d{1,2})|S(\d{1,2})(?:[\s.]S\d{1,2})*[\s.]S(\d{1,2})|Season` + sep + `?(\d{1,2})-(\d{1,2})|Seasons` + sep + `?(\d{1,2})` + sep + `?(?:-|to)` + sep + `?(\d{1,2}))\b`)
+	// "S01 and S02", "S01 & S02", "S01 + S02", "S01, S02 and S03",
+	// "Season 1 and 2", "Seasons 1, 2 and 3": a list of seasons.
+	seasonJoin     = `(?:` + sep + `*[,&+]` + sep + `*(?:and` + sep + `+)?|` + sep + `+and` + sep + `+)`
+	reSeasonList   = regexp.MustCompile(`(?i)\b(?:S(\d{1,2})|Seasons?` + sep + `?(\d{1,2}))((?:` + seasonJoin + `(?:S\d{1,2}|Season` + sep + `?\d{1,2}|\d{1,2})\b)+)`)
+	reListItem     = regexp.MustCompile(`(?i)(S|Season` + sep + `?)?(\d{1,2})`)
+	reListChannels = regexp.MustCompile(`^[.,]\d(?:\D|$)`)
+	// The word after a list that ends in a bare number.
+	reListNext = regexp.MustCompile(`^[\s._\-\[(]*([^\s._\-\[\]()]*)`)
 	// S01E05, S01.E05, S01-E05, S01 - E05, S01.Ep05, ValleyS01E05, S01E05a,
 	// then more episodes: E06, -06, -E06, +E06, &E06, .S01E06, " - S01E06".
 	reEpisodes = regexp.MustCompile(`(?i)(?:\b|(?-i:[a-z]))S` + seasonNum + seGap + `Ep?\.?(\d{1,4})(?-i:[ab])?((?:(?:` + sep + `?[-+&]?` + sep + `?|\s-\s)(?:S\d{1,4})?Ep?\d{1,4}|-\d{1,4})*)(?:v(\d))?\b`)
 	reEpMore   = regexp.MustCompile(`(?i)(-)?` + sep + `?(?:S(\d{1,4}))?(?:Ep?)?(\d{1,4})`)
 	// "Season 1 Episode 5".
-	reSeasonEpisode = regexp.MustCompile(`(?i)\bSeason` + sep + `?(\d{1,3})` + sep + `?(?:-` + sep + `?)?Episode` + sep + `?(\d{1,4})\b`)
+	reSeasonEpisode = regexp.MustCompile(`(?i)\bSeason` + sep + `?(\d{1,3})` + sep + `?(?:-` + sep + `?)?Episode` + sep + `?(\d{1,4})(?:v(\d))?\b`)
 	// 1x05, 1x5, 2016x05, then -06, x06, " - 1x06".
-	reCross      = regexp.MustCompile(`(?i)(?:^|[\s._\-\[(])(\d{1,2}|(?:19|20)\d\d)x(\d{1,3})((?:-x?\d{1,3}|x\d{1,3}|(?:\s?-\s?|[._])\d{1,2}x\d{1,3})*)\b`)
+	// The second letter in [xх] is Cyrillic; Russian trackers write it.
+	reCross      = regexp.MustCompile(`(?i)(?:^|[\s._\-\[(])(\d{1,2}|(?:19|20)\d\d)[xх](\d{1,3})((?:-[xх]?\d{1,3}|[xх]\d{1,3}|(?:\s?-\s?|[._])\d{1,2}[xх]\d{1,3})*)\b`)
 	reCrossMore  = regexp.MustCompile(`\d{1,3}$`)
 	reDailyYMD   = regexp.MustCompile(`\b((?:19|20)\d\d)[\s._-](\d\d)[\s._-](\d\d)\b`)
 	reDailyDMY   = regexp.MustCompile(`\b(\d\d)[\s._-](\d\d)[\s._-]((?:19|20)\d\d)\b`)
@@ -46,22 +55,52 @@ var (
 	// "[05]", "[01-12]", "Title E112", "Title Episode 112", "- 01~12".
 	reAnimeBare  = regexp.MustCompile(`\s(\d{2,4})(?:v(\d))?\s*(?:[\[(]|$)`)
 	reAnimeBrack = regexp.MustCompile(`\[(\d{2,4})(?:-(\d{2,4}))?\]`)
-	// "E02", "Ep02", "Episode 2" with no season.
-	reBareEp = regexp.MustCompile(`(?i)\b(?:E|Ep|Episode` + sep + `?)(\d{1,4})\b`)
+	// reAnimeParen is a batch's range in round brackets: "Show (01-12) [Batch]".
+	reAnimeParen = regexp.MustCompile(`\s\((\d{1,4})\s?[-~]\s?(\d{1,4})\)`)
+	// reAnimeRange is a batch's range with no brackets, right before the tags
+	// or the end: "Show 001-367 (Seasons 1-10) [1080p]", "Show 01 ~ 26". A
+	// spaced dash stays out: in "Copper 13 - 25" the 13 is part of the title.
+	// A version ("01-12v2") or an end word ("01-12 END") may follow it.
+	reAnimeRange = regexp.MustCompile(`(?i)\s(\d{2,4})(?:-|\s?~\s?)(\d{2,4})(?:v\d)?(?:\s+(?:END|Fin|Final|Complete|Batch))?\s*(?:[\[(]|$)`)
+	// A word that makes such a range count something else ("Season 01-03").
+	reNotRange = regexp.MustCompile(`(?i)\b(?:Seasons?|Series|Episodes?|Eps?\.?|Parts?|Movies?|Films?|Vol(?:ume)?s?\.?|OVAs?|OADs?|Specials?|Dis[ck]s?|BD|DVD|CD)$`)
+	// reSeasonBefore is a season named before such a range ("Show S2 (13-24)"),
+	// which makes it a pack of that season instead.
+	reSeasonBefore = regexp.MustCompile(`(?i)\b(?:S\d{1,2}|Season\s?\d{1,2}|\d{1,2}(?:st|nd|rd|th)\s+Season)\b`)
+	// "E02", "Ep02", "Episode 2" with no season, "E02v2" for its second version.
+	reBareEp = regexp.MustCompile(`(?i)\b(?:E|Ep|Episode` + sep + `?)(\d{1,4})(?:v(\d))?\b`)
 	// "2of6", "2.of.6".
 	reOf = regexp.MustCompile(`(?i)\b(\d{1,2})` + sep + `?of` + sep + `?(\d{1,2})\b`)
 	// Spanish "[Cap.105]" (season 1, episode 05), Turkish "1.Sezon.05.Bolum".
-	reCap   = regexp.MustCompile(`(?i)\bCap[.\s]?(\d{1,2})(\d\d)\b`)
-	reSezon = regexp.MustCompile(`(?i)\b(\d{1,2})` + sep + `Sezon` + sep + `(\d{1,4})` + sep + `B[oö]l[uü]m\b`)
+	reCap = regexp.MustCompile(`(?i)\bCap[.\s]?(\d{1,2})(\d\d)(?:[_\s](\d{1,2})(\d\d))?\b`)
+	// "Title - Temporada 1 [HDTV][Cap.101]": the season word before the brackets.
+	reTemporadaEnd = regexp.MustCompile(`(?i)[-_.\s]+Temporada[-_.\s]+\d{1,2}[-_.\s]*$`)
+	reSezon        = regexp.MustCompile(`(?i)\b(\d{1,2})` + sep + `Sezon` + sep + `(\d{1,4})` + sep + `B[oö]l[uü]m\b`)
 	// A season alone; a year is a season only after an S (S2016), never
 	// after a word ("The Season 2019" is a movie).
-	reSeason = regexp.MustCompile(`(?i)\b(?:S(\d{1,2}|(?:19|20)\d\d)|(?:Season|Stagione|Saison|Temporada|Staffel)` + sep + `?(\d{1,2}))\b`)
+	reSeason = regexp.MustCompile(`(?i)\b(?:S(\d{1,2}|(?:19|20)\d\d)|(?:Season|Stagione|Saison|Temporada|Staffel|S[eé]ri[ea]|Sez[oó]na|Řada)` + sep + `?(\d{1,2}))\b`)
 	// "Сезон: 1" (Russian trackers);  does not see Cyrillic letters.
 	reSeasonCyr = regexp.MustCompile(`(?i)(?:^|[\s._/(\[-])Сезон[\s._:]*(\d{1,2})(?:\D|$)`)
 	// "6 сезон" (Kinozal, NNM-Club, RuTor put the number first); checked
 	// before "Сезон: 1", which would take the episode range after the colon.
 	reSeasonCyrFirst = regexp.MustCompile(`(?i)(?:^|[\s._/(\[-])(\d{1,2})[\s._-]*сезон(?:[^\p{L}]|$)`)
-	rePart           = regexp.MustCompile(`(?i)\b(?:Part|Pt)` + sep + `?(\d{1,2}|[IVX]{1,5}|one|two|three|four|five|six|seven|eight|nine|ten)\b`)
+	// Czech and Slovak put the number first: "4 série", "2.séria", "1.-3. série",
+	// "II. série", "3. řada", "2. sezóna".
+	reSeasonCzech = regexp.MustCompile(`(?i)(?:^|[\s._/(\[-])(\d{1,2}|(?-i:[IVX]{1,4}))(?:\.?\s?-\s?|\.\s?(?:a|&|\+)\s?)?(\d{1,2})?(\.)?[\s._]*(s[eé]ri[ea]|sez[oó]na|[řr]ada)(?:[^\p{L}\d]|$)`)
+	// An episode after it: "05. díl", "díl 5", "epizoda 5", "časť 5", "- 05".
+	reCzechEp = regexp.MustCompile(`(?i)^[\s._]*(?:(?:-[\s._]*)?(\d{1,3})\.?[\s._]*(?:d[ií]l|epiz[oó]d[ay]?|[cč]as[tť])|(?:d[ií]l|epiz[oó]d[ay]?|[cč]as[tť])[\s._]*(\d{1,3})|-[\s._]*(\d{2,3}))(?:[^\p{L}\d]|$)`)
+	// A bare number after it, not "5.1" audio: "série 2" puts the number
+	// last, unless an ordinal dot came first ("2. série 05" is episode 5).
+	reCzechNum = regexp.MustCompile(`^[\s._]*(\d{1,2})(?:[\s_\[\]()]|$)`)
+	// Italian football: "Serie A", "Serie B".
+	// "01-08", "E01-E08" after it: those episodes of the season.
+	reCzechEps = regexp.MustCompile(`(?i)^[\s._]*E?(\d{1,3})\.?\s?-\s?E?(\d{1,3})\.?(?:[\s._]*(?:d[ií]l[ůy]?|epiz[oó]d[ay]?))?(?:[^\p{L}\d]|$)`)
+	// A Czech or Slovak tag anywhere: the name is Czech even without accents.
+	reCzechTag = regexp.MustCompile(`(?i)(?:^|[^\p{L}])(?:CZ|SK|CZE|SVK|CZECH|SLOVAK|CZ/EN|CZ/SK)(?:[^\p{L}]|$)`)
+	// "1. a 2. a", "1., 2.": more seasons listed before the last.
+	reCzechList = regexp.MustCompile(`(\d{1,2})\.\s?(?:,|a|&|\+)?\s*$`)
+	reSerieAB   = regexp.MustCompile(`^[\s._-]*[AB]\b`)
+	rePart      = regexp.MustCompile(`(?i)\b(?:Part|Pt)` + sep + `?(\d{1,2}|[IVX]{1,5}|one|two|three|four|five|six|seven|eight|nine|ten)\b`)
 )
 
 var roman = map[string]int{"ONE": 1, "TWO": 2, "THREE": 3, "FOUR": 4, "FIVE": 5, "SIX": 6, "SEVEN": 7, "EIGHT": 8, "NINE": 9, "TEN": 10, "I": 1, "II": 2, "III": 3, "IV": 4, "V": 5, "VI": 6, "VII": 7, "VIII": 8, "IX": 9, "X": 10,
@@ -72,6 +111,15 @@ type showHit struct {
 	n    ShowNumbers
 	fix  int
 	note string
+}
+
+// version gives a hit the fix of the version glued to its episode number, at
+// loc in s: "v2" is the first fix. loc is negative when there is none.
+func (h showHit) version(s string, loc []int) showHit {
+	if loc[0] >= 0 {
+		h.fix = atoi(s[loc[0]:loc[1]]) - 1
+	}
+	return h
 }
 
 func atoi(s string) int { n, _ := strconv.Atoi(s); return n }
@@ -91,14 +139,177 @@ func span(a, b int) []int {
 	return out
 }
 
+// czechSeason reads a season written number first in Czech or Slovak, and
+// an episode named after it.
+func czechSeason(s string) (showHit, int, int, bool) {
+	m := reSeasonCzech.FindStringSubmatchIndex(s)
+	if m == nil {
+		return showHit{}, 0, 0, false
+	}
+	end, rest := m[1], s[m[1]:]
+	if reSerieAB.MatchString(rest) {
+		return showHit{}, 0, 0, false
+	}
+	// Without an ordinal dot, a Roman numeral ("Rocky II Serie") or a number
+	// before a plain "serie" ("Terminator 2 Serie") may be the title's own;
+	// it counts only after a dash or with the Czech spelling ("4 série").
+	dot, word := m[6] >= 0, strings.ToLower(s[m[8]:m[9]])
+	dashed := strings.HasSuffix(strings.TrimRight(s[:m[2]], " ._"), "-")
+	first := s[m[2]:m[3]]
+	a, err := strconv.Atoi(first)
+	if err != nil {
+		if !dot {
+			return showHit{}, 0, 0, false
+		}
+		a = roman[first]
+	}
+	if !dot && !dashed && strings.IndexFunc(word, func(r rune) bool { return r > 127 }) < 0 && !reCzechTag.MatchString(s) {
+		return showHit{}, 0, 0, false
+	}
+	b := a
+	if m[4] >= 0 {
+		b = atoi(s[m[4]:m[5]])
+	}
+	sp := span(a, b)
+	if m[4] >= 0 && strings.ContainsAny(s[m[3]:m[4]], "aA&+") && b > a {
+		sp = []int{a, b} // "1. a 3. série": those two, not a run
+	}
+	if dot && m[4] < 0 || dot && m[4] >= 0 && s[m[3]] == '.' {
+		// "1. a 2. a 3. série", "1., 2. a 3. série": take the earlier ones too.
+		for {
+			l := reCzechList.FindStringSubmatchIndex(s[:m[2]])
+			if l == nil || l[0] > 0 && !strings.ContainsAny(s[l[0]-1:l[0]], " ._(-[") {
+				break
+			}
+			n := atoi(s[l[2]:l[3]])
+			if n >= sp[0] {
+				break
+			}
+			sp, m[2] = append([]int{n}, sp...), l[2]
+		}
+	}
+	if sp == nil || a == 0 && len(sp) > 1 {
+		return showHit{}, 0, 0, false
+	}
+	ep := -1
+	if e := reCzechEps.FindStringSubmatchIndex(rest); e != nil && len(sp) == 1 {
+		if eps := span(atoi(rest[e[2]:e[3]]), atoi(rest[e[4]:e[5]])); len(eps) > 1 && len(eps) <= 100 {
+			return episodeHit(sp[0], eps), m[2], end + e[1], true
+		}
+	}
+	if e := reCzechEp.FindStringSubmatchIndex(rest); e != nil {
+		for g := 2; g < 8; g += 2 {
+			if e[g] >= 0 {
+				ep = atoi(rest[e[g]:e[g+1]])
+			}
+		}
+		end += e[1]
+	} else if e := reBareEp.FindStringSubmatchIndex(rest); e != nil {
+		ep, end = atoi(rest[e[2]:e[3]]), end+e[1]
+	} else if e := reCzechNum.FindStringSubmatchIndex(rest); e != nil {
+		if m[6] < 0 || len(sp) > 1 {
+			return showHit{}, 0, 0, false // "Studio 54 série 2": the number after is the season
+		}
+		ep, end = atoi(rest[e[2]:e[3]]), end+e[3]
+	}
+	switch {
+	case ep >= 0 && len(sp) == 1:
+		return episodeHit(sp[0], []int{ep}), m[2], end, true
+	case len(sp) > 1:
+		return showHit{kind: KindMultiSeason, n: ShowNumbers{Seasons: sp}}, m[2], end, true
+	}
+	return showHit{kind: KindSeasonPack, n: ShowNumbers{Seasons: sp, Special: sp[0] == 0}}, m[2], end, true
+}
+
+// seasonList reads seasons listed with "and", "&", "+" or commas. Each
+// season must be higher than the one before. A number without its S or
+// Season word counts only when it is the next season; when the list ends
+// on one, the name must end there or go on with a year or a word the
+// parser knows (a quality, source or language tag), so "S01 and 2 Specials"
+// and "S04 & 5.1 Audio" stay one season.
+func seasonList(s string) (showHit, int, int, bool) {
+	m := reSeasonList.FindStringSubmatchIndex(s)
+	// A season named before it: the list is not the release's numbers.
+	if m == nil || reSeasonBefore.MatchString(s[:m[0]]) {
+		return showHit{}, 0, 0, false
+	}
+	from, to := m[2], m[3]
+	if from < 0 {
+		from, to = m[4], m[5]
+	}
+	seasons, bare := []int{atoi(s[from:to])}, false
+	for _, it := range reListItem.FindAllStringSubmatch(s[m[6]:m[7]], -1) {
+		n, last := atoi(it[2]), seasons[len(seasons)-1]
+		bare = it[1] == ""
+		if n <= last || bare && n != last+1 {
+			return showHit{}, 0, 0, false
+		}
+		seasons = append(seasons, n)
+	}
+	// "S04 & 5.1 Audio", "S01 & 2.0": channels, not a season.
+	if rest := s[m[1]:]; bare && (reListChannels.MatchString(rest) || !knownNext(rest)) {
+		return showHit{}, 0, 0, false
+	}
+	return showHit{kind: KindMultiSeason, n: ShowNumbers{Seasons: seasons}}, m[0], m[1], true
+}
+
+// containerWords are file kinds some names carry in place of a tag.
+var containerWords = setOf("mp4", "mkv", "avi", "m4v")
+
+// knownNext says the name ends here or its next word is a year or a tag.
+func knownNext(rest string) bool {
+	w := reListNext.FindStringSubmatch(rest)[1]
+	return w == "" || isYearNum(w) || isTag(w) || isLangWord(w) || containerWords[strings.ToLower(w)]
+}
+
 // findShow looks for episode numbers in a name (group and extensions
 // already taken off). It returns where the numbers start and end. anime
-// says the name began with a [group]; show says it is judged for a show.
-func findShow(s string, anime, show bool) (showHit, int, int, bool) {
+// says the name began with a [group]; show says it is judged for a show;
+// file says it is a video file's.
+func findShow(s string, anime, show, file bool) (showHit, int, int, bool) {
+	h, start, end, ok := findNumbers(s, anime, show, file)
+	// "2. série S02E05": the title ends before the Czech season.
+	if _, from, _, cz := czechSeason(s); ok && cz && from < start {
+		start = from
+	}
+	return h, start, end, ok
+}
+
+// bareRange reads the running numbers of a batch that writes them without
+// brackets, and where they start and end in s. It returns nil for years, a
+// range that runs backwards and one that follows a season, an episode or
+// another count.
+func bareRange(s string) (numbers []int, start, end int) {
+	m := reAnimeRange.FindStringSubmatchIndex(s)
+	if m == nil || isYearNum(s[m[2]:m[3]]) {
+		return nil, 0, 0
+	}
+	before := strings.TrimSpace(s[:m[0]])
+	a, b := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]])
+	if b <= a || reSeasonBefore.MatchString(before) || reNotRange.MatchString(before) ||
+		reEpisodes.MatchString(before) || reSeasonRange.MatchString(before) {
+		return nil, 0, 0
+	}
+	return span(a, b), m[0], m[5]
+}
+
+func findNumbers(s string, anime, show, file bool) (showHit, int, int, bool) {
+	if anime {
+		if sp, start, end := bareRange(s); sp != nil {
+			return showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: sp}}, start, end, true
+		}
+	}
 	if m := reMultiSeason.FindStringSubmatchIndex(s); m != nil {
 		a, b := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]])
 		if sp := span(a, b); sp != nil {
-			return showHit{kind: KindMultiSeason, n: ShowNumbers{Seasons: sp}}, m[0], m[1], true
+			start := m[0]
+			// "S01-11 S01-S11": the title ends before the first of the two.
+			for _, r := range reSeasonRange.FindAllStringIndex(s[:start], -1) {
+				if strings.TrimSpace(s[r[1]:start]) == "" {
+					start = r[0]
+				}
+			}
+			return showHit{kind: KindMultiSeason, n: ShowNumbers{Seasons: sp}}, start, m[1], true
 		}
 	}
 	if m := reSeasonRange.FindStringSubmatchIndex(s); m != nil {
@@ -113,20 +324,19 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 	if m := reEpisodes.FindStringSubmatchIndex(s); m != nil {
 		season, first := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]])
 		if eps := episodeRun(s[m[6]:m[7]], season, first); eps != nil {
-			h := episodeHit(season, eps)
 			// "S01E01v2": an anime group's second version of the episode.
-			if m[8] >= 0 {
-				h.fix = atoi(s[m[8]:m[9]]) - 1
-			}
-			return h, m[2] - 1, m[1], true // m[2]-1: the S, not a title letter before it
+			return episodeHit(season, eps).version(s, m[8:10]), m[2] - 1, m[1], true // m[2]-1: the S, not a title letter before it
 		}
 	}
 	if m := reSeasonEpisode.FindStringSubmatchIndex(s); m != nil {
-		return episodeHit(atoi(s[m[2]:m[3]]), []int{atoi(s[m[4]:m[5]])}), m[0], m[1], true
+		return episodeHit(atoi(s[m[2]:m[3]]), []int{atoi(s[m[4]:m[5]])}).version(s, m[6:8]), m[0], m[1], true
 	}
 	for _, m := range reCross.FindAllStringSubmatchIndex(s, -1) {
 		season, ep := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]])
-		if ep == 264 || ep == 265 { // "5.1x264": channels then a codec
+		if ep == 264 || ep == 265 || season >= 1900 && season <= 1920 && ep >= 300 { // "5.1x264": channels then a codec; "1920x800": a frame size
+			continue
+		}
+		if i := m[2]; season == 0 && i >= 2 && s[i-1] == '.' && s[i-2] >= '1' && s[i-2] <= '9' { // "2.0x2": two 2.0 tracks
 			continue
 		}
 		h := showHit{kind: KindEpisode, n: ShowNumbers{Seasons: []int{season}, Episodes: []int{ep}}}
@@ -140,6 +350,10 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 			h.kind, h.n.Special = KindSpecial, true
 		}
 		return h, m[0], m[1], true
+	}
+	// After the episode forms, so a name with an episode of its own keeps it.
+	if h, start, end, ok := seasonList(s); ok {
+		return h, start, end, true
 	}
 	if m := reDailyYMD.FindStringSubmatchIndex(s); m != nil {
 		y, mo, d := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]]), atoi(s[m[6]:m[7]])
@@ -196,6 +410,10 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 		}
 		return h, m[0], m[1], true
 	}
+	// Before the running number, which would take "- 4 série".
+	if h, from, end, ok := czechSeason(s); ok {
+		return h, from, end, true
+	}
 	// A running number only for an anime name or a show search, never a year.
 	if m := reAbsolute.FindStringSubmatchIndex(s); m != nil && (anime || show) && !isYearNum(s[m[2]:m[3]]) {
 		a := atoi(s[m[2]:m[3]])
@@ -229,8 +447,15 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 				return showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: sp}}, m[0], m[1], true
 			}
 		}
-		if m := reBareEp.FindStringSubmatchIndex(s); m != nil {
-			return showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: []int{atoi(s[m[2]:m[3]])}}}, m[0], m[1], true
+		if m := reAnimeParen.FindStringSubmatchIndex(s); m != nil && !isYearNum(s[m[2]:m[3]]) && !isYearNum(s[m[4]:m[5]]) && !reSeasonBefore.MatchString(s[:m[0]]) {
+			if a, b := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]]); b > a {
+				if sp := span(a, b); sp != nil {
+					return showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: sp}}, m[0], m[1], true
+				}
+			}
+		}
+		if eps, fix, start, end, ok := bareEpisodes(s, file); ok {
+			return showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: eps}, fix: fix}, start, end, true
 		}
 		if m := reAnimeBare.FindStringSubmatchIndex(s); m != nil && !isYearNum(s[m[2]:m[3]]) && !tagNumbers[atoi(s[m[2]:m[3]])] {
 			h := showHit{kind: KindAbsolute, n: ShowNumbers{Absolute: []int{atoi(s[m[2]:m[3]])}}}
@@ -245,7 +470,15 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 		}
 	}
 	if m := reCap.FindStringSubmatchIndex(s); m != nil {
-		return episodeHit(atoi(s[m[2]:m[3]]), []int{atoi(s[m[4]:m[5]])}), m[0], m[1], true
+		season, ep := atoi(s[m[2]:m[3]]), atoi(s[m[4]:m[5]])
+		eps := []int{ep}
+		// "[Cap.111_120]": episodes 11 to 20 of season 1.
+		if m[6] >= 0 && atoi(s[m[6]:m[7]]) == season {
+			if sp := span(ep, atoi(s[m[8]:m[9]])); sp != nil {
+				eps = sp
+			}
+		}
+		return episodeHit(season, eps), m[0], m[1], true
 	}
 	if m := reSezon.FindStringSubmatchIndex(s); m != nil {
 		return episodeHit(atoi(s[m[2]:m[3]]), []int{atoi(s[m[4]:m[5]])}), m[0], m[1], true
@@ -253,8 +486,10 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 	// A mini-series episode with no season, only when a show is expected
 	// and a title comes first (a file named just "E05" needs its folder).
 	if show {
-		if m := reBareEp.FindStringSubmatchIndex(s); m != nil && strings.TrimSpace(s[:m[0]]) != "" {
-			return episodeHit(1, []int{atoi(s[m[2]:m[3]])}), m[0], m[1], true
+		if eps, fix, start, end, ok := bareEpisodes(s, file); ok && strings.TrimSpace(s[:start]) != "" {
+			h := episodeHit(1, eps)
+			h.fix = fix
+			return h, start, end, true
 		}
 		if m := reOf.FindStringSubmatchIndex(s); m != nil && atoi(s[m[2]:m[3]]) <= atoi(s[m[4]:m[5]]) {
 			return episodeHit(1, []int{atoi(s[m[2]:m[3]])}), m[0], m[1], true
@@ -295,7 +530,7 @@ func findShow(s string, anime, show bool) (showHit, int, int, bool) {
 			return showHit{kind: KindEpisode, n: ShowNumbers{Seasons: []int{1}, Episodes: []int{n}}}, m[0], m[1], true
 		}
 	}
-	return showHit{}, 0, 0, false
+	return actNumber(s, anime && show)
 }
 
 // latinRun drops the CJK alt-titles that fansub names put before, after or
@@ -446,6 +681,10 @@ func parseShow(r *Result, h showHit, pre, post string, trailing []string, anime 
 	if h.note != "" {
 		r.Notes = append(r.Notes, h.note)
 	}
+	pre, post = tagBracketsOut(pre, post)
+	if loc := reTemporadaEnd.FindStringIndex(pre); loc != nil && loc[0] > 0 {
+		pre = pre[:loc[0]]
+	}
 	toks := reSeparators.Split(strings.Trim(strings.TrimSpace(pre), "-"), -1)
 	toks = slices.DeleteFunc(toks, func(t string) bool { return t == "" || t == "-" })
 	r.Year.Conf = Unknown
@@ -453,12 +692,15 @@ func parseShow(r *Result, h showHit, pre, post string, trailing []string, anime 
 		r.Year = sure(atoi(toks[k-1]))
 		toks = toks[:k-1]
 	}
-	title := strings.Join(latinRun(toks), " ")
+	title := strings.TrimRight(strings.Join(latinRun(toks), " "), " /") // "RU / EN / S01"
 	if m := reArticle.FindStringSubmatch(title); m != nil {
 		title = m[2] + " " + m[1]
 	}
 	r.Title = sure(title)
 	r.KanaTitle = kanaReading(toks)
+	if h.kind == KindEpisode || h.kind == KindDaily {
+		n.Name = episodeName(post)
+	}
 	// " - Episode Title" after the episode number is how the old apps name
 	// Library files. Its words are the episode's title ("Charlotte's Web",
 	// "TS-19"), not tags, unless a resolution says the name ends in quality.
@@ -467,13 +709,31 @@ func parseShow(r *Result, h showHit, pre, post string, trailing []string, anime 
 	}
 	tags := splitTagPairs(reSeparators.Split(strings.TrimSpace(post), -1))
 	tags = slices.DeleteFunc(tags, func(t string) bool { return t == "" || t == "-" })
-	tags = append(tags, trailing...)
+	tags = append(dropNameWords(h.kind, tags), trailing...)
 	readTags(r, tags, flags, hints)
 	r.Fix = max(r.Fix, h.fix)
 	if anime && r.Source.Conf == Unknown {
 		// Fan releases with a [group] in front are web copies unless they say otherwise.
 		r.Source = likely("web_dl")
 	}
+}
+
+// episodeName is the episode name in the words after a single episode's
+// numbers: the words before the first tag ("Ultimatum" in
+// ".Ultimatum.1080p.WEB-GRP"); "" when a tag comes first.
+func episodeName(post string) string {
+	var words []string
+	for _, t := range reSeparators.Split(strings.TrimSpace(post), -1) {
+		t = strings.Trim(t, "-")
+		if t == "" {
+			continue
+		}
+		if isTag(t) {
+			break
+		}
+		words = append(words, t)
+	}
+	return strings.Join(words, " ")
 }
 
 // episodeRun reads the episodes after the first one (E03, -E04, -08,
@@ -515,3 +775,25 @@ var months = map[string]int{"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "j
 
 // isYearNum says a number reads as a year (1900 to 2099).
 func isYearNum(v string) bool { return reYear.MatchString(v) }
+
+// tagBracketsOut moves square brackets of tags that come after the title and
+// before the episode numbers ("Los testamentos [HDTV 720p][Cap.110]") from
+// the title to the tags (#1828). A bracket at the start, or one without a
+// tag ("[Kanji]"), stays where it is.
+func tagBracketsOut(pre, post string) (string, string) {
+	for i := strings.Index(pre, "["); i > 0; {
+		j := strings.Index(pre[i:], "]")
+		if j < 0 {
+			break
+		}
+		if slices.ContainsFunc(splitTagPairs(reSeparators.Split(pre[i+1:i+j], -1)), isTag) && strings.TrimSpace(pre[:i]) != "" {
+			return pre[:i], pre[i:] + " " + post
+		}
+		k := strings.Index(pre[i+j:], "[")
+		if k < 0 {
+			break
+		}
+		i += j + k
+	}
+	return pre, post
+}

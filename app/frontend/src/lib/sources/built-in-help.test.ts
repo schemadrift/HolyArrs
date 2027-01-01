@@ -1,36 +1,31 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { builtInSites } from './api.ts';
+import { shippedSites } from './sites-for-tests.ts';
 
 const root = new URL('../../../../../', import.meta.url);
 const read = (p: string) => readFileSync(new URL(p, root), 'utf8');
 const en = (file: string): Record<string, string> => JSON.parse(read(`app/frontend/src/lib/core/i18n/messages/en/${file}.json`));
 
 describe('built-in sites are told about', () => {
-	it('lists the same sites as the server', () => {
-		const go = read('app/backend/internal/sources/sites.go');
-		const ids = [...go.matchAll(/\{ID: "(\w+)", Name: "(\w+)"/g)].map((m) => `${m[1]}:${m[2]}`);
-		expect(builtInSites.map((s) => `${s.id}:${s.name}`)).toEqual(ids);
-	});
-
-	it('the Sources page says they need no Jackett or Prowlarr, with the real labels', () => {
+	it('the Sources page points to the built-in sites in Add-ons', () => {
 		const m = en('settings-sources');
-		expect(m['settings.sources.builtIn']).toBeDefined();
-		expect(m['settings.sources.builtIn']).toMatch(/\{sites\}/);
-		expect(m['settings.sources.builtIn']).toMatch(/\{site\}/);
-		expect(m['settings.sources.builtIn']).toMatch(/\{kind\}/);
+		expect(m['settings.sources.browseBuiltIn']).toMatch(/built-in sites/i);
 		expect(m['settings.sources.noneText']).toMatch(/built-in site/i);
 		const page = read('app/frontend/src/routes/settings/sources/+page.svelte');
-		expect(page).toContain("t('settings.sources.builtIn'");
+		expect(page).toContain("to('/add-ons/indexers')");
+		expect(page).toContain("t('settings.sources.browseBuiltIn')");
 	});
 
 	it('the first-run step mentions them', () => {
 		expect(en('welcome')['welcome.linkProwlarrOrJackett']).toMatch(/built-in site/i);
 	});
 
-	it('the Sources guide names every built-in site and does not say Jackett or Prowlarr is the only way', () => {
+	it('the built-in sites guide names every site, and the Sources guide does not say Jackett or Prowlarr is the only way', () => {
 		const guide = read('docs/downloads/sources.md');
-		for (const s of builtInSites) expect(guide).toContain(s.name);
+		const { sites } = shippedSites();
+		expect(sites.length).toBeGreaterThan(20);
+		const all = read('docs/downloads/built-in-sites.md');
+		for (const s of sites) expect(all).toContain(s.name);
 		expect(guide).toContain('built-in-sites');
 		expect(guide).not.toMatch(/Most torrent sites have no feed of their own\. For those, run Jackett or Prowlarr/);
 		for (const f of ['docs/start/connect.md', 'docs/downloads/index.md']) expect(read(f)).toMatch(/built-in/i);

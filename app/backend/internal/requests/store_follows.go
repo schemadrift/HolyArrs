@@ -1,5 +1,7 @@
 package requests
 
+import "github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+
 // Statements of follows.go. The text is the exact SQL the server runs.
 const (
 	followSQL  = "SELECT kind FROM titles WHERE id = ? AND state != 'removed'"
@@ -18,7 +20,7 @@ const (
 	followingSQL   = `SELECT t.id, t.kind, t.name, t.year, f.created_at FROM follows f JOIN titles t ON t.id = f.title_id
 		WHERE f.user_id = ? AND t.state != 'removed' ORDER BY t.sort_name, t.id`
 	followingSQL2 = `SELECT 'show', tmdb_id, '', '', created_at FROM tmdb_follows tf WHERE user_id = ? AND kind = 'show'
-			AND NOT EXISTS (SELECT 1 FROM follows f JOIN titles t ON t.id = f.title_id WHERE f.user_id = tf.user_id AND t.kind = 'show' AND json_extract(t.source_ids, '$.tmdb') = tf.tmdb_id)
+			AND NOT EXISTS (SELECT 1 FROM follows f JOIN titles t ON t.id = f.title_id WHERE f.user_id = tf.user_id AND t.kind = 'show' AND json_extract(t.source_ids, '$.tmdb') = tf.tmdb_id AND ` + mediafiles.TrustedTMDBSQL + `)
 		UNION ALL SELECT 'movie', tmdb_id, '', '', created_at FROM tmdb_movie_follows mf WHERE user_id = ?
 			AND NOT EXISTS (SELECT 1 FROM follows f JOIN titles t ON t.id = f.title_id WHERE f.user_id = mf.user_id AND t.kind = 'movie' AND json_extract(t.source_ids, '$.tmdb') = mf.tmdb_id)
 		UNION ALL SELECT 'album', mbid, name, artist, created_at FROM album_follows WHERE user_id = ?
@@ -27,7 +29,7 @@ const (
 		WHERE n.sent_at IS NULL GROUP BY n.title_id HAVING min(n.arrived_at) <= ? ORDER BY n.title_id`
 	sendAlbumNoticesSQL2 = "UPDATE new_album_notices SET sent_at = ? WHERE title_id = ? AND sent_at IS NULL"
 	sendAlbumNoticesSQL3 = "INSERT INTO messages (created_at, user_id, kind, text, title_id) VALUES (?, ?, 'new_albums', ?, ?)"
-	followersSQL         = `SELECT u.id, u.name, coalesce(x.email, ''), coalesce(x.discord_id, '')
+	followersSQL         = `SELECT u.id, u.name, coalesce(x.email, ''), coalesce(x.discord_id, ''), coalesce(x.pushover_key, '')
 		FROM follows f JOIN users u ON u.id = f.user_id LEFT JOIN user_ask_settings x ON x.user_id = u.id
 		WHERE f.title_id = ? AND u.state != 'disabled' AND coalesce(x.new_episodes, 1) = 1 ORDER BY u.id`
 )

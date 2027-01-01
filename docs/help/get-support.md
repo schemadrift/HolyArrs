@@ -21,7 +21,6 @@ A support bundle is one zip with what a helper asks for first. Owners and admins
 
 | File | Holds |
 |---|---|
-| [HolyArrs Community](https://community.holyarrs.com) | Questions, setup help and ideas. |
 | `log.txt` | The newest log, with keys, tokens and passwords removed. |
 | `about.json` | Version and setup details. |
 | `doctor.txt` | The doctor report. |
@@ -41,6 +40,7 @@ Secrets are removed, but the bundle can still show folder paths and host names. 
 
 | Place | Use it for |
 |---|---|
+| [HolyArrs Community](https://community.holyarrs.com) | Questions, setup help and ideas. |
 | [Discord](https://discord.com/invite/mthsvesKpC) | Quick questions and chat. |
 | [GitHub Issues](https://github.com/HolyArrs/HolyArrs/issues) | Bugs you can repeat. |
 | [r/HolyArrs](https://www.reddit.com/r/HolyArrs/) | News and talk. |
@@ -51,7 +51,7 @@ In your message, say what you did, what you expected and what happened. Attach t
 
 <details class="ha-more"><summary>Get the bundle from the API</summary>
 
-`GET /api/v1/support/bundle` with an owner or admin key holding the `admin` scope, sent in `X-Api-Key`, returns the same zip.
+`GET /api/v1/support/bundle` with an owner or admin key holding the `admin` scope (**Everything you may do** when it was made), sent in `X-Api-Key`, returns the same zip.
 
 </details>
 

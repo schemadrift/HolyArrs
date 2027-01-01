@@ -1,11 +1,12 @@
 # HolyArrs in your language
 
-This README is available in 44 languages.
+This README is available in 100 languages.
 
 | Language | Code |
 | --- | --- |
 | [English](../../README.md) | en |
 | [Español](README.es.md) | es |
+| [Español (Latinoamérica)](README.es-419.md) | es-419 |
 | [Português (Brasil)](README.pt-BR.md) | pt-BR |
 | [Português (Portugal)](README.pt-PT.md) | pt-PT |
 | [Français](README.fr.md) | fr |
@@ -48,3 +49,58 @@ This README is available in 44 languages.
 | [Latviešu](README.lv.md) | lv |
 | [Íslenska](README.is.md) | is |
 | [தமிழ்](README.ta.md) | ta |
+| [Euskara](README.eu.md) | eu |
+| [Bosanski](README.bs.md) | bs |
+| [Slovenščina](README.sl.md) | sl |
+| [తెలుగు](README.te.md) | te |
+| [മലയാളം](README.ml.md) | ml |
+| [اردو](README.ur.md) | ur |
+| [پښتو](README.ps.md) | ps |
+| [मराठी](README.mr.md) | mr |
+| [ગુજરાતી](README.gu.md) | gu |
+| [ಕನ್ನಡ](README.kn.md) | kn |
+| [ਪੰਜਾਬੀ](README.pa.md) | pa |
+| [नेपाली](README.ne.md) | ne |
+| [සිංහල](README.si.md) | si |
+| [မြန်မာ](README.my.md) | my |
+| [ខ្មែរ](README.km.md) | km |
+| [አማርኛ](README.am.md) | am |
+| [Kiswahili](README.sw.md) | sw |
+| [isiZulu](README.zu.md) | zu |
+| [Afrikaans](README.af.md) | af |
+| [Oʻzbekcha](README.uz.md) | uz |
+| [Қазақ тілі](README.kk.md) | kk |
+| [Azərbaycanca](README.az.md) | az |
+| [ქართული](README.ka.md) | ka |
+| [Հայերեն](README.hy.md) | hy |
+| [Монгол](README.mn.md) | mn |
+| [Shqip](README.sq.md) | sq |
+| [Македонски](README.mk.md) | mk |
+| [Galego](README.gl.md) | gl |
+| [Cymraeg](README.cy.md) | cy |
+| [Français (Canada)](README.fr-ca.md) | fr-ca |
+| [Беларуская](README.be.md) | be |
+| [Gaeilge](README.ga.md) | ga |
+| [Lëtzebuergesch](README.lb.md) | lb |
+| [Malti](README.mt.md) | mt |
+| [Norsk nynorsk](README.nn.md) | nn |
+| [Esperanto](README.eo.md) | eo |
+| [Kurdî (Kurmancî)](README.ku.md) | ku |
+| [Кыргызча](README.ky.md) | ky |
+| [ລາວ](README.lo.md) | lo |
+| [Тоҷикӣ](README.tg.md) | tg |
+| [অসমীয়া](README.as.md) | as |
+| [Cebuano](README.ceb.md) | ceb |
+| [Basa Jawa](README.jv.md) | jv |
+| [ଓଡ଼ିଆ](README.or.md) | or |
+| [Basa Sunda](README.su.md) | su |
+| [Kreyòl ayisyen](README.ht.md) | ht |
+| [کوردی (سۆرانی)](README.ckb.md) | ckb |
+| [Malagasy](README.mg.md) | mg |
+| [Gàidhlig](README.gd.md) | gd |
+| [سنڌي](README.sd.md) | sd |
+| [Hausa](README.ha.md) | ha |
+| [Igbo](README.ig.md) | ig |
+| [Soomaali](README.so.md) | so |
+| [isiXhosa](README.xh.md) | xh |
+| [Yorùbá](README.yo.md) | yo |

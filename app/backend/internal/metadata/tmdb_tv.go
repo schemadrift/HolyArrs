@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type tmdbShow struct {
@@ -36,8 +37,9 @@ type tmdbShow struct {
 		TVDB int64  `json:"tvdb_id"`
 	} `json:"external_ids"`
 	Seasons []struct {
-		Number int    `json:"season_number"`
-		Name   string `json:"name"`
+		Number       int    `json:"season_number"`
+		Name         string `json:"name"`
+		EpisodeCount int    `json:"episode_count"`
 	} `json:"seasons"`
 	AltTitles *struct {
 		Results []struct {
@@ -104,7 +106,7 @@ func (m tmdbShow) show(images string) Show {
 
 // SearchShows finds shows by name on TMDB.
 func (t *TMDB) SearchShows(ctx context.Context, query string) ([]Show, error) {
-	b, err := t.get(ctx, "/search/tv", url.Values{"query": {query}, "include_adult": {"false"}})
+	b, err := t.get(ctx, "/search/tv", searchQuery(ctx, url.Values{"query": {query}, "include_adult": {"false"}}))
 	if err != nil {
 		return nil, err
 	}
@@ -119,6 +121,65 @@ func (t *TMDB) SearchShows(ctx context.Context, query string) ([]Show, error) {
 		out = append(out, m.show(t.images()))
 	}
 	return out, nil
+}
+
+// seasonRecheck is how long a refresh waits before asking again for a
+// season that is behind (a var for tests).
+var seasonRecheck = 3 * time.Second
+
+type tmdbSeasonEpisodes struct {
+	Episodes []struct {
+		ID      int64   `json:"id"`
+		Season  int     `json:"season_number"`
+		Number  int     `json:"episode_number"`
+		Name    string  `json:"name"`
+		AirDate *string `json:"air_date"`
+		Runtime int     `json:"runtime"`
+		Still   string  `json:"still_path"`
+	} `json:"episodes"`
+}
+
+func (t *TMDB) seasonEpisodes(ctx context.Context, path string) (tmdbSeasonEpisodes, error) {
+	var res tmdbSeasonEpisodes
+	b, err := t.get(ctx, path, nil)
+	if err != nil {
+		return res, err
+	}
+	if err := json.Unmarshal(b, &res); err != nil {
+		return res, fmt.Errorf("TMDB: odd answer: %w", err)
+	}
+	return res, nil
+}
+
+// showDetail reads one show without its seasons' episodes.
+func (t *TMDB) showDetail(ctx context.Context, n int64) (tmdbShow, error) {
+	var m tmdbShow
+	b, err := t.get(ctx, "/tv/"+strconv.FormatInt(n, 10), url.Values{"append_to_response": {"external_ids,images,credits,content_ratings,translations,alternative_titles"}, "include_image_language": {"en,null"}})
+	if err != nil {
+		return m, notFoundShow(err)
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return m, fmt.Errorf("TMDB: odd answer: %w", err)
+	}
+	if m.Translations != nil {
+		t.keepTexts(ctx, "show", strconv.FormatInt(n, 10), withOriginal(titleTexts(m.Translations.List), m.OriginalLanguage, m.OriginalName))
+	}
+	return m, nil
+}
+
+// ShowSummary takes "tmdb:<id>" and returns the show with its ids and
+// season numbers, in one request.
+func (t *TMDB) ShowSummary(ctx context.Context, id string) (Show, error) {
+	kind, v, ok := splitID(id)
+	n, err := strconv.ParseInt(v, 10, 64)
+	if !ok || kind != "tmdb" || err != nil || n <= 0 {
+		return Show{}, ErrShowNotFound
+	}
+	m, err := t.showDetail(ctx, n)
+	if err != nil {
+		return Show{}, err
+	}
+	return m.show(t.images()), nil
 }
 
 // Show takes "tmdb:<id>", or "tvdb:<id>" or "imdb:<tt id>" found through
@@ -158,39 +219,36 @@ func (t *TMDB) Show(ctx context.Context, id string) (Show, error) {
 		return Show{}, ErrShowNotFound
 	}
 	base := "/tv/" + strconv.FormatInt(n, 10)
-	b, err := t.get(ctx, base, url.Values{"append_to_response": {"external_ids,images,credits,content_ratings,translations,alternative_titles"}, "include_image_language": {"en,null"}})
+	m, err := t.showDetail(ctx, n)
 	if err != nil {
-		return Show{}, notFoundShow(err)
-	}
-	var m tmdbShow
-	if err := json.Unmarshal(b, &m); err != nil {
-		return Show{}, fmt.Errorf("TMDB: odd answer: %w", err)
-	}
-	if m.Translations != nil {
-		t.keepTexts(ctx, "show", strconv.FormatInt(n, 10), withOriginal(titleTexts(m.Translations.List), m.OriginalLanguage, m.OriginalName))
+		return Show{}, err
 	}
 	out := m.show(t.images())
+	waited := false
 	for _, se := range m.Seasons {
-		b, err := t.get(ctx, base+"/season/"+strconv.Itoa(se.Number), nil)
+		path := base + "/season/" + strconv.Itoa(se.Number)
+		res, err := t.seasonEpisodes(ctx, path)
 		if errors.Is(err, ErrNotFound) {
 			continue // a season listed but not served yet
 		}
 		if err != nil {
 			return Show{}, err
 		}
-		var res struct {
-			Episodes []struct {
-				ID      int64   `json:"id"`
-				Season  int     `json:"season_number"`
-				Number  int     `json:"episode_number"`
-				Name    string  `json:"name"`
-				AirDate *string `json:"air_date"`
-				Runtime int     `json:"runtime"`
-				Still   string  `json:"still_path"`
-			} `json:"episodes"`
-		}
-		if err := json.Unmarshal(b, &res); err != nil {
-			return Show{}, fmt.Errorf("TMDB: odd answer: %w", err)
+		// The metadata server answers a season from its stored copy and
+		// renews it in the background: a refresh that gets fewer episodes
+		// than the show lists asks once more.
+		if Fresh(ctx) && len(res.Episodes) < se.EpisodeCount {
+			if !waited {
+				waited = true
+				select {
+				case <-ctx.Done():
+					return Show{}, ctx.Err()
+				case <-time.After(seasonRecheck):
+				}
+			}
+			if again, err := t.seasonEpisodes(ctx, path); err == nil && len(again.Episodes) > len(res.Episodes) {
+				res = again
+			}
 		}
 		for _, e := range res.Episodes {
 			ep := Episode{Season: e.Season, Number: e.Number, Name: e.Name, Runtime: e.Runtime, ID: strconv.FormatInt(e.ID, 10)}
@@ -198,7 +256,7 @@ func (t *TMDB) Show(ctx context.Context, id string) (Show, error) {
 				ep.Still = t.images() + "/w780" + e.Still
 			}
 			if e.AirDate != nil {
-				ep.AirDate, ep.AirDay = dayEnd(*e.AirDate)
+				ep.AirDate, ep.AirDay = dayStart(*e.AirDate)
 			}
 			out.Episodes = append(out.Episodes, ep)
 		}
@@ -215,10 +273,13 @@ func notFoundShow(err error) error {
 }
 
 // usRating is the first US content rating.
-func (m tmdbShow) usRating() string {
+func (m tmdbShow) usRating() string { return m.ratingIn("US") }
+
+// ratingIn is one country's rating of the show, "" when it has none.
+func (m tmdbShow) ratingIn(country string) string {
 	if m.ContentRatings != nil {
 		for _, c := range m.ContentRatings.Results {
-			if c.Country == "US" && c.Rating != "" {
+			if c.Country == country && c.Rating != "" {
 				return c.Rating
 			}
 		}
@@ -385,21 +446,30 @@ func (g EpisodeGroup) seasonAt(order int) GroupSeason {
 // ShowTMDBID finds the tmdb id for a "tvdb:<id>" or "imdb:<tt id>" show
 // through TMDB's find, without loading the show itself.
 func (t *TMDB) ShowTMDBID(ctx context.Context, id string) (string, error) {
+	found, _, err := t.ShowTMDBMatch(ctx, id)
+	return found, err
+}
+
+// ShowTMDBMatch is ShowTMDBID plus the show's wide picture from the same
+// find answer ("" when TMDB has none), so a search answer from another
+// source can show the wide card art.
+func (t *TMDB) ShowTMDBMatch(ctx context.Context, id string) (tmdbID, backdrop string, err error) {
 	kind, v, ok := splitID(id)
 	if !ok || (kind != "tvdb" && kind != "imdb") {
-		return "", ErrShowNotFound
+		return "", "", ErrShowNotFound
 	}
 	b, err := t.get(ctx, "/find/"+url.PathEscape(v), url.Values{"external_source": {kind + "_id"}})
 	if err != nil {
-		return "", notFoundShow(err)
+		return "", "", notFoundShow(err)
 	}
 	var res struct {
 		TV []struct {
-			ID int64 `json:"id"`
+			ID           int64  `json:"id"`
+			BackdropPath string `json:"backdrop_path"`
 		} `json:"tv_results"`
 	}
 	if err := json.Unmarshal(b, &res); err != nil {
-		return "", ErrShowNotFound
+		return "", "", ErrShowNotFound
 	}
 	ids := make([]int64, len(res.TV))
 	for i, x := range res.TV {
@@ -407,9 +477,14 @@ func (t *TMDB) ShowTMDBID(ctx context.Context, id string) (string, error) {
 	}
 	found, ok := foundTV(kind, v, ids)
 	if !ok {
-		return "", ErrShowNotFound
+		return "", "", ErrShowNotFound
 	}
-	return found, nil
+	for _, x := range res.TV {
+		if strconv.FormatInt(x.ID, 10) == found && x.BackdropPath != "" {
+			backdrop = t.images() + "/w1280" + x.BackdropPath
+		}
+	}
+	return found, backdrop, nil
 }
 
 // foundTV is the first show TMDB's find gave for a TVDB or IMDb id. A TMDB

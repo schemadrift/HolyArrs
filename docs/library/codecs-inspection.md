@@ -23,7 +23,7 @@ The list shows main movie files that are present, with their Version, 50 rows a 
 2. Select **Review**. HolyArrs checks each copy again and shows what it will search.
 3. Select **Start**. You should see results saved for each Version.
 
-HolyArrs searches each Version with its current Pick rules. It does not pick, grab, replace or delete anything, and it does not change your rules. A better Release may not exist.
+HolyArrs searches each Version with its current Quality Rules. It does not pick, grab, replace or delete anything, and it does not change your rules. A better Release may not exist.
 
 ## Where the codec comes from
 
@@ -35,14 +35,14 @@ HolyArrs reads the part of the file that lists its tracks, when it imports a mov
 | One of H.264, HEVC, AV1, VP9, MPEG-2, Xvid, VC-1 | **Video codec** |
 | Each audio language, cut to its base code (`en-US` counts as `en`) | **Audio languages** |
 | Count of audio tracks | **Audio tracks** |
-| A track with no language, `und` or a bad value | **Unknown audio** |
+| A track with no language, `und` or a bad value | Unknown audio, shown as **some unknown** |
 | How far reading got | **Status**: complete, partial or unsupported |
 
 Audio languages also decide whether a file meets a Version. See [Original and dubbed audio](audio-versions.md).
 
-Inspection does not play or decode the file, so it cannot prove every frame works. It uses no network and runs no other programs. Music files are not inspected.
+Inspection does not play or decode the file, so it cannot prove every frame works. It uses no network and runs no other programs. Music files are inspected only when you import one by hand or select **Check now** on a list of files in **Library stats**.
 
-A rescan skips a file whose size and change time are the same. A file replaced at the same path, for example a 2160p copy put over a 1080p one outside HolyArrs, has a new size or time. HolyArrs reads it as a new file: its size and quality follow the new tracks, and its episode or movie is judged good enough again. If the quality Sonarr or Radarr recorded for the old file, or the release name it came from, names a different resolution, it is dropped. One that names the same resolution is kept, because the tracks cannot tell a web copy from a Blu-ray.
+A rescan skips a file whose size and change time are the same. A file replaced at the same path, for example a 2160p copy put over a 1080p one outside HolyArrs, has a new size or time. HolyArrs reads it as a new file: its size and quality follow the new tracks, and its episode or movie is judged good enough again. If the quality Sonarr or Radarr recorded for the old file, or the release name it came from, names a different resolution, it is dropped. One that names the same resolution is kept, because the tracks cannot tell a web copy from a Blu-ray. For a music file that changed, for example after you edited its tags in another app, a rescan updates its size and change time. If its details were read before, the rescan also reads its codec and channels again.
 
 ## If it does not work
 

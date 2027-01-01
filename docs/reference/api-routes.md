@@ -9,7 +9,7 @@ Call the same JSON API the web app uses, under `/api/v1`, from your own scripts.
 
 ## Make your first call
 
-1. Open **Settings > API > API keys** and make a key with only the scopes it needs. Copy it now; it is shown once.
+1. Open **My account**, find **API keys**, make a key and pick what it may do: **Look only** when it only reads. Copy it now; it is shown once. Everyone can make their own keys; a key never does more than its person may. The owner also sees everyone's keys in **Settings > API Keys**. See [the API guide](../dev/api.md) for narrower scopes.
 2. Send it in the `X-Api-Key` header on every call. Never put it in the address.
 3. Call the base address. Under a URL base of `/holyarrs`, it is `http://your-server:6262/holyarrs/api/v1`.
 
@@ -29,7 +29,7 @@ You should get JSON back. Errors are `{"error": "plain words"}` with an HTTP sta
 | `health_read` | Only the health feed, for monitoring tools. |
 | `read` | The read routes, health feed included. |
 | `write` | Changes, except admin routes and controls. |
-| `admin` | People, invites, ask limits, API keys, passwords and two-factor, sign-in settings, restore. |
+| `admin` | People, invites, ask limits, API keys, passwords and two-factor, sign-in settings, the outgoing proxy, restore. |
 | `control` | Part switches, stages, linked apps, restart and shut down. |
 | `all` | `read`, `write` and `admin`. Not `control`. |
 
@@ -182,9 +182,10 @@ The Auth column is the permission a caller needs, as pinned in the snapshot. The
 | POST | `/api/v1/auth/invites/{token}/media-server/{kind}` | unlisted |  |
 | POST | `/api/v1/auth/invites/{token}/plex/finish` | unlisted |  |
 | POST | `/api/v1/auth/invites/{token}/plex/start` | unlisted |  |
-| GET | `/api/v1/auth/keys` | settings |  |
-| POST | `/api/v1/auth/keys` | settings |  |
-| DELETE | `/api/v1/auth/keys/{id}` | settings |  |
+| GET | `/api/v1/auth/keys` | signed_in |  |
+| POST | `/api/v1/auth/keys` | signed_in |  |
+| PUT | `/api/v1/auth/keys/{id}` | signed_in |  |
+| DELETE | `/api/v1/auth/keys/{id}` | signed_in |  |
 | POST | `/api/v1/auth/login` | unlisted |  |
 | POST | `/api/v1/auth/login/two-factor` | unlisted |  |
 | POST | `/api/v1/auth/logout` | self |  |
@@ -333,6 +334,7 @@ The Auth column is the permission a caller needs, as pinned in the snapshot. The
 | POST | `/api/v1/downloads/matches/run` | manage_library |  |
 | POST | `/api/v1/downloads/matches/{id}/pick` | manage_library |  |
 | POST | `/api/v1/downloads/pause-all` | manage_library |  |
+| POST | `/api/v1/downloads/refresh` | signed_in |  |
 | POST | `/api/v1/downloads/resume-all` | manage_library |  |
 | GET | `/api/v1/downloads/view` | signed_in |  |
 | GET | `/api/v1/downloads/{id}/detail` | manage_library |  |
@@ -341,6 +343,8 @@ The Auth column is the permission a caller needs, as pinned in the snapshot. The
 | PUT | `/api/v1/downloads/{id}/files` | manage_library |  |
 | POST | `/api/v1/downloads/{id}/mark-failed` | manage_library |  |
 | POST | `/api/v1/downloads/{id}/pause` | manage_library |  |
+| GET | `/api/v1/downloads/{id}/piece-order` | manage_library |  |
+| PUT | `/api/v1/downloads/{id}/piece-order` | manage_library |  |
 | POST | `/api/v1/downloads/{id}/reannounce` | manage_library |  |
 | POST | `/api/v1/downloads/{id}/recheck` | manage_library |  |
 | POST | `/api/v1/downloads/{id}/remove` | manage_library |  |
@@ -760,6 +764,8 @@ The Auth column is the permission a caller needs, as pinned in the snapshot. The
 | PUT | `/api/v1/settings/trakt-token` | owner |  |
 | GET | `/api/v1/settings/ui` | signed_in |  |
 | PUT | `/api/v1/settings/ui` | settings |  |
+| GET | `/api/v1/settings/trailers` | settings |  |
+| PUT | `/api/v1/settings/trailers` | settings |  |
 | GET | `/api/v1/settings/url-base` | settings |  |
 | PUT | `/api/v1/settings/url-base` | settings |  |
 
@@ -870,6 +876,8 @@ The Auth column is the permission a caller needs, as pinned in the snapshot. The
 | PUT | `/api/v1/titles/{id}/versions/{vid}` | manage_library |  |
 | DELETE | `/api/v1/titles/{id}/versions/{vid}` | manage_library |  |
 | POST | `/api/v1/titles/{id}/versions/{vid}/adopt` | manage_library |  |
+| GET | `/api/v1/titles/{id}/trailer` | manage_library |  |
+| POST | `/api/v1/titles/{id}/trailer` | manage_library |  |
 
 ### trailer
 

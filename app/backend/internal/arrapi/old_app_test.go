@@ -57,8 +57,8 @@ func TestOutputPath_DownloadFolder(t *testing.T) {
 }
 
 // A file carries what Bazarr reads: languages by name, the quality name it
-// splits on the dash, and the codecs. The parsed codec comes first, then
-// the one read from the file.
+// splits on the dash, and the codecs. The parsed video codec comes first, then
+// the one read from the file; the audio is the file's main track, as in its name.
 func TestFileShape_BazarrFields(t *testing.T) {
 	scene := "Lab.Show.S01E01.1080p.WEB-DL.H264-LAB"
 	f := mediafiles.File{RelativePath: "Lab Show/Season 01/e1.mkv", Size: 5 << 20, AddedAt: time.Now(), ReleaseName: &scene,
@@ -82,6 +82,10 @@ func TestFileShape_BazarrFields(t *testing.T) {
 	if mf := mediaFileOf("sonarr", f, "/tv", "Lab Show"); mf.MediaInfo["videoCodec"] != "h265" || mf.MediaInfo["audioCodec"] != "" {
 		t.Errorf("parsed codec first: %v", mf.MediaInfo)
 	}
+	f.Quality.Audio, f.MediaInfo = "AAC", map[string]any{"audio_codec": "truehd", "audio_channels": "7.1"}
+	if mf := mediaFileOf("sonarr", f, "/tv", "Lab Show"); mf.MediaInfo["audioCodec"] != "truehd" || mf.MediaInfo["audioChannels"] != 7.1 {
+		t.Errorf("main audio track: %v", mf.MediaInfo)
+	}
 	for src, want := range map[string]string{"remux": "Bluray-1080p Remux", "disc_image": "BR-DISK-1080p", "tv": "HDTV-1080p", "odd": "odd-1080p"} {
 		f.Quality.Source = src
 		if q := mediaFileOf("sonarr", f, "/tv", "Lab Show").Quality["quality"].(wireQuality); q.Name != want {
@@ -93,5 +97,24 @@ func TestFileShape_BazarrFields(t *testing.T) {
 	}
 	if got := alternateTitles("sonarr", 1, []string{" Lab ", ""}); len(got) != 1 || got[0].Title != "Lab" || *got[0].SeasonNumber != -1 {
 		t.Errorf("alternate titles: %+v", got)
+	}
+}
+
+// A file's stored play length reaches mediaInfo.runTime in the old apps'
+// format, and a file nobody inspected leaves the field empty.
+func TestMediaInfoRunTime(t *testing.T) {
+	for _, c := range []struct {
+		facts map[string]any
+		want  string
+	}{
+		{map[string]any{"runtime_seconds": float64(5180)}, "1:26:20"},
+		{map[string]any{"runtime_seconds": 2880}, "48:00"},
+		{map[string]any{"runtime_seconds": float64(3600)}, "1:00:00"},
+		{map[string]any{"runtime_seconds": int64(59)}, "0:59"},
+		{map[string]any{}, ""},
+	} {
+		if got := mediaInfoOf(mediafiles.File{MediaInfo: c.facts})["runTime"]; got != c.want {
+			t.Errorf("runtime_seconds %v: runTime %q, want %q", c.facts["runtime_seconds"], got, c.want)
+		}
 	}
 }

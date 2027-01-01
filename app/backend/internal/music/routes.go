@@ -46,7 +46,7 @@ type Services struct {
 	// Funcs owned by other modules, filled by the caller.
 
 	PartIsOn         func(p parts.Part) bool
-	KidMax           func(r *http.Request) string
+	KidMax           func(r *http.Request) metadata.View
 	Person           func(r *http.Request) requests.Person
 	OpenArtistAsks   func(ctx context.Context, mbid string, me int64) ([]requests.AskBrief, error)
 	ArtistVideosOn   func() bool
@@ -81,6 +81,7 @@ type Handlers struct {
 	artistAsked  artistAsked
 	ahead        musicAhead
 	musicPre     musicPreload
+	visited      musicVisit
 	ctl          musicControl
 	artistVideos artistVideoCache
 	// listSeen is each region's last world-list shelves signature

@@ -67,7 +67,7 @@ func TestCalendarListsFollowedShowNotInLibrary(t *testing.T) {
 		return m
 	}
 	for i := 0; i < 2; i++ {
-		got := h.waitingEpisodes(context.Background(), from, to, "")
+		got := h.waitingEpisodes(context.Background(), from, to, metadata.View{})
 		if len(got) != 2 {
 			t.Fatalf("round %d: want 2 rows, got %+v", i, got)
 		}
@@ -86,12 +86,37 @@ func TestCalendarListsFollowedShowNotInLibrary(t *testing.T) {
 	if f.calls != 2 {
 		t.Fatalf("source asked %d times for 2 shows", f.calls)
 	}
-	if got := by(h.waitingEpisodes(context.Background(), from, to, "TV-PG")); len(got) != 1 || got["777"].Name == "" {
+	if got := by(h.waitingEpisodes(context.Background(), from, to, metadata.View{Max: "TV-PG"})); len(got) != 1 || got["777"].Name == "" {
 		t.Fatalf("kid limit TV-PG: %+v", got)
 	}
 	ex(`INSERT INTO titles (created_at, created_by, updated_at, updated_by, kind, name, sort_name, source_ids, metadata_source, why_added, state)
 		VALUES ('2026-01-03T00:00:00Z', 1, '2026-01-03T00:00:00Z', 1, 'show', 'Lantern', 'Lantern', '{"tmdb":"777"}', 'tmdb', 'by_hand', 'active')`)
-	if got := by(h.waitingEpisodes(context.Background(), from, to, "")); len(got) != 1 || got["888"].Name == "" {
+	if got := by(h.waitingEpisodes(context.Background(), from, to, metadata.View{})); len(got) != 1 || got["888"].Name == "" {
 		t.Fatalf("after Lantern is in the Library: %+v", got)
+	}
+}
+
+// A Library show that only carries a waiting show's number as a copied id
+// does not take its episodes off the calendar.
+func TestCalendarKeepsWaitingShowBesideCopiedID(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		ids  string
+		want int
+	}{
+		{`{"tmdb":"777","tvdb":"777"}`, 1},
+		{`{"tmdb":"777","tvdb":"9","tvmaze":"777"}`, 1},
+		{`{"tmdb":"777","tvdb":"9"}`, 0},
+	} {
+		f := homeFixture{t, homeStore(t)}
+		f.write(func(ins func(string, any)) { ins("users", &domain.User{Name: "luis", Role: "owner", State: "active"}) })
+		title, _ := f.title("show", "Kept")
+		f.exec(`UPDATE titles SET source_ids = ? WHERE id = ?`, c.ids, title.ID)
+		f.exec(`INSERT INTO tmdb_follows (user_id, kind, tmdb_id, created_at) SELECT min(id), 'show', '777', '2026-01-01T00:00:00Z' FROM users`)
+		h := &Handlers{Deps: Deps{Store: f.s, ShowSource: func(string) (metadata.ShowProvider, error) { return &fakeShows{}, nil }}}
+		from, to := time.Date(2031, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2031, 2, 1, 0, 0, 0, 0, time.UTC)
+		if got := h.waitingEpisodes(context.Background(), from, to, metadata.View{}); len(got) != c.want {
+			t.Errorf("%s: %d rows, want %d", c.ids, len(got), c.want)
+		}
 	}
 }

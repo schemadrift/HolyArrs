@@ -8,11 +8,13 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import TestTag from '#lib/ui/TestTag.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
+	import { formOpenings } from '#lib/ui/sheet-form.ts';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Confirm from '#lib/ui/Confirm.svelte';
 	import { onMount, tick, untrack } from 'svelte';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { api, ApiError } from '#lib/core/api.ts';
+	import { serverWords } from '#lib/core/i18n/server-words.ts';
 	import { plainMessage as message, reachWords } from '#lib/core/settings.ts';
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { session } from '#lib/core/session.svelte.ts';
@@ -49,6 +51,7 @@
 	let bridges = $state<Bridge[] | null>(null);
 	let loadError = $state('');
 	let open = $state(false);
+	const forms = formOpenings(() => open, () => [kind, address, key, callback, newKeys, typedKeys]);
 	// First run names Prowlarr first, so it starts picked there.
 	let kind = $state<Kind>(untrack(() => first ?? (compact ? 'prowlarr' : 'jackett')));
 	let address = $state('');
@@ -140,15 +143,17 @@
 		finding = true;
 		errors = {};
 		result = null;
+		const sent = forms.sent();
 		try {
 			const r = await api.post<{ found: { kind: string; address: string }[] }>('/migrate/find', { host: location.hostname, addresses: [address].filter(Boolean), kinds: [kind] });
+			if (!sent.shown()) return;
 			found = (r.found ?? []).filter((f) => f.kind === kind);
 			if (found.length) pickFound('0');
 			else result = { ok: false, text: t('sources.bridge.noneFound', { name: names[kind] }) };
 		} catch (e) {
-			result = { ok: false, text: reachWords(message(e)) };
+			if (sent.shown()) result = { ok: false, text: reachWords(message(e)) };
 		} finally {
-			finding = false;
+			if (sent.latest()) finding = false;
 		}
 	}
 	// Fetch key: the app hands out its key only while it has no sign-in (Prowlarr) or no admin password (Jackett).
@@ -156,21 +161,25 @@
 		if (fetching || !host.trim()) return;
 		fetching = true;
 		keyNote = '';
+		const sent = forms.sent();
 		try {
 			const r = await api.post<{ key?: string; problem?: string }>('/migrate/key-lookup', { kind, url: address, allow_local_network: true });
+			// The key belongs to the app that was asked, not to a form opened since.
+			if (!sent.shown()) return;
 			if (r.key) {
 				key = r.key;
 				keyNote = 'found';
 			} else keyNote = r.problem === 'unreachable' ? 'unreachable' : 'kept';
 		} catch {
-			keyNote = 'unreachable';
+			if (sent.shown()) keyNote = 'unreachable';
 		} finally {
-			fetching = false;
+			if (sent.latest()) fetching = false;
 		}
 	}
 
 	let removing = $state<Bridge | null>(null);
 	let removeOpen = $state(false);
+	const removals = formOpenings(() => removeOpen);
 	let keepSources = $state(false);
 	let removeBusy = $state(false);
 	let removeError = $state('');
@@ -179,9 +188,9 @@
 		try {
 			const r = await api.get<{ bridges: Bridge[]; home_ip?: string }>('/bridges');
 			bridges = r.bridges;
-			// Opened over Tailscale or on this machine: Prowlarr usually cannot use that address, so offer this machine's home-network one instead.
+			// Opened over Tailscale or on this machine: Prowlarr usually cannot use that address, so offer this machine's home-network one instead. A connection being changed keeps its own.
 			const odd = /^(localhost|127\.|\[::1\]|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)|\.ts\.net$/.test(location.hostname);
-			if (r.home_ip && odd && !callbackOpen) callback = `${location.protocol}//${r.home_ip}${location.port ? ':' + location.port : ''}${to('/').replace(/\/$/, '')}`;
+			if (r.home_ip && odd && !callbackOpen && editingId == null) callback = `${location.protocol}//${r.home_ip}${location.port ? ':' + location.port : ''}${to('/').replace(/\/$/, '')}`;
 			loadError = '';
 			// First run: nothing linked yet, so the form is the whole step.
 			if (compact && mayEdit && !r.bridges.length && !open) startConnect();
@@ -206,6 +215,8 @@
 	}
 
 	function startConnect() {
+		forms.opened();
+		testing = connecting = finding = fetching = false;
 		if (compact) {
 			({ ssl, host, port, basePath } = { ssl: false, host: '', port: BRIDGE_PORTS[kind], basePath: '' });
 			address = '';
@@ -218,6 +229,9 @@
 		result = null;
 		errors = {};
 		keysNeeded = [];
+		// Never carried into the next connection: a ticked "replace keys" would be sent with its box out of sight.
+		newKeys = false;
+		typedKeys = { sonarr: '', radarr: '', lidarr: '' };
 		reauthFor = null;
 	}
 
@@ -250,8 +264,10 @@
 		errors = {};
 		result = null;
 		testing = true;
+		const sent = forms.sent();
 		try {
 			const r = await api.post<{ text: string; sites?: string[]; keys?: Record<string, string> }>('/bridges/test', body());
+			if (!sent.shown()) return;
 			let text = r.text;
 			if (r.sites?.length) text += ` ${r.sites.slice(0, 8).join(', ')}${r.sites.length > 8 ? '…' : ''}.`;
 			const extra = r.sites?.length ? t(r.sites.length === 1 ? 'sources.bridge.indexers.one' : 'sources.bridge.indexers.other', { count: r.sites.length }) : '';
@@ -259,10 +275,11 @@
 			keysNeeded = have;
 			result = { ok: true, text, tested: true, extra };
 		} catch (e) {
+			if (!sent.shown()) return;
 			if (isReauth(e)) askPassword('test');
 			else if (!fieldError(e)) result = { ok: false, text: compact ? reachWords(message(e)) : message(e), tested: true };
 		} finally {
-			testing = false;
+			if (sent.latest()) testing = false;
 		}
 		await focusError();
 	}
@@ -271,30 +288,46 @@
 		errors = {};
 		result = null;
 		connecting = true;
+		// Read now: after the wait the form can be another connection's, and its id must never be the one removed below.
+		const sent = forms.sent();
+		const was = editingId;
+		const name = names[kind];
 		try {
 			const b = await api.post<Bridge & { keys?: Record<string, string> }>('/bridges', body());
 			// Edited to a new address: the old connection goes, its Sources with it.
-			if (editingId != null && b.id !== editingId) await api.del(`/bridges/${editingId}`).catch(() => {});
-			editingId = null;
+			if (was != null && b.id !== was) await api.del(`/bridges/${was}`).catch(() => {});
 			toasts.push(t('sources.bridge.connected', { name: names[b.kind] }), 'ok', { body: b.kind === 'jackett' ? t(b.sources === 1 ? 'sources.bridge.added.one' : 'sources.bridge.added.other', { count: b.sources }) : t('sources.bridge.arrive') });
-			open = false;
-			key = '';
-			typedKeys = { sonarr: '', radarr: '', lidarr: '' };
-			newKeys = false;
-			keysNeeded = [];
+			const mine = sent.shown();
+			if (mine) {
+				editingId = null;
+				open = false;
+				key = '';
+				typedKeys = { sonarr: '', radarr: '', lidarr: '' };
+				newKeys = false;
+				keysNeeded = [];
+			}
+			// Opened again before the answer: its next save changes the connection just made, not the one it replaced.
+			const again = !mine && was != null && editingId === was;
+			if (again) editingId = b.id;
 			await load();
 			onchange?.();
+			if (!mine) {
+				const now = bridges?.find((x) => x.id === b.id);
+				if (again && now && !connecting && editingId === now.id && sent.reopened()) editBridge(now);
+				return;
+			}
 			// The focused Link button is gone with the form: keep focus on the step.
 			await tick();
 			(document.querySelector<HTMLElement>('[data-testid="bridge-edit"]') ?? document.querySelector<HTMLElement>('[data-testid="bridge-start"]'))?.focus();
 		} catch (e) {
+			if (!sent.shown()) return void toasts.push(t('ui.form.saveFailed', { name }), 'fail', { body: message(e) });
 			if (isReauth(e)) askPassword('connect');
 			else if (e instanceof ApiError && e.status === 409 && e.body.need === 'keys' && Array.isArray(e.body.sides)) {
 				keysNeeded = e.body.sides as string[];
 				result = { ok: false, text: message(e) };
 			} else if (!fieldError(e)) result = { ok: false, text: compact ? reachWords(message(e)) : message(e) };
 		} finally {
-			connecting = false;
+			if (sent.latest()) connecting = false;
 		}
 		await focusError();
 	}
@@ -332,6 +365,8 @@
 	}
 
 	function askRemove(b: Bridge) {
+		removals.opened();
+		removeBusy = false;
 		removing = b;
 		keepSources = false;
 		removeError = '';
@@ -341,21 +376,26 @@
 	async function remove(e: SubmitEvent) {
 		e.preventDefault();
 		if (!removing) return;
+		const gone = removing;
+		const sent = removals.sent();
 		removeBusy = true;
 		removeError = '';
 		try {
-			await api.del(`/bridges/${removing.id}${keepSources ? '?keep_sources=true' : ''}`);
-			toasts.push(t('sources.bridge.disconnected', { name: names[removing.kind] }), 'ok');
-			removeOpen = false;
+			await api.del(`/bridges/${gone.id}${keepSources ? '?keep_sources=true' : ''}`);
+			toasts.push(t('sources.bridge.disconnected', { name: names[gone.kind] }), 'ok');
+			const mine = sent.shown();
+			if (mine) removeOpen = false;
 			await load();
 			onchange?.();
+			if (!mine) return;
 			// The Remove that opened the sheet is gone: focus the form that opened, or what is left.
 			await tick();
 			(document.getElementById(compact ? 'br-host' : 'br-url') ?? document.querySelector<HTMLElement>('[data-testid="bridge-edit"], [data-testid="bridge-start"]'))?.focus();
 		} catch (err) {
-			removeError = message(err);
+			if (sent.shown()) removeError = message(err);
+			else toasts.push(t('ui.form.removeFailed', { name: names[gone.kind] }), 'fail', { body: message(err) });
 		} finally {
-			removeBusy = false;
+			if (sent.latest()) removeBusy = false;
 		}
 	}
 
@@ -370,7 +410,10 @@
 >
 	{#if loadError && !bridges}
 		<LoadError hasData={false} message={loadError} onretry={load} />
-	{:else if bridges}
+	{:else if !bridges}
+		<!-- Most people link none: the Link button holds that height while the list loads. -->
+		{#if mayEdit && !compact}<div><Button type="button" icon="plus" disabled>{t('sources.bridge.link')}</Button></div>{/if}
+	{:else}
 		{#if bridges.length}
 			<ul class="bridges" data-testid="bridges">
 				{#each bridges as b (b.id)}
@@ -382,7 +425,7 @@
 							</div>
 							<span class="ctag" class:bad={!!b.last_error} aria-hidden={b.last_error ? 'true' : undefined}>{b.last_error ? t('sources.bridge.notConnected') : countTag(b)}</span>
 						</div>
-						{#if b.last_error}<div class="small bad-text" data-testid="bridge-error">{b.last_error}</div>{/if}
+						{#if b.last_error}<div class="small bad-text" data-testid="bridge-error">{serverWords(b.last_error)}</div>{/if}
 						{#if mayEdit}
 							<div class="row-acts">
 								{#if !compact}<button type="button" class="quiet" disabled={checking === b.id} onclick={() => check(b)} data-testid="bridge-check">{t('sources.bridge.sync')}</button>{/if}
@@ -517,22 +560,22 @@
 	/* The flex gap is the only space between fields. */
 	.form > :global(.field + .field) { margin-top: 0; }
 	.bridges { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
-	.bridges > li { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); }
+	.bridges > li { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); }
 	.brow { display: flex; align-items: center; gap: 12px; }
 	.brow .grow b { display: block; font: 600 15px/1.3 var(--font-ui); }
 	.addr { display: block; margin-top: 2px; }
-	.ctag { flex: none; padding: 4px 8px; border-radius: 999px; font: 500 12px/1.2 var(--font-ui); color: var(--ok-text, #30d158); border: 1px solid color-mix(in srgb, var(--ok-text, #30d158) 40%, transparent); }
+	.ctag { display: inline-flex; align-items: center; flex: none; color: var(--ok-text, #30d158); border: 1px solid color-mix(in srgb, var(--ok-text, #30d158) 40%, transparent); height: var(--pill-h); padding: var(--pill-pad); border-radius: var(--pill-r); font: var(--pill-font); }
 	.ctag.bad { color: var(--fail-text, #ff6961); border-color: color-mix(in srgb, var(--fail-text, #ff6961) 40%, transparent); }
 	.row-acts { display: flex; gap: 8px; }
-	.quiet { display: inline-flex; align-items: center; min-height: 32px; border: 0; padding: 0 8px; border-radius: 6px; background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; }
+	.quiet { display: inline-flex; align-items: center; min-height: 32px; border: 0; padding: 0 8px; border-radius: var(--r-sm); background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; }
 	.quiet:hover:not(:disabled) { color: var(--text); }
 	.quiet.danger:hover { color: var(--fail-text, #ff6961); }
 	.bad-text { color: var(--fail-text); }
 	.ok-text { color: var(--ok-text); }
 	.keep { align-self: center; }
 	.quiet:disabled { opacity: 0.5; cursor: default; }
-	.quiet:focus-visible, .add-row:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 6px; }
-	.add-row { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 16px; border: 1px dashed color-mix(in srgb, var(--text) 18%, transparent); border-radius: 16px; background: none; color: var(--text-muted); font: 500 15px/1 var(--font-ui); cursor: pointer; transition: color 0.15s, border-color 0.15s; }
+	.quiet:focus-visible, .add-row:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: var(--r-sm); }
+	.add-row { width: 100%; display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 16px; border: 1px dashed color-mix(in srgb, var(--text) 18%, transparent); border-radius: var(--r-panel); background: none; color: var(--text-muted); font: 500 15px/1 var(--font-ui); cursor: pointer; transition: color 0.15s, border-color 0.15s; }
 	.add-row:hover { color: var(--text); border-color: color-mix(in srgb, var(--text) 32%, transparent); }
 	.grow { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
 	.acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: flex-end; }
@@ -540,7 +583,7 @@
 	.cb-addr { color: var(--text); }
 	.link { display: inline-flex; align-items: center; min-height: 32px; vertical-align: middle; border: 0; padding: 0 8px; background: none; color: var(--text-muted); font: 500 13px/1.2 var(--font-ui); cursor: pointer; }
 	.link:hover { color: var(--text); }
-	.link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: 4px; }
+	.link:focus-visible { outline: none; box-shadow: var(--focus-ring); border-radius: calc(4px * var(--radius-scale, 1)); }
 	/* First run: Test and Link share one row; the answer tag takes its own line. */
 	.acts.one-row .tag { flex: 1 0 100%; margin: 0; }
 	.acts.one-row > :global(.ui-btn) { flex: 1 1 0; }
@@ -549,9 +592,9 @@
 	.check { display: flex; gap: 8px; align-items: flex-start; font: var(--t-callout); }
 	.check input { margin-top: 3px; flex: none; }
 	/* First run: the old-app step's form (ReadSheet inline): address and key on the left, what comes over on the right. */
-	.had { margin: 0 0 8px; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--g-line, var(--line)); background: color-mix(in srgb, var(--ok-text) 10%, transparent); font: var(--t-footnote); color: var(--text-muted); text-align: start; }
+	.had { margin: 0 0 8px; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border-radius: var(--r-btn); border: 1px solid var(--g-line, var(--line)); background: color-mix(in srgb, var(--ok-text) 10%, transparent); font: var(--t-footnote); color: var(--text-muted); text-align: start; }
 	.btiles { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; text-align: start; }
-	.btile { display: flex; flex-direction: column; gap: 2px; padding: 7px 10px; min-height: 48px; box-sizing: border-box; border: 1px solid var(--g-line, rgb(255 255 255 / 0.12)); border-radius: 10px; background: var(--g-bg, rgb(255 255 255 / 0.05)); }
+	.btile { display: flex; flex-direction: column; gap: 2px; padding: 7px 10px; min-height: 48px; box-sizing: border-box; border: 1px solid var(--g-line, rgb(255 255 255 / 0.12)); border-radius: var(--r-btn); background: var(--g-bg, rgb(255 255 255 / 0.05)); }
 	.btile :global(svg) { color: var(--ok-text); }
 	.bname { font-size: 12px; opacity: 0.7; }
 	.had .names { color: var(--text); }
@@ -582,11 +625,11 @@
 	.sep { width: 1px; height: 20px; background: currentColor; opacity: 0.2; margin-inline: 2px; }
 	.key-row { position: relative; }
 	.key-acts { position: absolute; inset-inline-end: 6px; top: 6px; bottom: 6px; display: flex; gap: 6px; }
-	.key-fetch { display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid var(--g-line, rgb(255 255 255 / 0.2)); border-radius: 10px; background: var(--g-bg, rgb(255 255 255 / 0.08)); color: inherit; font: 600 13px/1 var(--font-ui); cursor: pointer; white-space: nowrap; }
+	.key-fetch { display: inline-flex; align-items: center; padding: 0 12px; border: 1px solid var(--g-line, rgb(255 255 255 / 0.2)); border-radius: var(--r-btn); background: var(--g-bg, rgb(255 255 255 / 0.08)); color: inherit; font: 600 13px/1 var(--font-ui); cursor: pointer; white-space: nowrap; }
 	.key-fetch:disabled { opacity: 0.55; cursor: default; }
 	.key-fetch[aria-busy='true'] { opacity: 0.8; cursor: progress; }
-	.key-get { display: inline-flex; align-items: center; gap: 4px; padding: 0 12px; border-radius: 10px; background: var(--accent); color: var(--on-accent, #fff); font: 600 13px/1 var(--font-ui); text-decoration: none; white-space: nowrap; }
-	.key-get:focus-visible, .key-fetch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	.key-get { display: inline-flex; align-items: center; gap: 4px; padding: 0 12px; border-radius: var(--r-btn); background: var(--accent); color: var(--on-accent, #fff); font: 600 13px/1 var(--font-ui); text-decoration: none; white-space: nowrap; }
+	.key-get:focus-visible, .key-fetch:focus-visible { outline: 2px solid color-mix(in srgb, var(--text, #fff) 35%, transparent); outline-offset: 2px; }
 	@media (hover: hover) { .key-get:hover { filter: brightness(1.08); } .key-fetch:hover:not(:disabled) { background: rgb(var(--ink-rgb, 255 255 255) / 0.12); } }
 	.brings h2 { margin: 0 0 10px; font: 600 15px/20px var(--font-ui); text-align: start; }
 	.brings .hint { margin: 10px 0 0; text-align: start; }

@@ -26,6 +26,8 @@ type guardedEngine struct {
 	Engine
 	target outbound.Target
 	begin  func(context.Context, outbound.Target) (*outbound.Operation, error)
+	// keep says why a torrent's files must stay (another torrent uses them), or "".
+	keep func(ctx context.Context, id string) string
 }
 
 func (e adapterHTTPError) Error() string {
@@ -56,6 +58,19 @@ func (g *guardedEngine) Get(ctx context.Context, id string) (job Job, err error)
 }
 
 func (g *guardedEngine) Remove(ctx context.Context, id string, files bool) error {
+	if isReadOnly(g.Engine) {
+		return ErrReadOnly
+	}
+	if files && g.keep != nil && g.keep(ctx, id) != "" {
+		files = false
+	}
+	return g.removeChecked(ctx, id, files)
+}
+
+// removeChecked removes id exactly as asked, for a caller that has just run
+// keepFilesWhy: a second look at the shared files could change its mind and
+// keep them without telling the caller.
+func (g *guardedEngine) removeChecked(ctx context.Context, id string, files bool) error {
 	if isReadOnly(g.Engine) {
 		return ErrReadOnly
 	}
@@ -140,7 +155,7 @@ func (g *guardedEngine) run(ctx context.Context, call func() error) error {
 		var network net.Error
 		var status adapterHTTPError
 		switch {
-		case errors.Is(err, ErrReadOnly):
+		case errors.Is(err, ErrReadOnly), err == ErrNotSupported:
 			// Refused before reaching the client, so it says nothing about the client.
 			outcome = outbound.Canceled
 		case errors.Is(err, ErrSyncParse):

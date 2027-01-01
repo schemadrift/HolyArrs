@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Single sign-on (OpenID Connect) set up from Settings, for the owner. The server keeps the rules: the password goes with every save, a saved secret never follows a new issuer or client id, and moving to another provider removes the old links.
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
+	import { copyText } from '#lib/ui/clipboard.ts';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import Field from '#lib/ui/Field.svelte';
 	import Button from '#lib/ui/Button.svelte';
@@ -22,8 +23,10 @@
 		client_id: string;
 		secret_set: boolean;
 		redirect_url: string;
+		redirect_from_env?: boolean;
 		suggested_redirect_url: string;
 		allow_join: boolean;
+		ask_email: boolean;
 		groups_claim: string;
 		group_roles: string;
 		links: number;
@@ -39,6 +42,7 @@
 	let typedCred = $state(''); // The client secret as typed; cleared after a save that worked.
 	let publicClient = $state(false);
 	let allowJoin = $state(false);
+	let askEmail = $state(false);
 	let groupsClaim = $state('');
 	let groupRoles = $state('');
 	let proof = $state(''); // The owner's HolyArrs password, sent with every save.
@@ -50,13 +54,18 @@
 	let confirmEveryone = $state(false);
 
 	const env = $derived(view?.source === 'environment');
-	const callback = $derived(view?.redirect_url || view?.suggested_redirect_url || '');
+	// The saved callback stays until the owner switches: this page may be open at a LAN address, not the new domain.
+	let useHere = $state(false);
+	const elsewhere = $derived(!!view?.redirect_url && !!view.suggested_redirect_url && view.redirect_url !== view.suggested_redirect_url);
+	const callback = $derived((useHere ? '' : view?.redirect_url) || view?.suggested_redirect_url || '');
 	const trimmed = (s: string) => s.trim().replace(/\/+$/, '');
 	// A new issuer or client id: the old links stop and the secret must be typed again.
 	const moving = $derived(!!view?.issuer && (trimmed(issuer) !== trimmed(view.issuer) || clientId.trim() !== view.client_id));
 	const mustRetype = $derived(moving && !!view?.secret_set && !typedCred && !publicClient);
 	const opening = $derived(on && allowJoin && !(view?.on && view?.allow_join && !moving));
 	const plainHttp = typeof location !== 'undefined' && location.protocol !== 'https:';
+	// The server refuses an http:// callback (loopback aside), so say so before Test or Save.
+	const callbackHttp = $derived(/^http:\/\//i.test(callback) && !/^http:\/\/(localhost|127(\.\d+){3}|\[::1\])(:|\/|$)/i.test(callback));
 
 	function fill(v: SsoView) {
 		view = v;
@@ -64,10 +73,12 @@
 		issuer = v.issuer;
 		clientId = v.client_id;
 		allowJoin = v.allow_join;
+		askEmail = v.ask_email;
 		groupsClaim = v.groups_claim ?? '';
 		groupRoles = v.group_roles ?? '';
 		publicClient = !v.secret_set && !!v.issuer;
 		typedCred = '';
+		useHere = false;
 	}
 
 	async function load() {
@@ -114,6 +125,7 @@
 				public_client: publicClient,
 				redirect_url: callback,
 				allow_join: allowJoin,
+				ask_email: askEmail,
 				groups_claim: groupsClaim.trim(),
 				group_roles: groupRoles.trim(),
 				confirm_everyone: confirmEveryone
@@ -134,7 +146,7 @@
 
 	async function copyCallback() {
 		try {
-			await navigator.clipboard.writeText(callback);
+			if (!(await copyText(callback))) throw new Error('copy');
 			toasts.push(t('accounts.sso.copied'), 'ok');
 		} catch {
 			toasts.push(t('accounts.sso.copyFailed'), 'fail', { body: t('accounts.sso.selectInstead') });
@@ -194,16 +206,32 @@
 						<span class="sw" aria-hidden="true"></span>
 						<span>{t('accounts.sso.publicClient')}</span>
 					</label>
-					<Field id="sso-callback" label={t('accounts.sso.callbackAddress')} hint={t('accounts.sso.callbackHint')} style="display: flex !important; flex-direction: column; align-items: stretch !important; gap: 6px">
+					<Field id="sso-callback" label={t('accounts.sso.callbackAddress')} hint={t(view.redirect_from_env ? 'accounts.sso.callbackFromEnv' : 'accounts.sso.callbackHint')}>
 						<div class="row callback-row">
 							<input id="sso-callback" class="input mono grow" value={callback} readonly />
 							<Button icon="copy" type="button" onclick={copyCallback}>{t('accounts.sso.copy')}</Button>
 						</div>
 					</Field>
+					{#if callbackHttp}<p class="notice warn" data-testid="sso-callback-http">{t('accounts.sso.callbackHttp')}</p>{/if}
+					{#if elsewhere}
+						<div class="notice moved" data-testid="sso-callback-moved">
+							{#if useHere}
+								<span>{t('accounts.sso.callbackSwitched')}</span>
+							{:else}
+								<span>{t('accounts.sso.callbackElsewhere')} <code>{view.suggested_redirect_url}</code></span>
+							{/if}
+							<Button type="button" onclick={() => (useHere = !useHere)}>{t(useHere ? 'accounts.sso.callbackKeep' : 'accounts.sso.callbackUse')}</Button>
+						</div>
+					{/if}
 					<label class="switch">
 						<input type="checkbox" bind:checked={allowJoin} />
 						<span class="sw" aria-hidden="true"></span>
 						<span>{t('accounts.sso.allowJoin')}</span>
+					</label>
+					<label class="switch">
+						<input type="checkbox" bind:checked={askEmail} data-testid="sso-ask-email" />
+						<span class="sw" aria-hidden="true"></span>
+						<span>{t('accounts.sso.askEmail')}<br /><span class="hint">{t('accounts.sso.askEmailHint')}</span></span>
 					</label>
 					<Field id="sso-groups-claim" label={t('accounts.sso.groupsClaimLabel')} hint={t('accounts.sso.groupsClaimHint')}>
 						<input id="sso-groups-claim" class="input mono" bind:value={groupsClaim} maxlength="100" autocomplete="off" spellcheck="false" placeholder="groups" />
@@ -284,6 +312,13 @@
 		.callback-row :global(button) {
 			align-self: flex-start;
 		}
+	}
+	.moved {
+		display: grid;
+		gap: 8px;
+	}
+	.moved code {
+		overflow-wrap: anywhere;
 	}
 	.facts {
 		display: grid;

@@ -3,6 +3,7 @@ package subtitles
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -30,6 +31,9 @@ type Want struct {
 	// TranslateFrom names the language a missing subtitle may be translated
 	// from with the owner's translator, such as en. Empty: never translated.
 	TranslateFrom string `json:"translate_from,omitempty"`
+	// Audio limits the want to Files whose audio tracks lack the language
+	// (missing) or have it (present). Empty: always.
+	Audio string `json:"audio,omitempty"`
 }
 
 // Errors a wish can be refused with.
@@ -60,6 +64,13 @@ func CleanWants(ws []Want) ([]Want, error) {
 		case HINormal, HIOnly, HIEither:
 		default:
 			return nil, fmt.Errorf("hearing_impaired must be %s, %s or %s", HINormal, HIOnly, HIEither)
+		}
+		switch w.Audio {
+		case "always":
+			w.Audio = ""
+		case "", AudioMissing, AudioPresent:
+		default:
+			return nil, fmt.Errorf("audio must be always, %s or %s", AudioMissing, AudioPresent)
 		}
 		if w.TranslateFrom != "" {
 			from := NormLanguage(w.TranslateFrom)
@@ -97,6 +108,7 @@ const (
 	FromVersion = "version"
 	FromTitle   = "title"
 	FromDefault = "default"
+	FromOff     = "off" // search is switched off for this kind of title
 )
 
 // Resolved is the wish that applies to one Item in one Version.
@@ -121,24 +133,40 @@ func titleKind(ctx context.Context, db database.Querier, titleID int64) (string,
 }
 
 // WishFor resolves the wish for an Item in a Version: the episode's own, else
-// the Version's, else the title's, else the default.
+// the Version's, else the title's, else the default. A kind switched off in
+// settings wants nothing.
 func WishFor(ctx context.Context, db *sql.DB, titleID, versionID, itemID int64) (Resolved, error) {
-	if _, err := titleKind(ctx, db, titleID); err != nil {
+	kind, err := titleKind(ctx, db, titleID)
+	if err != nil {
 		return Resolved{}, err
+	}
+	st := ReadSettings(ctx, db)
+	if (kind == "movie" && !st.SearchMovies) || (kind == "show" && !st.SearchShows) {
+		return Resolved{Wants: []Want{}, From: FromOff}, nil
 	}
 	rows, err := database.Select[Wish](ctx, db, "subtitle_wishes", "title_id = ? AND (item_id = ? OR version_id = ? OR (item_id IS NULL AND version_id IS NULL))",
 		titleID, itemID, versionID)
 	if err != nil {
 		return Resolved{}, err
 	}
+	return pickWish(rows, kind, st, versionID, itemID), nil
+}
+
+// pickWish resolves from a title's wish rows: the episode's own, else the
+// Version's, else the title's, else the default for the kind.
+func pickWish(rows []Wish, kind string, st Settings, versionID, itemID int64) Resolved {
 	var item, ver, title *Wish
 	for i := range rows {
 		w := &rows[i]
 		switch {
 		case w.ItemID != nil:
-			item = w
+			if *w.ItemID == itemID {
+				item = w
+			}
 		case w.VersionID != nil:
-			ver = w
+			if *w.VersionID == versionID {
+				ver = w
+			}
 		default:
 			title = w
 		}
@@ -148,11 +176,80 @@ func WishFor(ctx context.Context, db *sql.DB, titleID, versionID, itemID int64) 
 		from string
 	}{{item, FromItem}, {ver, FromVersion}, {title, FromTitle}} {
 		if x.w != nil {
-			return Resolved{Wants: nonNil(x.w.Languages), From: x.from}, nil
+			return Resolved{Wants: nonNil(x.w.Languages), From: x.from}
 		}
 	}
-	st := ReadSettings(ctx, db)
-	return Resolved{Wants: nonNil(st.Languages), From: FromDefault}, nil
+	return Resolved{Wants: nonNil(st.DefaultWants(kind)), From: FromDefault}
+}
+
+// wishResolver resolves many wishes in one pass: it reads the settings once
+// and each title's kind and wish rows once, instead of three queries per Item.
+type wishResolver struct {
+	db     reader
+	st     Settings
+	titles map[int64]*titleWishes
+	loads  int // titles read, for tests
+}
+
+type titleWishes struct {
+	kind string
+	rows []Wish
+	err  error
+}
+
+func newWishResolver(ctx context.Context, db reader) *wishResolver {
+	return &wishResolver{db: db, st: ReadSettings(ctx, db), titles: map[int64]*titleWishes{}}
+}
+
+// For gives the same answer as WishFor.
+func (r *wishResolver) For(ctx context.Context, titleID, versionID, itemID int64) (Resolved, error) {
+	t := r.titles[titleID]
+	if t == nil {
+		t = &titleWishes{}
+		r.loads++
+		t.kind, t.err = titleKind(ctx, r.db, titleID)
+		if t.err == nil && !r.off(t.kind) {
+			t.rows, t.err = database.Select[Wish](ctx, r.db, "subtitle_wishes", "title_id = ?", titleID)
+		}
+		r.titles[titleID] = t
+	}
+	if t.err != nil {
+		return Resolved{}, t.err
+	}
+	if r.off(t.kind) {
+		return Resolved{Wants: []Want{}, From: FromOff}, nil
+	}
+	return pickWish(t.rows, t.kind, r.st, versionID, itemID), nil
+}
+
+func (r *wishResolver) off(kind string) bool {
+	return (kind == "movie" && !r.st.SearchMovies) || (kind == "show" && !r.st.SearchShows)
+}
+
+// wishesByTitle reads every stored wish in one query, for a pass over the whole
+// library. A title with a row that cannot be read wants nothing.
+func wishesByTitle(ctx context.Context, db database.Lister) (map[int64][]Wish, error) {
+	rows, err := db.QueryContext(ctx, "SELECT title_id, version_id, item_id, languages FROM subtitle_wishes")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out, bad := map[int64][]Wish{}, map[int64]bool{}
+	for rows.Next() {
+		var w Wish
+		var langs string
+		if err := rows.Scan(&w.TitleID, &w.VersionID, &w.ItemID, &langs); err != nil {
+			return nil, err
+		}
+		if json.Unmarshal([]byte(langs), &w.Languages) != nil {
+			bad[w.TitleID] = true
+		}
+		out[w.TitleID] = append(out[w.TitleID], w)
+	}
+	for id := range bad {
+		out[id] = []Wish{{TitleID: id}}
+	}
+	return out, rows.Err()
 }
 
 func nonNil(ws []Want) []Want {

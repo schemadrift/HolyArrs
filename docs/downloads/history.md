@@ -18,8 +18,8 @@ History lists adding a title, searches, the chosen Release, the send to a Downlo
 
 ## Find a step
 
-1. Type a title, a person or a Source in **Search**.
-2. Narrow the list with the filters: **Type**, **Step**, **Who**, **Source** and **When**. For **When**, pick **Custom** to set **From** and **To**.
+1. Type a title, a person or an Indexer in **Search**.
+2. Narrow the list with the filters: **Type**, **Step**, **Who**, **Indexer** and **When**. For **When**, pick **Custom** to set **From** and **To**.
 3. Press **Clear filters** to see everything again.
 
 Search and filters live in the page address. Back works, and you can bookmark a filtered view.
@@ -30,9 +30,21 @@ Each title page has a History card with its latest rows. **All … rows** (it sh
 
 Example: to see why a movie was grabbed last night, open the movie, press **All … rows**, and read the rows for the chosen Release and the send.
 
+## Failed this week
+
+When something failed in the last 7 days, a line on top of History says how many, like **3 failed this week**, and why. Press **Show failed** to see the failed rows, older ones too.
+
+**Not what the name said** counts downloads where HolyArrs turned a file down because its picture is smaller than its name said.
+
+Example: a Release named `1080p` holds a 720p file. HolyArrs turns it down, and its row gives the reason, like `file is 720p (1280x720), the Release name said 1080p`.
+
+- A download's import counts once, by its latest failure. If a later try was turned down for another reason, or failed another way, the download counts under that newer reason instead. When the title waits for you to choose, it can count as **Waiting for your decision**.
+- A turned down download that the Downloader would not remove counts once more, as **Download failed**.
+- A season pack counts once. It is **Not what the name said** when any episode of its latest import was, even if other episodes were missing or turned down for other reasons. If nothing was imported and another episode failed on the way in, like a file that could not be copied, the pack counts as **Import failed**.
+
 ## How long rows are kept
 
-Open **Settings > This app** and find the **History** card.
+Open **Settings > General** and find the **History** card.
 
 | Setting | Covers | Default |
 |---|---|---|
@@ -70,5 +82,5 @@ Rows past their keep time are gone for good. Keep **Keep other Events** on Forev
 ## Related
 
 - [Downloaders](../downloaders/)
-- [Sources](../sources/)
+- [Indexers](../sources/)
 - [Troubleshooting](../../help/troubleshooting/)

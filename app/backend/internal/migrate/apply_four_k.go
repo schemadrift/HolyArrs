@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
 
 // fourKDryWords says what the real run will do with a movie's 4K copy,
@@ -25,6 +27,9 @@ func (r *run) fourKDryWords(kind string, fk *FourKPlan) string {
 	lfID := r.folderAt(lib)
 	if r.left[lib] {
 		return "; its 4K copy is left out: " + filepath.ToSlash(lib) + " is set to \"Don't bring them\""
+	}
+	if why := r.fourKAway(lfID, lib, fk); why != "" {
+		return "; its 4K copy will not be brought: " + why
 	}
 	if lfID == 0 && !slices.Contains(r.coming[kind], lib) {
 		return "; its 4K copy will not be brought: its Library folder " + fk.Library + " is not on this server"
@@ -48,6 +53,9 @@ func (r *run) fourKDryWords(kind string, fk *FourKPlan) string {
 		return "; its 4K copy will not be brought: the folder " + path.Join(fk.Library, fk.Folder) + " already belongs to a title in the Library"
 	case r.claimed[claimKey(lib, fk.Folder)] != "":
 		return "; its 4K copy will not be brought: the folder " + path.Join(fk.Library, fk.Folder) + " is taken by another title in this import"
+	}
+	if why := fourKLower(kind, lib, fk); why != "" {
+		return "; its 4K copy will not be brought: " + why
 	}
 	// Its file must lie inside the Version's folder and the Library folder,
 	// as adopting it checks; a folder that leads elsewhere takes it back.
@@ -223,6 +231,9 @@ func (r *run) recordQualities(id int64, t *TitlePlan) int {
 	}
 	n := 0
 	main, fourK := r.copyVersions(id, t)
+	if r.idChanged(t) && r.versionIn(id, t.FourK.Library, t.FourK.Folder) == 0 {
+		fourK = 0 // the 4K copy here is the other entry's
+	}
 	if main != 0 {
 		m, _ := r.m.Library.SetVersionRecordedFiles(r.ctx, id, main, t.Qualities, t.Releases, r.by)
 		n += m
@@ -273,6 +284,9 @@ func (r *run) addFourK(titleID int64, fk *FourKPlan) string {
 		return "; its 4K copy was left out: " + filepath.ToSlash(lib) + " is set to \"Don't bring them\""
 	}
 	lfID := r.folderAt(lib)
+	if why := r.fourKAway(lfID, lib, fk); why != "" {
+		return "; its 4K copy was not brought: " + why
+	}
 	if lfID == 0 {
 		return "; its 4K copy was not brought: its Library folder " + fk.Library + " is not on this server"
 	}
@@ -290,6 +304,9 @@ func (r *run) addFourK(titleID int64, fk *FourKPlan) string {
 	pr := r.presetID(fk.Preset, kind)
 	if pr == 0 {
 		pr = r.presetID("4K", kind)
+	}
+	if why := fourKLower(kind, lib, fk); why != "" {
+		return "; its 4K copy was not brought: " + why
 	}
 	paths, _ := library.DownloadPaths(r.ctx, r.m.Store.Read(), r.m.Library.SavePath)
 	v, err := library.AddVersion(r.ctx, r.m.Store, titleID, library.VersionInput{Label: "4K", FourK: true,
@@ -316,6 +333,12 @@ func (r *run) linkFourK(titleID, vID int64, lib string, fk *FourKPlan, fresh boo
 	switch {
 	case video == "":
 		note += "; no file was linked: the 4K app's file is not there and the folder does not hold exactly one movie file"
+	case r.m.Library.SplitCopy(r.ctx, titleID, vID, video):
+		// A rescan records the parts and puts the Version in Review.
+		if _, err := r.m.Library.RescanTitle(r.ctx, titleID, r.by); err != nil {
+			return note + "; its files were not linked: " + err.Error()
+		}
+		note += "; no file was linked: the movie is in more than one file"
 	default:
 		if _, err := r.m.Library.AdoptMovieCopy(r.ctx, titleID, vID, library.CopyAdoption{RelativePath: video}, r.by); err != nil {
 			why := err.Error()
@@ -344,22 +367,53 @@ func (r *run) linkFourKEpisodes(titleID, vID int64, fk *FourKPlan) string {
 	if err != nil {
 		return "; its files were not linked: " + err.Error()
 	}
+	lfID := r.folderAt(filepath.Clean(filepath.FromSlash(fk.Library)))
+	_, _ = r.placeByOldEpisodes(titleID, lfID, &TitlePlan{Kind: "show", Folder: fk.Folder, OldEpisodes: fk.OldEpisodes}, true)
 	if len(fk.Qualities) > 0 || len(fk.Releases) > 0 {
 		_, _ = r.m.Library.SetVersionRecordedFiles(r.ctx, titleID, vID, fk.Qualities, fk.Releases, r.by)
 	}
 	return fmt.Sprintf(", with %d episode files", res.Found)
 }
 
+// fourKLower says why a movie's 4K copy cannot be the folder at fk: the
+// file the 4K app recorded is not there, and the only movie in it is named
+// as a smaller picture. That is another copy, as when both apps call their
+// own folders the same. "" lets the copy come over.
+func fourKLower(kind, lib string, fk *FourKPlan) string {
+	if kind != "movie" || recordedFile(lib, fk.Folder, recordedNames(fk.File, fk.Qualities)) != "" {
+		return ""
+	}
+	only := library.MovieFeatures(lib, fk.Folder, 2)
+	if len(only) != 1 {
+		return ""
+	}
+	res := smallerPicture(only[0].Path)
+	if res == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s holds only %s, a %dp file the 4K app does not list; if its 4K file is in another folder, add that folder as a Library folder and scan it to add the file as another Version", path.Join(fk.Library, fk.Folder), path.Base(only[0].Path), res)
+}
+
+// smallerPicture is the resolution written in a file's name when it is
+// under 4K, else 0. A size only guessed from the source ("Remux" alone)
+// says nothing.
+func smallerPicture(rel string) int {
+	if res := releasename.Parse(path.Base(rel), releasename.Hints{}).Resolution; res.Conf == releasename.Sure && res.Value < 2160 {
+		return res.Value
+	}
+	return 0
+}
+
 // fourKVideo picks the 4K copy's file in its folder: a file the 4K app
 // recorded (names, from recordedNames), or else the folder's only movie
-// video directly in it, never an extra (library.MovieFeatures). Two
-// candidate cuts and no recorded name link none, so an alternate cut is
-// never taken for the 4K copy.
+// video directly in it, never an extra (library.MovieFeatures) and never
+// one named under 4K. Two candidate cuts and no recorded name link none,
+// so an alternate cut is never taken for the 4K copy.
 func fourKVideo(lib, folder string, names []string) string {
 	if rel := recordedFile(lib, folder, names); rel != "" {
 		return rel
 	}
-	if only := library.MovieFeatures(lib, folder, 2); len(only) == 1 {
+	if only := library.MovieFeatures(lib, folder, 2); len(only) == 1 && smallerPicture(only[0].Path) == 0 {
 		return only[0].Path
 	}
 	return ""
@@ -423,9 +477,13 @@ func recordedFile(lib, folder string, names []string) string {
 func (r *run) finishMovedTitle(id int64, key string, t *TitlePlan) string {
 	d := ""
 	if !r.dry {
+		// Files are placed before their quality is written: writing it
+		// marks a file as touched, and a touched file is not corrected.
+		placed := r.placeWaiting(id, t)
 		if n := r.recordQualities(id, t); n > 0 {
 			d = "; the quality or release of " + strconv.Itoa(n) + " files was updated"
 		}
+		d += placed
 	}
 	if t.FourK == nil {
 		return d
@@ -446,9 +504,32 @@ func (r *run) finishMovedTitle(id int64, key string, t *TitlePlan) string {
 	case fourK == 0:
 		d += r.addFourK(id, fk)
 	case fk.Unresolved == "" && !r.versionHasFile(fourK) && isDir(filepath.Join(lib, fk.Folder)):
-		d += r.linkFourK(id, fourK, lib, fk, false)
+		why := fourKLower(mediafiles.TitleKind(r.ctx, r.m.Store.Read(), id), lib, fk)
+		if why == "" {
+			d += r.linkFourK(id, fourK, lib, fk, false)
+			break
+		}
+		// Added before the restart: left empty, a rescan would link that
+		// smaller file to it.
+		if err := library.RemoveVersion(r.ctx, r.m.Store, id, fourK, r.by); err != nil {
+			why += "; the empty 4K Version stays: " + err.Error()
+		}
+		d += "; its 4K copy was not brought: " + why
 	}
-	note, kept := r.keepForFourK(id, t, fk, "")
+	// A show found here under another name keeps its title as the main
+	// copy had it, as the title's own step does.
+	other := ""
+	if t.Kind == "show" {
+		name, year := titleNameYear(r.ctx, r.m.Store.Read(), id)
+		if !sameName(metadata.Show{Name: name, Year: year}, t.Folder, t.Year) {
+			other = name
+		}
+	}
+	note, kept := r.keepForFourK(id, t, fk, other)
+	if t.Kind == "show" && other == "" {
+		off, _ := r.offHere(id, fk.numbering, fk.EpisodesOff)
+		_ = r.applyFourKShowKeep(id, fk, off)
+	}
 	if kept {
 		note = fourKOnlyKept
 	}

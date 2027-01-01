@@ -3,9 +3,9 @@ package importer
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
@@ -14,12 +14,12 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/files"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
 )
 
@@ -46,31 +46,111 @@ type Target struct {
 	Naming      *mediafiles.NamingSettings
 	ReleaseName string // the grabbed release's name, when the download is a grab
 	Protocol    string // the Downloader's protocol, stored on the File
-	oneVideo    bool   // the download holds a single video (movieName)
+	// OriginalLanguage is the title's original language; the file's audio
+	// is named from a track in it.
+	OriginalLanguage string
+	oneVideo         bool // the download holds a single video (movieName)
+	// Others are the library's other movies: a grabbed file that names one
+	// of them is never placed on this movie.
+	Others []mediafiles.TitleRef
+	// byID says the Source's own id put the grabbed release on this movie, and
+	// byHand that a person chose it.
+	byID, byHand bool
 }
 
-func (t Target) fileName(p releasename.Result, source string) string {
-	ns := mediafiles.NamingDefaults()
-	if t.Naming != nil {
-		ns = *t.Naming
+// names are the movie's own names.
+func (t Target) names() []string { return append([]string{t.TitleName}, t.Aliases...) }
+
+// candidateExt is a file's extension, read from its container when the name
+// says nothing: no extension, or a scrambled one longer than any media
+// extension ("x.adsflkjads", #2551), unless that only marks a part file of a
+// named video ("x.mkv.crdownload"). Only a container with a moving video
+// track counts: audio-only MP4 files and audiobooks with a cover can have
+// the same signature.
+func candidateExt(source string) string {
+	ext := strings.ToLower(filepath.Ext(source))
+	if ext != "" && (len(ext) <= maxExt || IsMedia(filepath.Ext(strings.TrimSuffix(source, filepath.Ext(source))))) {
+		return ext
 	}
-	ext := filepath.Ext(source)
-	if !ns.RenameOnImport {
-		return EditionFileName(mediafiles.CleanWith(ns, strings.TrimSuffix(filepath.Base(source), ext))+strings.ToLower(ext), t.Edition)
+	if !filepath.IsAbs(source) {
+		return ext
 	}
-	release, p := t.movieName(source, p)
-	facts := mediafiles.FactsFrom(t.TitleName, t.Year, t.IDs, p, release, ext).WithTorrent(t.ReleaseName)
-	if facts.FrenchVersion == "" && mediafiles.UsesWord(ns.FilePattern, "french_version") {
-		facts.AddFrenchVersion(FrenchVersionOf(source))
+	fi, err := os.Stat(source)
+	if err != nil || !fi.Mode().IsRegular() {
+		return ext
 	}
-	if t.Edition != "" {
-		facts.Edition = t.Edition
+	info, err := mediafiles.Inspect(source)
+	if err != nil {
+		return ext
 	}
-	if facts.NeedsMedia(ns.FilePattern) {
-		facts.AddMedia(InspectFacts(source)) // as Rename files does later, so both agree
+	for _, track := range info.Tracks {
+		if track.Kind == "video" && !track.Picture() {
+			switch info.Container {
+			case "matroska":
+				return ".mkv"
+			case "mp4":
+				return ".mp4"
+			case "webm":
+				return ".webm"
+			}
+		}
 	}
-	name := mediafiles.FileName(ns, facts)
-	return EditionFileName(name, t.Edition)
+	return ext
+}
+
+// maxExt is the longest extension, dot included, read as one. A longer dotted
+// tail is part of the name ("x.WEB-DL.H264-GRP") or scrambled.
+const maxExt = 5
+
+// nameStem is a file name without its extension; a tail longer than any
+// extension stays.
+func nameStem(name string) string {
+	if ext := filepath.Ext(name); len(ext) <= maxExt {
+		return strings.TrimSuffix(name, ext)
+	}
+	return name
+}
+
+// IsVideoFile reports whether the file at p is a video, by its extension or,
+// when its name has none, by its container (#2551).
+func IsVideoFile(p string) bool { return videoExt[candidateExt(p)] }
+
+// libraryExt splits a video's file name into its name and the extension it
+// gets in the Library. A ".ts" or ".m2ts" ending on a file that is Matroska
+// or MP4 inside ("x.mkv.ts", #1615) takes the real extension, and an inner
+// extension that says the same is dropped from the name.
+func libraryExt(source string) (base, ext string) {
+	name := filepath.Base(source)
+	ext = filepath.Ext(name)
+	base = strings.TrimSuffix(name, ext)
+	if real := candidateExt(source); !strings.EqualFold(real, ext) {
+		// The name had no real extension: all of it stays.
+		return name, real
+	}
+	if l := strings.ToLower(ext); l != ".ts" && l != ".m2ts" {
+		return base, ext
+	}
+	real := mediafiles.SniffedExt(source)
+	if real == "" {
+		return base, ext
+	}
+	if inner := filepath.Ext(base); strings.EqualFold(inner, real) {
+		return strings.TrimSuffix(base, inner), strings.ToLower(inner)
+	}
+	return base, real
+}
+
+// releaseStem is a video's file name as a release name: without its
+// extension, and without the video extension under a ".ts" or ".m2ts"
+// ("x.mkv.ts"). It reads the name only, so it holds after a file has moved.
+func releaseStem(source string) string {
+	name := filepath.Base(source)
+	ext := strings.ToLower(filepath.Ext(name))
+	name = nameStem(name)
+	if inner := filepath.Ext(name); (ext == ".ts" || ext == ".m2ts") && videoExt[strings.ToLower(inner)] {
+		name = strings.TrimSuffix(name, inner)
+	}
+	return name
 }
 
 var videoExt = map[string]bool{".mkv": true, ".mp4": true, ".avi": true, ".m4v": true, ".ts": true, ".m2ts": true, ".wmv": true,
@@ -112,7 +192,7 @@ func showFolder(ns mediafiles.NamingSettings, stored, name string, year int, ids
 	if f := safeFolder(stored); f != "" {
 		return f
 	}
-	return mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: name, Year: year, TMDB: ids["tmdb"], TVDB: ids["tvdb"], IMDB: ids["imdb"]})
+	return mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: name, Year: year, TMDB: ids["tmdb"], TVDB: ids["tvdb"], TVmaze: ids["tvmaze"], IMDB: ids["imdb"]})
 }
 
 // movieFolder is the folder a movie's file goes in, relative to its
@@ -163,54 +243,6 @@ func Scan(root string) ([]Candidate, error) {
 	return out, err
 }
 
-func isSample(path string, p releasename.Result) bool {
-	if p.Has("sample") {
-		return true
-	}
-	for _, part := range strings.Split(filepath.ToSlash(strings.ToLower(path)), "/") {
-		if part == "sample" || part == "samples" {
-			return true
-		}
-	}
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)))
-	for _, w := range strings.FieldsFunc(base, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
-		if w == "sample" {
-			return true
-		}
-	}
-	return false
-}
-
-func sampleByLength(facts map[string]any, minutes int) bool {
-	secs := factInt(facts, "runtime_seconds")
-	if secs <= 0 {
-		return false
-	}
-	if secs < 15 {
-		return true
-	}
-	if minutes <= 0 {
-		return false
-	}
-	least := 15
-	switch {
-	case minutes > 30:
-		least = 10 * 60
-	case minutes > 10:
-		least = 5 * 60
-	case minutes > 3:
-		least = 90
-	}
-	return secs < least
-}
-
-func lengthWords(secs int) string {
-	if secs < 120 {
-		return strconv.Itoa(secs) + " seconds"
-	}
-	return strconv.Itoa(secs/60) + " minutes"
-}
-
 func confidence(c releasename.Conf) float64 {
 	switch c {
 	case releasename.Sure:
@@ -228,13 +260,15 @@ const MinConfidence = 0.7
 
 // Plan turns candidate files into copy steps for a movie.
 func Plan(cands []Candidate, t Target) []mediafiles.PlanStep {
+	t.Aliases = withSwappedName(t)
 	ref := mediafiles.TitleRef{ID: t.TitleID, Name: t.TitleName, Aliases: t.Aliases, Year: t.Year}
 	var steps []mediafiles.PlanStep
 	var mains []int
-	videos := videoFiles(cands)
-	t.oneVideo = videoFiles(cands) == 1
+	names := t.names()
+	videos := videoFiles(cands, names...)
+	t.oneVideo = videos == 1
 	for _, c := range cands {
-		ext := strings.ToLower(filepath.Ext(c.Path))
+		ext := candidateExt(c.Path)
 		s := mediafiles.PlanStep{SourceFile: c.Path, TargetSlotIDs: []int64{}, Why: []string{}}
 		p := releasename.Parse(filepath.Base(c.Path), releasename.Hints{Size: c.Size})
 		if p.Title.Value == "" {
@@ -245,7 +279,7 @@ func Plan(cands []Candidate, t Target) []mediafiles.PlanStep {
 			s.Method, s.Why = "refuse", []string{"a program file, not a video"}
 		case !videoExt[ext]:
 			s.Method, s.Why = "skip", []string{"not a video file (" + ext + ")"}
-		case isSample(c.Path, p):
+		case isSample(c.Path, p, names...):
 			s.Method, s.Why = "refuse", []string{"a sample, not the full video"}
 		default:
 			m := mediafiles.MatchTitle(p, []mediafiles.TitleRef{ref})
@@ -316,32 +350,6 @@ type Ops struct {
 
 var activeParts sync.Map
 
-func sweepStaleParts(dir string) {
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, e := range ents {
-		n := e.Name()
-		if !e.Type().IsRegular() || !strings.HasPrefix(n, ".holyarrs-") || !strings.HasSuffix(n, ".part") {
-			continue
-		}
-		p := filepath.Join(dir, n)
-		if _, live := activeParts.Load(p); live {
-			continue
-		}
-		_ = os.Remove(p)
-	}
-}
-
-// MinFreeSpace is the default free space, in bytes, an import needs.
-const MinFreeSpace = 100 << 20
-
-var freeSpaceOf = FreeSpace
-
-// CheckSpace fails when dir cannot hold size more bytes plus the default margin.
-func CheckSpace(dir string, size int64) error { return CheckSpaceMin(dir, size, MinFreeSpace/mib) }
-
 // CopyNoReplace copies src to dst and never overwrites an existing dst.
 func CopyNoReplace(src, dst string) error { return copyFile(src, dst) }
 
@@ -355,59 +363,6 @@ func openSource(src string) (*os.File, error) {
 		openHook(src)
 	}
 	return os.Open(src)
-}
-
-func copyFile(src, dst string) (err error) {
-	in, err := openSource(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := CreateTemp(filepath.Dir(dst), ".holyarrs-", ".part")
-	if err != nil {
-		return err
-	}
-	tmp := out.Name()
-	activeParts.Store(tmp, true)
-	defer activeParts.Delete(tmp)
-	defer os.Remove(tmp)
-	if _, err = io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err = out.Sync(); err != nil {
-		_ = out.Close()
-		return err
-	}
-	if err = out.Close(); err != nil {
-		return err
-	}
-	if _, err = os.Lstat(dst); err == nil {
-		return fmt.Errorf("%s appeared while copying", dst)
-	}
-	if beforeFinish != nil {
-		beforeFinish()
-	}
-	link := os.Link
-	if linkHook != nil {
-		link = linkHook
-	}
-	if err = link(tmp, dst); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%s appeared while copying", dst)
-		}
-		// No hardlink here: rename the finished copy into place rather than
-		// writing the whole file a second time.
-		rerr := renameNoReplace(tmp, dst)
-		if rerr == nil {
-			return nil
-		}
-		if errors.Is(rerr, fs.ErrExist) {
-			return fmt.Errorf("%s appeared while copying", dst)
-		}
-		return copyDirect(src, dst)
-	}
-	return nil
 }
 
 // CreateTemp makes a new temporary file in dir.
@@ -440,7 +395,7 @@ func copyDirect(src, dst string) (err error) {
 			_ = os.Remove(dst)
 		}
 	}()
-	if _, err = io.Copy(out, in); err != nil {
+	if _, err = files.CopyData(out, in); err != nil {
 		return err
 	}
 	if err = out.Sync(); err != nil {
@@ -451,10 +406,12 @@ func copyDirect(src, dst string) (err error) {
 
 // Execute runs the steps with ops and returns one result per step.
 func Execute(steps []mediafiles.PlanStep, ops Ops) []mediafiles.PlaceResult {
-	return execute(steps, ops, nil)
+	out, _ := execute(steps, ops, nil, func(string) error { return nil })
+	return out
 }
 
-func execute(steps []mediafiles.PlanStep, ops Ops, resumable map[string]time.Time) []mediafiles.PlaceResult {
+// execute ends at the first file that landed does not find where it was put.
+func execute(steps []mediafiles.PlanStep, ops Ops, resumable map[string]time.Time, landed func(target string) error) ([]mediafiles.PlaceResult, error) {
 	if ops.Link == nil {
 		ops.Link = os.Link
 	}
@@ -477,8 +434,13 @@ func execute(steps []mediafiles.PlanStep, ops Ops, resumable map[string]time.Tim
 			r.Error = strings.Join(s.Why, "; ")
 		}
 		out = append(out, r)
+		if r.Outcome == "placed" {
+			if err := landed(s.TargetPath); err != nil {
+				return out, err
+			}
+		}
 	}
-	return out
+	return out, nil
 }
 
 func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.PlaceResult {
@@ -496,7 +458,7 @@ func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.Plac
 		return res
 	}
 	if !sfi.Mode().IsRegular() && !isLink {
-		r.Outcome, r.Error = "refused", "the source is not a plain file (a symlink or something else)"
+		r.Outcome, r.Error = "refused", notPlainWhy
 		return r
 	}
 	if tfi, err := os.Lstat(s.TargetPath); err == nil {
@@ -549,9 +511,17 @@ func place(s mediafiles.PlanStep, ops Ops, resumeFrom time.Time) mediafiles.Plac
 		return r
 	}
 	if errors.Is(linkErr, fs.ErrExist) {
+		if s.Move && sameFile(s.SourceFile, s.TargetPath) {
+			// The move linked the target but could not drop the source
+			// (#1847): the file is in place, the download keeps its name.
+			r.Outcome, r.PlacedBy = "placed", "hardlink"
+			r.Error = moveNote
+			return r
+		}
 		r.Outcome, r.Error = "refused", "a file appeared at the target"
 		return r
 	}
+	sweepStaleParts(filepath.Dir(s.TargetPath)) // a by-hand import cut off here left no note of it
 	if err := CheckSpace(filepath.Dir(s.TargetPath), sfi.Size()); err != nil {
 		r.Outcome, r.Error = "refused", err.Error()
 		return r
@@ -587,6 +557,19 @@ func insideReal(root, p string) bool {
 	}
 }
 
+// inSameNamedFolder returns the file inside p when p is a folder holding a
+// regular file of the same name, else p. rdt-client names a file without the
+// torrent folder that shares its name.
+func inSameNamedFolder(p string) string {
+	if fi, err := os.Stat(p); err == nil && fi.IsDir() {
+		in := filepath.Join(p, filepath.Base(p))
+		if fi, err := os.Stat(in); err == nil && fi.Mode().IsRegular() {
+			return in
+		}
+	}
+	return p
+}
+
 func candidates(root string, files []domain.SeenFile) ([]Candidate, []mediafiles.PlanStep) {
 	var cands []Candidate
 	var bad []mediafiles.PlanStep
@@ -600,6 +583,9 @@ func candidates(root string, files []domain.SeenFile) ([]Candidate, []mediafiles
 			}
 		}
 		cand := filepath.Join(root, filepath.FromSlash(name))
+		if ok {
+			cand = inSameNamedFolder(cand)
+		}
 		if ok {
 			ok = under(root, cand)
 		}
@@ -635,13 +621,27 @@ type Importer struct {
 	// already cleared the Slot's active download.
 	OnDownloadRejected func(ctx context.Context, downloadID int64)
 	OnImported         func(ctx context.Context, downloadID int64)
+	// OnUnpacked is shown what the archives of a download held when neither
+	// they nor the download hold a video or music. beside is the size of the
+	// other files that lie beside the archives. It answers true when it
+	// ended the download, for programs; it calls drop before it removes the
+	// files, so the unpacked ones do not keep their folder in place.
+	OnUnpacked func(ctx context.Context, downloadID int64, held []domain.SeenFile, beside int64, drop func()) bool
 	// Check asks the plugins that check finished downloads before an
 	// import places anything; nil asks none.
 	Check func(ctx context.Context, ask CheckAsk) CheckAnswer
+	// CheckOn says whether a plugin would look at a download now: one that
+	// checks imports is running, or one that holds downloads when it cannot
+	// answer is set up. Nil, with Check set, counts as yes.
+	CheckOn func() bool
 	// OnReplaced runs once an upgrade replaced a Library file: root is its
 	// Library folder and rel its path there before, so the torrent that gave
 	// it can move to its category for replaced torrents.
 	OnReplaced func(ctx context.Context, root, rel string)
+	// OnReplacedFiles runs once per import with every Library file that import
+	// replaced, carrying its pre-removal FileInfo so cross-seeds and adopted
+	// torrents can be matched in one torrent-list pass.
+	OnReplacedFiles func(ctx context.Context, files []ReplacedFile)
 	// OnFilesGone runs when a finished download's files were all taken by
 	// another app before the import, so a rescan can link the copy that app
 	// placed in the Title's folder.
@@ -653,6 +653,8 @@ type Importer struct {
 	MayMove func(d domain.Downloader) bool
 
 	runs sync.Map
+
+	cutOff *[]string // see SweepCutOff
 
 	spaceMu sync.Mutex
 	booked  map[string]int64
@@ -737,5 +739,21 @@ func byHandInfo(ctx context.Context, db *sql.DB, p releasename.Result, download 
 	if download > 0 && db.QueryRowContext(ctx, "SELECT dr.protocol FROM downloads d JOIN downloaders dr ON dr.id = d.downloader_id WHERE d.id = ?", download).Scan(&proto) == nil {
 		info["protocol"] = proto
 	}
+	keepGrabFlags(ctx, db, download, info)
 	return info
+}
+
+// keepGrabFlags puts the indexer flags of the Release a download came from
+// in the File's media info, so indexer flag traits score the File as they
+// scored the Release and the same quality is not grabbed again for them.
+func keepGrabFlags(ctx context.Context, q database.Querier, download int64, info map[string]any) {
+	var raw string
+	var parsed map[string]any
+	if q.QueryRowContext(ctx, "SELECT r.parsed FROM downloads d JOIN releases r ON r.id = d.release_id WHERE d.id = ?", download).Scan(&raw) != nil ||
+		json.Unmarshal([]byte(raw), &parsed) != nil {
+		return
+	}
+	if flags := mediafiles.SourceFlags(parsed); len(flags) > 0 {
+		info[mediafiles.SourceFlagsKey] = flags
+	}
 }

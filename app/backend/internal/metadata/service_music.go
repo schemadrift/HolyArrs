@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -239,6 +240,18 @@ func TracklistOnly(ctx context.Context) context.Context {
 // IsTracklistOnly says ctx was marked by TracklistOnly.
 func IsTracklistOnly(ctx context.Context) bool { return ctx.Value(tracklistOnlyKey{}) != nil }
 
+type oneEditionKey struct{}
+
+// OneEdition marks a background ctx that needs one edition's songs, not every
+// edition: Pressings then asks the metadata server once an album. Unlike
+// MemberLookup it keeps its place in line when MusicBrainz is asked directly.
+func OneEdition(ctx context.Context) context.Context {
+	return context.WithValue(ctx, oneEditionKey{}, true)
+}
+
+// IsOneEdition says ctx was marked by OneEdition.
+func IsOneEdition(ctx context.Context) bool { return ctx.Value(oneEditionKey{}) != nil }
+
 // WholeArtist marks ctx so Artist never answers with a partial package
 // kept on disk (an album page whose album the package does not list).
 func WholeArtist(ctx context.Context) context.Context {
@@ -399,18 +412,31 @@ func (m *serviceMusic) AlbumArtist(ctx context.Context, albumMBID string) (strin
 // servicePressingFetches is how many releases of one album are asked at once.
 const servicePressingFetches = 8
 
+// libraryPressingsTimeout is how long the Library may take to read every
+// edition of one album. It is one request an edition and the Gate lets five a
+// second through, so a full list (serviceReleaseLimit) is a minute of asking,
+// more while others ask too. Each request keeps its own short limit.
+const libraryPressingsTimeout = 5 * time.Minute
+
 func (m *serviceMusic) Pressings(ctx context.Context, albumMBID string) ([]Pressing, error) {
 	if !ValidMBID(albumMBID) {
 		return nil, ErrArtistNotFound
 	}
 	albumMBID = strings.ToLower(albumMBID)
 	// A page view takes the stored edition kept on disk when a package has it.
-	if l := m.service.localMusic(); l != nil && IsMemberLookup(ctx) {
+	if l := m.service.localMusic(); l != nil && (IsMemberLookup(ctx) || IsOneEdition(ctx)) {
 		if ps, ok, err := l.LocalPressings(ctx, albumMBID); ok {
 			return ps, err
 		}
 	}
-	ctx, cancel := serviceContext(ctx)
+	if IsOneEdition(ctx) {
+		return m.oneEdition(ctx, albumMBID)
+	}
+	timeout := libraryPressingsTimeout
+	if IsMemberLookup(ctx) {
+		timeout = serviceCallTimeout // a page never waits longer
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// A page view takes the chosen edition's tracks in one call; the Library
 	// (which keeps track ids) reads every edition below.
@@ -461,6 +487,10 @@ func (m *serviceMusic) Pressings(ctx context.Context, albumMBID string) ([]Press
 			defer wg.Done()
 			var f fetched
 			f.item, f.err = m.service.detail(fctx, "musicbrainz", "release", releaseIDs[i])
+			if errors.Is(f.err, context.DeadlineExceeded) && fctx.Err() == nil {
+				// One slow answer is asked once more, not the whole album.
+				f.item, f.err = m.service.detail(fctx, "musicbrainz", "release", releaseIDs[i])
+			}
 			got[i] <- f
 		}()
 	}
@@ -469,28 +499,40 @@ func (m *serviceMusic) Pressings(ctx context.Context, albumMBID string) ([]Press
 	}
 	out := make([]Pressing, 0, len(releaseIDs))
 	totalTracks := 0
+	var leftOut error // why the first edition was left out
+	leftOutID := ""
 	for i := range releaseIDs {
 		f := <-got[i]
 		got[i] = nil
-		release, err := f.item, f.err
+		err := f.err
+		var pressing Pressing
 		if err == nil {
-			launch(i + servicePressingFetches)
-		} else {
-			stop()
+			pressing, err = parseServicePressingItem(ctx, m.service, albumMBID, f.item, &totalTracks)
 		}
-		if err != nil {
-			return m.fallbackPressings(ctx, albumMBID, out, err)
-		}
-		pressing, err := parseServicePressingItem(ctx, m.service, albumMBID, release, &totalTracks)
 		if err != nil && totalTracks > serviceTrackLimit && len(out) > 0 {
 			// A huge album keeps the editions read so far, marked cut.
 			stop()
 			return m.fallbackPressings(ctx, albumMBID, out, ErrServiceIncomplete)
 		}
-		if err != nil {
+		if err != nil && !badEdition(err) {
+			stop()
 			return m.fallbackPressings(ctx, albumMBID, out, err)
 		}
+		launch(i + servicePressingFetches)
+		if err != nil {
+			if leftOut == nil {
+				leftOut, leftOutID = err, releaseIDs[i]
+			}
+			continue
+		}
 		out = append(out, pressing)
+	}
+	if leftOut != nil {
+		if len(out) == 0 {
+			return m.fallbackPressings(ctx, albumMBID, nil, leftOut)
+		}
+		log.Printf("metadata: album %s: %d of %d editions could not be read and are left out, the first is %s", albumMBID, len(releaseIDs)-len(out), len(releaseIDs), leftOutID)
+		return out, ErrEditionsLeftOut
 	}
 	if m.direct != nil {
 		direct, directErr := m.direct.Pressings(ctx, albumMBID)
@@ -502,6 +544,33 @@ func (m *serviceMusic) Pressings(ctx context.Context, albumMBID string) ([]Press
 		}
 	}
 	return out, ErrListCut
+}
+
+// oneEdition reads the album's chosen edition in one request and never asks
+// for the others. With the server off, MusicBrainz answers as it does for the
+// Library.
+func (m *serviceMusic) oneEdition(ctx context.Context, albumMBID string) ([]Pressing, error) {
+	ctx, cancel := context.WithTimeout(ctx, libraryPressingsTimeout)
+	defer cancel()
+	p, err := m.service.MusicAlbum(ctx, albumMBID)
+	if err != nil {
+		return m.fallbackPressings(ctx, albumMBID, nil, err)
+	}
+	ps, ok := p.pressings()
+	if !ok {
+		return nil, nil // no songs known yet
+	}
+	if p.EditionCount <= 1 && p.EditionsComplete {
+		return ps, nil
+	}
+	return ps, ErrListCut
+}
+
+// badEdition says err is about one edition only (gone, or its answer is odd
+// or incomplete): the album's other editions are still read. A server that is
+// busy, down or still fetching is not: asking on would not help.
+func badEdition(err error) bool {
+	return errors.Is(err, ErrNotFound) || errors.Is(err, ErrServiceInvalid) || errors.Is(err, ErrServiceIncomplete)
 }
 
 func (m *serviceMusic) fallbackPressings(ctx context.Context, albumMBID string, partial []Pressing, err error) ([]Pressing, error) {
@@ -517,6 +586,11 @@ func (m *serviceMusic) fallbackPressings(ctx context.Context, albumMBID string, 
 		// already read are kept, marked cut, instead of failing the album.
 		if len(partial) > 0 && (errors.Is(err, ErrListCut) || errors.Is(err, ErrServiceIncomplete)) && ctx.Err() == nil {
 			return partial, ErrListCut
+		}
+		if errors.Is(directErr, ErrSourceOff) {
+			// MusicBrainz is not asked in this mode: the server's own reason
+			// counts, so a busy one is asked again by the Library.
+			return nil, serviceMusicError(err)
 		}
 		return direct, directErr
 	}
@@ -585,7 +659,8 @@ func parseServicePressingItem(ctx context.Context, service *Service, albumMBID s
 		if disc <= 0 {
 			disc = mediumIndex + 1
 		}
-		if disc > len(*data.Media) || seenDiscs[disc] {
+		// A lone medium may be numbered 2 or more (one cassette of a set).
+		if seenDiscs[disc] {
 			return Pressing{}, ErrServiceInvalid
 		}
 		seenDiscs[disc] = true

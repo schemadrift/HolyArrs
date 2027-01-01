@@ -26,7 +26,7 @@ func (h *Handlers) exploreNewMusic(w http.ResponseWriter, r *http.Request) {
 	}
 	empty := map[string]any{"kid": false, "building": false, "hero": []MusicCard{}, "rows": []MusicRow{}, "genres": []string{}}
 	// Music has no ratings, so a Kid limit shows none of it (as on Explore → Music).
-	if h.KidMax(r) != "" {
+	if h.KidMax(r).NoMusic() {
 		empty["kid"] = true
 		webserver.WriteJSON(w, http.StatusOK, empty)
 		return
@@ -126,6 +126,12 @@ func (h *Handlers) landAlbumFollows(ctx context.Context, now time.Time) {
 	musicNew.landed = now
 	musicNew.mu.Unlock()
 	today := now.Format("2006-01-02")
+	// Check on the read pool first so we never take the single SQLite writer
+	// when no followed album is due today.
+	var due int
+	if h.Store.Read().QueryRowContext(ctx, "SELECT count(*) FROM album_follows WHERE release_date <= ?", today).Scan(&due) != nil || due == 0 {
+		return
+	}
 	_ = h.Store.Write(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.Query("SELECT user_id, mbid, name, artist FROM album_follows WHERE release_date <= ?", today)
 		if err != nil {
@@ -143,6 +149,9 @@ func (h *Handlers) landAlbumFollows(ctx context.Context, now time.Time) {
 			}
 		}
 		rows.Close()
+		if len(all) == 0 {
+			return nil
+		}
 		at := database.FormatTime(now)
 		for _, l := range all {
 			if _, err := tx.Exec("INSERT INTO messages (created_at, user_id, kind, text) VALUES (?, ?, 'ready', ?)", at, l.user, l.name+" by "+l.artist+" is out. Ask for it from New & Popular → Music."); err != nil {
@@ -185,7 +194,7 @@ func (h *Handlers) putAlbumFollow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if h.KidMax(r) != "" {
+	if h.KidMax(r).NoMusic() {
 		webserver.Fail(w, http.StatusForbidden, "music is not shown on this account")
 		return
 	}

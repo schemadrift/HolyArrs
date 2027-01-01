@@ -11,6 +11,8 @@ export interface SlotView {
 	state: string;
 	state_label: string;
 	reason?: string;
+	/** The file plays far from the movie's runtime, in the server's words. */
+	length_off?: string;
 	active_download_id?: number;
 	download?: DownloadView;
 	file?: Omit<CopyFile, "ID" | "VersionID"> & Partial<Pick<CopyFile, "ID" | "VersionID">> | null;
@@ -20,6 +22,9 @@ export interface TitleView {
 	id: number;
 	kind: string;
 	name: string;
+	/** The details source's name; custom_name says name is the user's own title. */
+	provider_name?: string;
+	custom_name?: boolean; search_words?: string[];
 	year?: number;
 	overview?: string;
 	original_language?: string;
@@ -67,8 +72,16 @@ export interface TitleView {
 	last_activity?: string;
 	versions: VersionView[];
 	slots: SlotView[];
+	// Resolutions a show's episode files are at (Library list only).
+	resolutions?: number[];
+	// Extra copies of the title found on disk (Library list only).
+	extra_copies?: number;
+	// How many of a show's versions have a present episode file (Library list only).
+	file_versions?: number;
 	asks?: Ask[];
 	show?: ShowInfo;
+	// The different qualities among a show's files (title page only).
+	show_files?: { Quality?: Record<string, unknown> | null; MediaInfo?: Record<string, unknown> | null }[];
 	artist?: ArtistInfo;
 }
 
@@ -85,7 +98,7 @@ export interface ArtistInfo {
 	albums: number;
 	included: number;
 	tracks: number;
-	in_library: number;
+	in_library: number; file_missing?: number; // tracks whose file is recorded as missing
 	missing: number;
 	not_out_yet: number;
 	better_wanted: number;
@@ -112,7 +125,7 @@ export interface AlbumSummary {
 	pressing?: string;
 	pressing_id?: number;
 	tracks: number;
-	in_library: number;
+	in_library: number; file_missing?: number; file_missing_kept?: number; // file_missing: recorded as missing; _kept: those a search looks for
 	missing: number;
 	better_wanted: number;
 	not_out_yet: number;
@@ -126,23 +139,30 @@ export interface AskAlbum {
 	songs?: string[];
 }
 
+// A name releases give a season; first is its first episode's number after it, when not 1.
+export type SeasonName = { name: string; first?: number };
 export interface SeasonSummary {
 	number: number;
 	name: string;
+	other_names?: SeasonName[]; // given by a person
 	keep_up_to_date: boolean;
 	episodes: number;
 	aired: number;
-	in_library: number;
+	in_library: number; file_missing?: number; file_missing_kept?: number; // episodes whose file is recorded as missing; _kept: those a search looks for
 	missing: number;
 	not_out_yet: number;
 	better_wanted: number;
 	// Episodes whose own Keep up to date switch is on.
 	kept?: number;
+	// Episodes without a file whose own switch is off.
+	off?: number;
 	downloading?: number;
 	failed?: number;
 	next_air_date?: string;
 	next_air_day?: string;
 	dropped?: boolean;
+	// Each Version's own counts by Version id; only on one show's page, for a show with more than one.
+	by_version?: Record<string, Pick<SeasonSummary, 'in_library' | 'file_missing' | 'file_missing_kept' | 'missing' | 'better_wanted' | 'downloading' | 'failed'>>;
 }
 
 export interface ShowInfo {
@@ -154,6 +174,10 @@ export interface ShowInfo {
 	new_seasons: string;
 	// Episodes ahead a season pack fetches; 0 or missing gets the whole season.
 	pack_window?: number;
+	// The show's own season folder choice ('' follows the naming setting), that setting, and season 1's folder name.
+	season_folders?: '' | 'on' | 'off';
+	naming_season_folders?: boolean;
+	season_folder_name?: string;
 	status: string;
 	network?: string;
 	air_time?: string;
@@ -161,8 +185,10 @@ export interface ShowInfo {
 	seasons: SeasonSummary[];
 	episodes: number;
 	missing: number;
+	// Aired episodes with no file, kept up to date or not.
+	gaps?: number;
 	not_out_yet: number;
-	in_library: number;
+	in_library: number; file_missing?: number; // episodes whose file is recorded as missing
 	better_wanted: number;
 	downloading?: number;
 	failed?: number;
@@ -179,6 +205,7 @@ export interface EpisodeSlot {
 	state_label: string;
 	reason?: string;
 	file_id?: number;
+	file_missing?: boolean; // the disk check recorded that file as missing
 	good_enough?: boolean;
 	keep_up_to_date?: boolean; // This Version's own choice; absent when it follows the episode and the Version.
 	points?: number; // set when the list is asked for with points=1
@@ -212,9 +239,17 @@ export interface VersionView {
 	pick_rules_name: string;
 	library_folder_id: number;
 	folder_path: string;
+	/** A pinned Downloader for this Version; missing means automatic selection. */
+	downloader_id?: number;
+	/** This Version's own Downloader category; missing uses the Downloader's. */
+	category?: string;
 	keep_up_to_date: boolean;
+	/** What this Version wants of a show's episodes listed later: follow the episode and the Version, want them, or skip them. */
+	new_episodes: 'follow' | 'want' | 'skip';
 	/** The Version's Library folder is look-only: HolyArrs never changes or deletes its files. */
 	look_only?: boolean;
+	/** On the main Version of one title: the Version that becomes main when this one is removed. Missing while main can't be removed. */
+	hands_main_to?: number;
 }
 
 export interface Movie {
@@ -266,6 +301,10 @@ export interface AskStep {
 	text?: string;
 	searched_at?: string;
 	next_search?: string;
+	/** Every missing part was downloaded and failed; it is looked for again (waiting only). */
+	failed?: boolean;
+	/** When something not out yet comes out (not_out only). */
+	out_at?: string;
 }
 
 export interface Ask extends ServerOwned {
@@ -292,6 +331,8 @@ export interface Ask extends ServerOwned {
 	title_id?: number;
 	// via_plugin is the plugin that made the request for the person.
 	via_plugin?: string;
+	// library_folder_id is the Library folder chosen when asking, used when approved unless the approver picks another.
+	library_folder_id?: number;
 	asked_by: Who;
 	asked_at: string;
 	people: (Who & { asked_at: string; from_watchlist?: boolean })[];
@@ -338,7 +379,8 @@ export type Moment =
 	| 'artwork'
 	| 'health'
 	| 'needs_decision'
-	| 'plugin_message';
+	| 'plugin_message'
+	| 'daily_summary';
 
 export interface AlertView {
 	id: number;
@@ -371,6 +413,8 @@ export interface LibraryFolder {
 	id: number;
 	path: string;
 	kind: string;
+	// The turned-on storage group the folder is in; empty or missing for none.
+	storage_group?: string;
 	label: string;
 	default_pick_rules_id: number | null;
 	free_space: number;
@@ -383,8 +427,20 @@ export interface LibraryFolder {
 	// new_title_audio: audio languages the main copy of each new movie or show here needs.
 	new_title_audio?: string[];
 	look_only?: boolean;
+	/** The drive at the path does not look like the one used before; an edit with this_drive says it is right. */
+	other_drive?: boolean;
 	/** Movies sit as files right in this folder, no folder each. */
 	flat?: boolean;
+	/** What a plugin changes in each new file after import (held back). */
+	process_recipe?: ProcessRecipe;
+}
+
+/** What a plugin changes in a new file after import. */
+export interface ProcessRecipe {
+	/** Two-letter language of the audio track players start with. */
+	default_audio?: string;
+	/** Drop the audio tracks outside the folder's audio for new titles. */
+	keep_audio?: boolean;
 }
 
 export interface Reason {
@@ -424,6 +480,10 @@ export interface ReleaseView {
 	source_id: number;
 	source_name: string;
 	info_url?: string;
+	freeleech?: boolean;
+	double_upload?: boolean;
+	// Estimated from the size and the runtime, in bits per second.
+	est_bitrate?: number;
 	slot_id?: number;
 	version?: string;
 	title_id?: number;
@@ -458,14 +518,6 @@ export interface ReleasePage {
 	rules_changed?: boolean;
 	// Only with no releases: the newest finished search and what came of it.
 	last_search?: LastSearch;
-}
-
-export interface LastSearch {
-	at?: string;
-	failed: boolean;
-	found: number;
-	dropped: number;
-	dropped_sources?: string[];
 }
 
 export interface Choice {
@@ -511,6 +563,8 @@ export interface EventRecord {
 	// asked_names are the askers' current names by saved id (marked when deleted).
 	asked_names?: string[];
 	title_name?: string;
+	// The English name, when title_name is in another language.
+	title_original?: string;
 	episode?: string;
 	version?: string;
 	artwork?: string;
@@ -524,71 +578,20 @@ export interface EventPage {
 	offset: number;
 }
 
-export interface HealthCheck {
-	id: number;
-	key: string;
-	kind: 'library_folder' | 'disk_space' | 'source' | 'downloader' | 'backups' | 'update' | 'config_disk' | 'config_folder' | 'waiting_downloads' | 'clear_waiting' | 'save_folder' | 'no_downloader' | 'same_downloader' | 'people_check' | 'plugin_import_check';
-	subject: string;
-	state: 'ok' | 'warning' | 'error';
-	message: string;
-	since: string;
-	checked_at: string;
-	confirmed?: 'ok' | 'warning' | 'error';
-}
-
-export interface CalendarEntry {
-	title_id: number;
-	name: string;
-	year?: number;
-	kind: 'cinema' | 'digital' | 'physical' | 'episode' | 'album';
-	date: string;
-	part_id?: number;
-	album?: string;
-	album_type?: string;
-	tracks?: number;
-	have?: number;
-	item_id?: number;
-	season?: number;
-	episode?: number;
-	episode_name?: string;
-	tmdb?: string;
-	air_day?: string;
-	timed?: boolean;
-	runtime?: number;
-	network?: string;
-	state?: string;
-	keep_up_to_date?: boolean;
-	versions?: { label: string; state: string }[];
-	poster?: string;
-	backdrop?: string;
-	still?: string;
-	genres?: string[];
-	directors?: string[];
-	cast?: string[];
-	collection?: string;
-	studio?: string;
-	cinema_date?: string;
-	home_date?: string;
-	length_min?: number;
-	nth?: number;
-	following?: boolean;
-	followers?: CalendarFollower[];
-	followers_hidden?: number;
-}
-
-export interface CalendarFollower {
-	id: number;
-	name: string;
-	avatar?: string;
-	me?: boolean;
-}
-
 export interface PickRulesView {
 	id: number;
 	name: string;
 	kinds: string[];
 	preset: boolean;
 	in_use?: number;
+	/** The steps the set may pick, lowest first, and where it stops looking for better. */
+	allowed?: string[];
+	stops_at?: string;
+	/** A ready-made set that no longer picks the steps it shipped with. */
+	steps_edited?: boolean;
+	/** The Library folders new titles on these rules go to; 0 is none. */
+	movie_folder_id?: number;
+	show_folder_id?: number;
 }
 
 export interface PickRulesStep {
@@ -624,6 +627,8 @@ export interface DownloadView {
 }
 
 export interface DownloadRow extends DownloadView {
+	spaceNote?: string;
+	reviewWhy?: string; // Why the row waits in Review, filled on the page from its open decisions.
 	phase: string;
 	name: string;
 	title_id?: number;
@@ -643,10 +648,15 @@ export interface DownloadRow extends DownloadView {
 	clear_waiting?: { next_try: string; tries: number; reason?: string };
 	can_act: boolean;
 	client_locked?: boolean;
+	/** An ended job on a read-only Downloader: Remove only hides it here, and the Downloader keeps it. */
+	hide_only?: boolean;
 	/** Its Downloader was removed and no other one holds it: Remove clears HolyArrs' own record only. */
 	downloader_gone?: boolean;
 	/** Finished and still waiting for its import: Import again asks for it. */
 	can_import?: boolean;
+	/** A plugin is working on the files before the import, and what it says it is doing. */
+	processing?: boolean;
+	processing_note?: string;
 	/** A refused import: why (the importer's words) and the folder Import files by hand opens on. */
 	refused_why?: string;
 	/** Episodes a partly done import still waits for; remove after seeding holds the torrent until they are in. */
@@ -679,16 +689,16 @@ export interface DownloadRow extends DownloadView {
 	downloader_id?: number;
 	hash?: string;
 	category?: string;
+	tags?: string[];
+	/** HolyArrs started this download itself. */
+	automatic?: boolean;
 	live_key?: string;
+	/** Torrents of one Downloader seeding the same data (cross-seeds) share a group. */
+	group?: string;
+	/** A grouped row: every torrent in its group, this one included. */
+	members?: DownloadRow[];
 	// A season pack taken a few episodes at a time: the episodes switched on and how many of the pack's episodes that is.
-	pack?: PackRange;
-}
-
-export interface PackRange {
-	from: number;
-	to: number;
-	taken: number;
-	total: number;
+	pack?: { from: number; to: number; taken: number; total: number };
 }
 
 export interface EpisodeLine {
@@ -701,6 +711,8 @@ export interface EpisodeLine {
 	track?: boolean;
 }
 
+export type DecisionCopy = { name?: string; size?: number; read?: ReleaseRead; runtime?: number };
+
 export interface Decision {
 	slot_id: number;
 	title_id: number;
@@ -708,11 +720,13 @@ export interface Decision {
 	year?: number;
 	version: string;
 	versions: number;
-	why: 'ran_out' | 'conflict' | 'not_replaced' | 'not_sent' | 'link_refused' | 'taken';
+	why: 'ran_out' | 'conflict' | 'not_replaced' | 'not_sent' | 'link_refused' | 'taken' | 'other';
 	reason: string;
 	release_id?: number;
 	release_name?: string;
 	has_copy: boolean;
+	copy?: DecisionCopy;
+	incoming?: DecisionCopy;
 	since: string;
 	// When the import is tried again on its own; absent when the card waits for a person.
 	retry_at?: string;
@@ -727,6 +741,8 @@ export interface Decision {
 	import_file?: string;
 	// The finished download's folder; Import files by hand opens there.
 	import_folder?: string;
+	/** A file HolyArrs did not place sits where this one goes: Replace it or Keep the one there. */
+	in_the_way?: boolean;
 	// Import again reads the download's folder right now.
 	reading?: boolean;
 }
@@ -774,5 +790,10 @@ export interface LookupShow extends ServerOwned {
 	hidden?: boolean; // hidden from browsing; managers still find it to add it
 }
 
-// API keys, update check and hides live in types-system.ts; re-exported here so imports stay the same.
-export type { ApiKey, UpdateInfo, Hide } from './types-system.ts';
+// API keys, update check, hides and health checks live in types-system.ts; re-exported here so imports stay the same.
+export type { ApiKey, UpdateInfo, OutsideState, Hide, HealthCheck } from './types-system.ts';
+// Calendar answers live in types-system.ts too.
+export type { CalendarEntry, CalendarFollower } from './types-system.ts';
+// What the last search of a Slot found lives there as well.
+import type { LastSearch } from './types-system.ts';
+export type { LastSearch };

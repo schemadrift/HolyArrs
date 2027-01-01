@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { lang } from '#lib/core/i18n/i18n.svelte.ts';
 import {
 	accountMissing,
 	canUndoSync,
@@ -6,6 +7,15 @@ import {
 	jobsDone,
 	kindCovers,
 	kindLabel,
+	langChoices,
+	langName,
+	titleChoices,
+	matchTitles,
+	titleIndex,
+	followOption,
+	hasSearch,
+	oncePer,
+	optionTitle,
 	missing,
 	missingName,
 	missingQuery,
@@ -47,6 +57,8 @@ describe('wishes', () => {
 		expect(wantLabel({ language: 'es', hearing_impaired: 'hi', forced: true }, langs)).toBe('Spanish, hearing-impaired only, forced only');
 		expect(wantLabel({ language: 'en', hearing_impaired: 'normal', forced: false }, langs)).toBe('English');
 		expect(wantLabel({ language: 'xx', hearing_impaired: 'either', forced: false }, langs)).toBe('xx, normal or hearing-impaired');
+		expect(wantLabel({ language: 'es', hearing_impaired: 'normal', forced: false, audio: 'missing' }, langs)).toBe('Spanish, only without Spanish audio');
+		expect(wantLabel({ language: 'en', hearing_impaired: 'normal', forced: true, audio: 'present' }, langs)).toBe('English, forced only, only with English audio');
 		expect(wishLine([], langs)).toBe('None');
 		expect(wishLine([{ language: 'en', hearing_impaired: 'normal', forced: false }, { language: 'es', hearing_impaired: 'normal', forced: false }], langs)).toBe('English · Spanish');
 	});
@@ -110,6 +122,9 @@ describe('sites', () => {
 		expect(siteState({ ...base, state: 'paused', pause_reason: 'rate_limited', paused_until: 'noon' }, open, when).text).toBe(
 			'Resting until at noon: it asked HolyArrs to slow down. HolyArrs tries it again after that.'
 		);
+		expect(siteState({ ...base, state: 'paused', pause_reason: 'refused', paused_until: 'noon', pause_said: '403 Forbidden: You cannot consume this service' }, open, when).text).toBe(
+			'Resting until at noon: it turned HolyArrs away for now. HolyArrs tries it again after that. The site said: 403 Forbidden: You cannot consume this service'
+		);
 		expect(kindCovers(open)).toBe('movies only');
 	});
 	it('needs the account details before a save, and keeps stored ones', () => {
@@ -149,6 +164,13 @@ describe('scores, sync and progress', () => {
 			{ text: '+34 name matches', matched: true },
 			{ text: 'release group does not match', matched: false }
 		]);
+		expect(
+			scoreLines([
+				{ name: 'hash', points: 0, matched: true, state: 'match' },
+				{ name: 'group', points: 0, matched: false, state: 'unknown' },
+				{ name: 'sync', points: 3, matched: false, state: 'unknown' }
+			]).map((l) => l.text)
+		).toEqual(['made for this exact video file', 'release group unknown', '+3 frame rate unknown']);
 		expect(passes(70, 70)).toBe(true);
 		expect(passes(69, 70)).toBe(false);
 	});
@@ -207,5 +229,122 @@ describe('canUndoSync', () => {
 		expect(canUndoSync({ sync: { original: '' } })).toBe(false);
 		expect(canUndoSync({ sync: { original: 7 } })).toBe(false);
 		expect(canUndoSync({ sync: null as unknown as Record<string, unknown> })).toBe(false);
+	});
+});
+
+describe('langName', () => {
+	const start = lang.value;
+	afterEach(() => void (lang.value = start));
+	const langs = [{ code: 'fr', name: 'French' }, { code: 'zh-yue', name: 'Chinese (Cantonese)' }, { code: 'xx', name: 'Odd one' }];
+	it('keeps the server name in English and names it in the picked language (#2053)', () => {
+		expect(langName('zh-yue', langs)).toBe('Chinese (Cantonese)');
+		lang.value = 'es';
+		expect(langs.map((l) => langName(l.code, langs))).toEqual(['francés', 'cantonés', 'Odd one']);
+		expect(langName('', langs)).toBe('');
+	});
+	it('sorts the pickers by the names shown (#2053)', () => {
+		const some = [{ code: 'en', name: 'English' }, { code: 'fr', name: 'French' }, { code: 'de', name: 'German' }];
+		const titles = [{ name: 'Zorro' }, { name: 'Ángel' }, { name: 'Bambi' }];
+		expect(langChoices(some)).toEqual(some);
+		expect(titleChoices(titles)).toEqual(titles);
+		lang.value = 'es';
+		expect(langChoices(some).map((l) => l.name)).toEqual(['alemán', 'francés', 'inglés']);
+		expect(titleChoices(titles).map((x) => x.name)).toEqual(['Ángel', 'Bambi', 'Zorro']);
+	});
+	it('the title filter sorts and folds the names once, not on every keystroke', () => {
+		lang.value = 'es';
+		const titles = Array.from({ length: 200 }, (_, i) => ({ name: `Película ${200 - i}` }));
+		const idx = titleIndex(titles);
+		const normalize = vi.spyOn(String.prototype, 'normalize');
+		const compare = vi.spyOn(String.prototype, 'localeCompare');
+		for (const q of ['p', 'pe', 'pel', 'película 1']) matchTitles(idx, q);
+		expect(compare).not.toHaveBeenCalled();
+		expect(normalize).toHaveBeenCalledTimes(4);
+		normalize.mockRestore();
+		compare.mockRestore();
+	});
+	it('the title filter reads the title at an arrow-key place', () => {
+		const shown = [{ id: 7 }, { id: 9 }];
+		expect(optionTitle(0, shown)).toBe(0);
+		expect(optionTitle(2, shown)).toBe(9);
+		expect(optionTitle(5, shown)).toBeUndefined();
+		expect(optionTitle(-1, shown)).toBeUndefined();
+	});
+	it('the arrow-key place follows its title when a refresh changes the list', () => {
+		const before = [{ id: 3 }, { id: 5 }, { id: 7 }, { id: 9 }];
+		// An earlier title left: the place moves up with the title it was on.
+		expect(followOption(3, before, [{ id: 3 }, { id: 7 }, { id: 9 }])).toBe(2);
+		// A title came in ahead of it: the place moves down.
+		expect(followOption(2, before, [{ id: 1 }, { id: 3 }, { id: 5 }])).toBe(3);
+		// Its own title left: the place clears, and Enter falls back to what was typed.
+		expect(followOption(4, before, [{ id: 3 }, { id: 5 }])).toBe(-1);
+		// All of them and no place stay as they are.
+		expect(followOption(0, before, [])).toBe(0);
+		expect(followOption(-1, before, [{ id: 3 }])).toBe(-1);
+	});
+	it('punctuation alone is nothing to search for', () => {
+		expect(hasSearch('?')).toBe(false);
+		expect(hasSearch(' - ')).toBe(false);
+		expect(hasSearch('')).toBe(false);
+		expect(hasSearch('&')).toBe(true);
+		expect(hasSearch('é')).toBe(true);
+		expect(hasSearch('2015')).toBe(true);
+	});
+	it('the title filter matches every typed word and lists only the first matches', () => {
+		const titles = [{ name: 'Ángel Falls' }, { name: 'The Angel' }, { name: 'Bambi' }, { name: 'Fallen Angels' }];
+		const idx = titleIndex(titles);
+		expect(matchTitles(idx, '').shown.map((x) => x.name)).toEqual(titles.map((x) => x.name));
+		expect(matchTitles(idx, 'ANGEL').shown.map((x) => x.name)).toEqual(['Ángel Falls', 'The Angel', 'Fallen Angels']);
+		expect(matchTitles(idx, 'fall angel').shown.map((x) => x.name)).toEqual(['Ángel Falls', 'Fallen Angels']);
+		expect(matchTitles(idx, 'zebra')).toEqual({ shown: [], more: false });
+		const many = Array.from({ length: 120 }, (_, i) => ({ name: `Film ${i}` }));
+		const first = matchTitles(titleIndex(many), 'film');
+		expect(first.shown).toHaveLength(50);
+		expect(first.more).toBe(true);
+		expect(matchTitles(titleIndex(many), 'film 11')).toEqual({ shown: [{ name: 'Film 11' }, ...many.slice(110, 120)], more: false });
+	});
+	it('the title filter tells same-named titles apart by the year the options show', () => {
+		const titles = [
+			{ name: 'Dune', year: 1984 },
+			{ name: 'Dune', year: 2021 },
+			{ name: 'Dune Drifters' }
+		];
+		const idx = titleIndex(titles);
+		expect(matchTitles(idx, 'dune').shown).toEqual(titles);
+		expect(matchTitles(idx, 'dune 2021').shown).toEqual([titles[1]]);
+		expect(matchTitles(idx, 'Dune (2021)').shown).toEqual([titles[1]]);
+		expect(matchTitles(idx, '(1984)').shown).toEqual([titles[0]]);
+	});
+	it('the title filter matches past punctuation and reads & as and', () => {
+		const titles = [{ name: 'Paper-Kite' }, { name: "Ada's Garden" }, { name: 'Salt & Stone' }, { name: 'Andes' }];
+		const idx = titleIndex(titles);
+		const names = (q: string) => matchTitles(idx, q).shown.map((x) => x.name);
+		expect(names('paperkite')).toEqual(['Paper-Kite']);
+		expect(names('paper kite')).toEqual(['Paper-Kite']);
+		expect(names('adas')).toEqual(["Ada's Garden"]);
+		expect(names("ada's")).toEqual(["Ada's Garden"]);
+		expect(names('salt and stone')).toEqual(['Salt & Stone']);
+		expect(names('salt & stone')).toEqual(['Salt & Stone']);
+	});
+	it('the title filter re-reads its list once per wait, however many changes come in', () => {
+		vi.useFakeTimers();
+		const run = vi.fn();
+		const later = oncePer(run, 30_000);
+		later.soon();
+		for (let s = 0; s < 25; s += 5) {
+			vi.advanceTimersByTime(5_000);
+			later.soon();
+		}
+		expect(run).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(5_000);
+		expect(run).toHaveBeenCalledTimes(1);
+		later.soon();
+		vi.advanceTimersByTime(30_000);
+		expect(run).toHaveBeenCalledTimes(2);
+		later.soon();
+		later.stop();
+		vi.advanceTimersByTime(30_000);
+		expect(run).toHaveBeenCalledTimes(2);
+		vi.useRealTimers();
 	});
 });

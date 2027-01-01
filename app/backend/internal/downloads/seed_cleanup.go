@@ -11,6 +11,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 )
 
@@ -84,11 +85,24 @@ func (m *Manager) cleanSeeded(ctx context.Context) {
 	// A torrent Discard marked goes while its refusal is still the last word;
 	// one imported by hand since goes as any imported torrent.
 	var list []domain.Download
+	ids := make([]int64, 0, len(found))
 	for _, d := range found {
+		ids = append(ids, d.ID)
+	}
+	// A video no episode fits keeps its torrent: it is the only copy (#2571).
+	unmatched, uerr := mediafiles.UnmatchedWaiting(ctx, m.Store.Read(), ids)
+	for _, d := range found {
+		if uerr != nil || len(unmatched[d.ID]) > 0 {
+			continue
+		}
 		ok, err := mediafiles.ImportSettled(ctx, m.Store.Read(), d.ID, d.SlotIDs)
 		refused[d.ID] = err == nil && !ok && refused[d.ID]
 		if refused[d.ID] {
-			ok, err = mediafiles.ImportRefused(ctx, m.Store.Read(), d.ID)
+			ok, err = mediafiles.ImportRefused(ctx, m.Store.Read(), d.ID, d.SlotIDs)
+		} else if err == nil && ok {
+			var owed bool
+			owed, err = mediafiles.SlotsOwed(ctx, m.Store.Read(), d.ID, d.SlotIDs)
+			ok = !owed
 		}
 		if err == nil && ok {
 			list = append(list, d)
@@ -302,7 +316,8 @@ func (m *Manager) removeSeeded(ctx context.Context, dr domain.Downloader, e Engi
 
 // keepFilesWhy says why a seeded torrent's files must stay, or "" when they
 // may go: never when a Library folder is in or around them, when they are a
-// whole save folder, or when another torrent in the client uses them.
+// whole save folder, when another torrent in the client uses them, when they
+// are in or around HolyArrs's own data, or when a Library file is a link to them.
 func (m *Manager) keepFilesWhy(ctx context.Context, e Engine, dr domain.Downloader, j Job) string {
 	content := contentOf(j)
 	if content == "" {
@@ -311,7 +326,7 @@ func (m *Manager) keepFilesWhy(ctx context.Context, e Engine, dr domain.Download
 	local := filepath.Clean(mapLocal(content, dr.PathMap))
 	keep, err := m.libraryFolders(ctx)
 	if err != nil {
-		return "HolyArrs could not read its Library folders"
+		return cantReadFolders
 	}
 	if inLibrary(local, keep) {
 		return local + " is a Library folder or is in or around one"
@@ -326,24 +341,20 @@ func (m *Manager) keepFilesWhy(ctx context.Context, e Engine, dr domain.Download
 		}
 	}
 	// Usenet jobs never share their files with another job.
-	if dr.Protocol == "usenet" {
-		return ""
-	}
-	all, err := listEverything(ctx, e, dr)
-	if err != nil {
-		return "HolyArrs could not check whether another torrent uses them"
-	}
-	sep := theirSep(content)
-	for _, o := range all {
-		oc := contentOf(o)
-		if oc == "" || strings.EqualFold(o.ID, j.ID) {
-			continue
+	if dr.Protocol != "usenet" {
+		all, err := m.clientJobs(ctx, e, dr)
+		if err != nil {
+			return cantCheckShared
 		}
-		if oc == content || strings.HasPrefix(oc, content+sep) || strings.HasPrefix(content, oc+sep) {
-			return "another torrent in " + dr.Name + " uses " + content
+		if why := sharedWhy(dr, all, j, func(Job) bool { return false }); why != "" {
+			return why
 		}
 	}
-	return ""
+	// Last, since these look at the disk.
+	if importer.OwnData(local) {
+		return local + nearOwnData
+	}
+	return m.linkedWhy(ctx, dr, j)
 }
 
 // contentOf is where a job's data is, as the client sees it.

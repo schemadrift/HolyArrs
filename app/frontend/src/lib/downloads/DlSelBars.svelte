@@ -23,7 +23,8 @@
 		onretry,
 		onremovemany,
 		onall,
-		onclear
+		onclear,
+		barH = $bindable(0)
 	}: {
 		pickedRows: DownloadRow[];
 		/** Ticked torrents a torrent Downloader can steer by hash. */
@@ -41,6 +42,8 @@
 		onremovemany?: (rows: DownloadRow[], withFiles?: boolean) => void;
 		onall: () => void;
 		onclear: () => void;
+		/** The wide-screen toolbar's height, so the column headers can stick below it. */
+		barH?: number;
 	} = $props();
 
 	const PHONE_BULK = $derived<{ action: BulkAction; label: string; icon: 'play' | 'pause' | 'refresh' }[]>([{ action: 'start', label: t('downloads.act.start'), icon: 'play' }, { action: 'pause', label: t('downloads.act.pause'), icon: 'pause' }, { action: 'recheck', label: t('downloads.act.checkAgain'), icon: 'refresh' }]);
@@ -50,7 +53,7 @@
 	]);
 </script>
 
-	<div class="selbar" role="toolbar" aria-label={t('downloads.sel.label')} data-testid="dl-selbar">
+	<div class="selbar" role="toolbar" aria-label={t('downloads.sel.label')} bind:offsetHeight={barH} data-testid="dl-selbar">
 		<span class="sn" aria-live="polite"><Words key="downloads.sel.selectedCount" vars={{ n: pickedRows.length }} /></span>
 		{#if bulkRows.length}{#each BULK as b (b.action)}<button type="button" class="xbn" disabled={batchBusy} onclick={() => onbulk?.(bulkRows, b.action)} data-testid="dl-bulk-{b.action}">{b.label}</button>{/each}{/if}
 		{#if pickedRows.some(steerable)}{#each steer as m (m.mode)}<button type="button" class="xbn" onclick={() => onsteer?.(pickedRows.filter(steerable), m.mode)} data-testid="dl-bulk-steer-{m.mode}">{m.short}</button>{/each}{/if}
@@ -81,13 +84,13 @@
 	.xbn:disabled { opacity: 0.5; cursor: not-allowed; }
 	@media (max-width: 640px) {
 		.selbar { display: none; }
-		.psel { position: fixed; left: 8px; right: 8px; bottom: calc(var(--tabbar, 56px) + env(safe-area-inset-bottom) + 8px); z-index: 45; display: grid; gap: 4px; padding: 6px 8px 8px; border: 1px solid var(--line-strong); border-radius: 18px; background: color-mix(in srgb, var(--surface-1) 97%, transparent); backdrop-filter: blur(20px) saturate(1.4); -webkit-backdrop-filter: blur(20px) saturate(1.4); box-shadow: var(--shadow-modal); animation: pselIn 220ms var(--ease-out); }
+		.psel { position: fixed; left: 8px; right: 8px; bottom: calc(var(--tabbar, 56px) + env(safe-area-inset-bottom) + 8px); z-index: 45; display: grid; gap: 4px; padding: 6px 8px 8px; border: 1px solid var(--line-strong); border-radius: calc(18px * var(--radius-scale, 1)); background: color-mix(in srgb, var(--surface-1) 97%, transparent); -webkit-backdrop-filter: blur(20px) saturate(1.4); backdrop-filter: blur(20px) saturate(1.4); box-shadow: var(--shadow-modal); animation: pselIn 220ms var(--ease-out); }
 		.pst { display: flex; align-items: center; gap: 4px; }
 		.pst .sn { flex: 1; padding-left: 8px; color: var(--text-muted); font: 400 13px/1 var(--font-ui); }
 		.pst .sn :global(b) { color: var(--text); font-weight: 600; }
-		.plk { min-height: 44px; padding: 0 12px; border: 0; border-radius: 10px; background: none; color: var(--accent-text, var(--text)); font: 600 14px/1 var(--font-ui); cursor: pointer; }
+		.plk { min-height: 44px; padding: 0 12px; border: 0; border-radius: var(--r-btn); background: none; color: var(--accent-text, var(--text)); font: 600 14px/1 var(--font-ui); cursor: pointer; }
 		.psa { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; }
-		.pa { display: grid; justify-items: center; align-content: center; gap: 4px; min-height: 52px; padding: 4px 2px; border: 0; border-radius: 12px; background: var(--surface-2); color: var(--text); font: 500 11px/1.1 var(--font-ui); cursor: pointer; -webkit-tap-highlight-color: transparent; }
+		.pa { display: grid; justify-items: center; align-content: center; gap: 4px; min-height: 52px; padding: 4px 2px; border: 0; border-radius: var(--r-card); background: var(--surface-2); color: var(--text); font: 500 11px/1.1 var(--font-ui); cursor: pointer; -webkit-tap-highlight-color: transparent; }
 		.pa span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 		.pa:active, .plk:active { transform: scale(0.97); }
 		.pa.bad { color: var(--fail-text); }

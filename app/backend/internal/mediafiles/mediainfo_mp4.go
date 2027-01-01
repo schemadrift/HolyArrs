@@ -36,6 +36,7 @@ type mp4TrackState struct {
 	frames, ticks uint64
 	tkWidth       int
 	tkHeight      int
+	title         string // from the user data
 }
 
 func looksLikeMP4(prefix []byte) bool {
@@ -92,7 +93,8 @@ func (p *mp4Parser) parseMovie(start, end int64, depth int, h *headers) error {
 		case "trak":
 			p.tracks++
 			if p.tracks > maxTracks {
-				return overLimit("inspect mp4: track budget exceeded")
+				h.skipped = true
+				return nil
 			}
 			track, err := p.parseTrack(box.payloadStart, box.end, depth+1)
 			if err != nil {
@@ -137,10 +139,26 @@ func (p *mp4Parser) parseTrack(start, end int64, depth int) (mp4TrackState, erro
 			}
 		case "mdia":
 			return p.parseMedia(box.payloadStart, box.end, depth+1, &track)
+		case "udta":
+			b, err := p.readSmall(box, maxPrivate)
+			if err != nil {
+				return err
+			}
+			childBoxes(b, track.readUserData)
 		}
 		return nil
 	})
 	return track, err
+}
+
+// readUserData reads the title and the role an MP4 gives a track.
+func (t *mp4TrackState) readUserData(kind string, b []byte) {
+	switch {
+	case kind == "name":
+		t.title = cut(b)
+	case kind == "kind" && len(b) > 4 && strings.HasPrefix(string(b[4:]), "urn:mpeg:dash:role:2011\x00commentary\x00"):
+		t.Commentary = true
+	}
 }
 
 func (p *mp4Parser) parseMedia(start, end int64, depth int, track *mp4TrackState) error {
@@ -260,7 +278,7 @@ func (p *mp4Parser) readSTSD(box mp4BoxHeader, track *mp4TrackState) error {
 		return err
 	}
 	count := binary.BigEndian.Uint32(header[4:8])
-	if count > maxTracks {
+	if count > maxSampleEntries {
 		return overLimit("inspect mp4: sample description budget exceeded")
 	}
 	position := box.payloadStart + 8
@@ -355,10 +373,12 @@ func (t *mp4TrackState) finish() Track {
 			// The track header holds the presentation size, aspect applied.
 			out.DisplayWidth = t.tkWidth
 		}
-		out.HDR = c.hdrName()
+		out.HDR, out.DVProfile = c.hdrName(), c.dvProfile
 		out.FrameRate = averageRate(t.frames, t.ticks, t.timescale)
 	case t.handler == "soun":
 		out.Kind = "audio"
+		// Either may be the one that says what the track is.
+		out.Name = strings.TrimSpace(t.title + " " + out.Name)
 		t.readAudioEntry(&out)
 	case isMP4Subtitle(t.handler, t.entryKind):
 		out.Kind = "subtitle"
@@ -481,7 +501,7 @@ func (p *mp4Parser) walk(start, end int64, depth int, visit func(mp4BoxHeader) e
 	}
 	for position := start; position < end; {
 		p.elements++
-		if p.elements > maxElements {
+		if p.elements > maxHeaderElements {
 			return overLimit("inspect mp4: element budget exceeded")
 		}
 		box, err := p.readBox(position, end)

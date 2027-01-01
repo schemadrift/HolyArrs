@@ -10,12 +10,13 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 )
 
-// fileRules plans Sonarr's or Radarr's "unmonitor deleted" switch. Off is
-// this server's default too, so only a switch that is on becomes an item.
+// fileRules plans Sonarr's, Radarr's or Lidarr's "unmonitor deleted"
+// switch. Off is this server's default too (for tracks it looks again, as
+// Lidarr does), so only a switch that is on becomes an item.
 func (b *builder) fileRules(s *Snapshot) {
 	v, ok := s.Settings["unkeep_deleted"]
 	kind := libraryKind(s.Kind)
-	if !ok || kind != "movie" && kind != "show" {
+	if !ok || kind != "movie" && kind != "show" && kind != "music" {
 		return
 	}
 	from := b.from("settings", -1) + ".unkeep_deleted"
@@ -26,25 +27,47 @@ func (b *builder) fileRules(s *Snapshot) {
 	name, detail := "Stop looking for deleted movies", "Keep up to date turns off for a movie whose file is deleted from disk"
 	if kind == "show" {
 		name, detail = "Stop looking for deleted episodes", "Keep up to date turns off for an episode whose file is deleted from disk"
+	} else if kind == "music" {
+		name, detail = "Stop looking for deleted tracks", "Keep up to date turns off for a track whose file is deleted from disk"
 	}
 	b.add(GroupNaming, Item{Key: "file_rules:unkeep_deleted:" + kind, Name: name, From: from, Detail: detail,
 		FileRules: &FileRulesPlan{Kind: kind, UnkeepDeleted: true}})
 }
 
-// setUnkeep sets the switch of kind in r.
+// setUnkeep sets the switch of kind in r. Stop looking and look again are
+// one choice, so turning it on turns the other off.
 func setUnkeep(r *importer.FileRules, kind string, on bool) {
-	if kind == "movie" {
+	switch kind {
+	case "movie":
 		r.UnkeepDeletedMovies = on
-	} else {
+		r.LookAgainDeletedMovies = r.LookAgainDeletedMovies && !on
+	case "music":
+		r.UnkeepDeletedTracks = on
+		r.LookAgainDeletedTracks = r.LookAgainDeletedTracks && !on
+	default:
 		r.UnkeepDeletedEpisodes = on
+		r.LookAgainDeletedEpisodes = r.LookAgainDeletedEpisodes && !on
 	}
 }
 
 func unkeepOf(r importer.FileRules, kind string) bool {
-	if kind == "movie" {
+	switch kind {
+	case "movie":
 		return r.UnkeepDeletedMovies
+	case "music":
+		return r.UnkeepDeletedTracks
 	}
 	return r.UnkeepDeletedEpisodes
+}
+
+func lookAgainOf(r importer.FileRules, kind string) bool {
+	switch kind {
+	case "movie":
+		return r.LookAgainDeletedMovies
+	case "music":
+		return r.LookAgainDeletedTracks
+	}
+	return r.LookAgainDeletedEpisodes
 }
 
 func (r *run) fileRules(it Item) (string, string) {
@@ -59,7 +82,7 @@ func (r *run) fileRules(it Item) (string, string) {
 	if r.dry {
 		return ResChange, it.Detail
 	}
-	before, _ := json.Marshal(FileRulesPlan{Kind: fp.Kind, UnkeepDeleted: unkeepOf(cur, fp.Kind)})
+	before, _ := json.Marshal(FileRulesPlan{Kind: fp.Kind, UnkeepDeleted: unkeepOf(cur, fp.Kind), LookAgain: lookAgainOf(cur, fp.Kind)})
 	after, _ := json.Marshal(fp)
 	next := cur
 	setUnkeep(&next, fp.Kind, fp.UnkeepDeleted)
@@ -83,6 +106,14 @@ func undoFileRules(ctx context.Context, s *database.Store, before, after string,
 		return ResKept, keptChanged
 	}
 	setUnkeep(&cur, old.Kind, old.UnkeepDeleted)
+	switch old.Kind {
+	case "movie":
+		cur.LookAgainDeletedMovies = old.LookAgain
+	case "music":
+		cur.LookAgainDeletedTracks = old.LookAgain
+	default:
+		cur.LookAgainDeletedEpisodes = old.LookAgain
+	}
 	if err := importer.SaveFileRules(ctx, s, cur, by); err != nil {
 		return ResFailed, err.Error()
 	}

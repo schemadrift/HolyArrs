@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/files"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 
 	_ "modernc.org/sqlite" // the SQLite driver
@@ -263,7 +265,7 @@ func (b *backup) write(name string, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, io.LimitReader(r, b.capOf(name)+1))
+	n, err := files.CopyData(out, io.LimitReader(r, b.capOf(name)+1))
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -356,7 +358,7 @@ func (b *backup) db(name string) (*sql.DB, error) {
 	if err != nil || !bytes.Equal(head, sqliteMagic) {
 		return nil, ErrNotSQLite
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(p)+"?mode=ro&immutable=1&_pragma=query_only(1)")
+	db, err := sql.Open("sqlite", database.FileURI(p)+"?mode=ro&immutable=1&_pragma=query_only(1)")
 	if err != nil {
 		return nil, ErrNotSQLite
 	}
@@ -449,6 +451,8 @@ func (t table) rows(ctx context.Context, name string, wanted ...string) ([]map[s
 		for i, k := range keys {
 			if bs, ok := vals[i].([]byte); ok {
 				vals[i] = string(bs)
+			} else if tm, ok := vals[i].(time.Time); ok {
+				vals[i] = tm.UTC().Format(time.RFC3339Nano)
 			}
 			m[k] = vals[i]
 		}

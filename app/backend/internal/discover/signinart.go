@@ -15,6 +15,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
 
@@ -94,6 +95,8 @@ type Signin struct {
 	ClientKey func(*http.Request) string
 	// LibraryArtOn reads "Show Library art on the sign-in page".
 	LibraryArtOn func(context.Context) bool
+	// Discreet turns off the artwork shown before sign-in.
+	Discreet func(context.Context) bool
 	// ServeArtwork writes one cached picture file.
 	ServeArtwork func(w http.ResponseWriter, r *http.Request, name, path string)
 
@@ -200,6 +203,10 @@ func (s *Signin) artwork() *library.ArtworkCache {
 	return s.Artwork()
 }
 
+func (s *Signin) discreet(ctx context.Context) bool {
+	return s.Discreet != nil && s.Discreet(ctx)
+}
+
 // Routes registers the sign-in art routes and the /login seed.
 func (s *Signin) Routes(m *http.ServeMux) {
 	m.HandleFunc("GET /api/v1/public/signin-art", s.signinArt)
@@ -210,7 +217,8 @@ func (s *Signin) Routes(m *http.ServeMux) {
 	go func() {
 		for _, wait := range []time.Duration{3 * time.Second, 30 * time.Second, 2 * time.Minute} {
 			time.Sleep(wait)
-			if s.Store == nil || len(s.signinShots(context.Background())) > 0 {
+			ctx := context.Background()
+			if s.Store == nil || s.discreet(ctx) || len(s.signinShots(ctx)) > 0 {
 				return
 			}
 		}
@@ -219,6 +227,10 @@ func (s *Signin) Routes(m *http.ServeMux) {
 
 // signinArt answers the sign-in page's pictures.
 func (s *Signin) signinArt(w http.ResponseWriter, r *http.Request) {
+	if s.discreet(r.Context()) {
+		webserver.WriteJSONNoStore(w, http.StatusOK, map[string]any{"shots": []SigninShot{}})
+		return
+	}
 	st := &s.art
 	if !st.allow(s.signinClient(r)) {
 		w.Header().Set("Retry-After", "60")
@@ -397,7 +409,8 @@ type signinRef struct{ kind, tmdbID string }
 
 // librarySigninShots picks Library movies and shows.
 func (s *Signin) librarySigninShots(ctx context.Context) []SigninShot {
-	rows, err := s.Store.Read().QueryContext(ctx, `SELECT kind, COALESCE(json_extract(source_ids, '$.tmdb'), '')
+	rows, err := s.Store.Read().QueryContext(ctx, `SELECT kind, COALESCE(json_extract(source_ids, '$.tmdb'), ''),
+		COALESCE(json_extract(source_ids, '$.tvdb'), ''), COALESCE(json_extract(source_ids, '$.tvmaze'), '')
 		FROM titles WHERE kind IN ('movie', 'show') AND state != 'removed' LIMIT 2000`)
 	if err != nil {
 		s.art.fail()
@@ -405,8 +418,11 @@ func (s *Signin) librarySigninShots(ctx context.Context) []SigninShot {
 	}
 	var refs []signinRef
 	for rows.Next() {
-		var kind, id string
-		if rows.Scan(&kind, &id) == nil && id != "" {
+		var kind, tmdb, tvdb, tvmaze string
+		if rows.Scan(&kind, &tmdb, &tvdb, &tvmaze) != nil {
+			continue
+		}
+		if id := mediafiles.TrustedTMDB(kind, tmdb, tvdb, tvmaze); id != "" {
 			refs = append(refs, signinRef{kind, id})
 		}
 	}

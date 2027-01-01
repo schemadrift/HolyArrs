@@ -132,7 +132,7 @@ func TestTitleCopiesGivesEachMovieItsMainFile(t *testing.T) {
 	arrival, av, af, _ := addMovieCopy(t, s, "Arrival", "hevc", "complete", true)
 	broken, _, _, _ := addMovieCopy(t, s, "Broken", "h264", "error", false)
 
-	got, err := TitleCopies(context.Background(), s.Read())
+	got, err := TitleCopies(context.Background(), s.Read(), TitleSelection{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,5 +145,37 @@ func TestTitleCopiesGivesEachMovieItsMainFile(t *testing.T) {
 	}
 	if b := got[broken.ID]; b.Codec != "unknown" || b.AudioLanguages == nil {
 		t.Fatalf("broken %+v", b)
+	}
+	scoped, err := TitleCopies(context.Background(), s.Read(), SelectTitleIDs([]Title{arrival}))
+	if err != nil || len(scoped) != 1 || scoped[arrival.ID].FileID != af.ID {
+		t.Fatalf("scoped copies = %+v, err = %v", scoped, err)
+	}
+
+}
+
+// The totals come from the codec counts, so an empty codec and a page past
+// the end must still say how many files there are.
+func TestLibraryCopiesTotalsWithNothingToList(t *testing.T) {
+	s, _ := openTest(t, database.Options{})
+	addMovieCopy(t, s, "Alien", "h264", "complete", false)
+	addMovieCopy(t, s, "Dune", "hevc", "complete", false)
+	addMovieCopy(t, s, "Heat", "hevc", "complete", false)
+
+	for _, c := range []struct {
+		name          string
+		filter        LibraryCopyFilter
+		total, listed int
+	}{
+		{"every codec", LibraryCopyFilter{}, 3, 3},
+		{"one codec", LibraryCopyFilter{Codec: "hevc"}, 2, 2},
+		{"a codec without files", LibraryCopyFilter{Codec: "vp9"}, 0, 0},
+		{"last page of a codec", LibraryCopyFilter{Codec: "hevc", Limit: 1, Offset: 1}, 2, 1},
+		{"one page past the end of a codec", LibraryCopyFilter{Codec: "hevc", Limit: 1, Offset: 2}, 2, 0},
+		{"one page past the end", LibraryCopyFilter{Limit: 1, Offset: 3}, 3, 0},
+	} {
+		page, err := LibraryCopies(context.Background(), s, c.filter)
+		if err != nil || page.Copies == nil || page.Total != c.total || len(page.Copies) != c.listed || page.Codecs["h264"] != 1 || page.Codecs["hevc"] != 2 {
+			t.Errorf("%s: %+v, %v", c.name, page, err)
+		}
 	}
 }

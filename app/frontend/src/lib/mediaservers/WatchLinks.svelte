@@ -12,9 +12,12 @@
 
 	let links = $state<WatchLink[]>([]);
 
+	// Runs again on every live update of the title; only another title empties the buttons, or the row would jump each time.
+	let shown = 0;
 	$effect(() => {
 		const id = titleId;
-		links = [];
+		if (id !== shown) links = [];
+		shown = id;
 		api.get<{ links: WatchLink[] }>(`/media-servers/watch-links?title=${id}`).then(
 			(r) => {
 				if (id === titleId) links = r.links;
@@ -23,9 +26,9 @@
 		);
 	});
 
-	const kindName = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby' } as const;
-	// Two servers of one kind are told apart by their names.
-	const nameOf = (l: WatchLink) => (links.filter((o) => o.kind === l.kind).length > 1 ? l.server : kindName[l.kind]);
+	const kindName = { plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby', silo: 'Silo' } as const;
+	// Two servers of one kind are told apart by their names; a plugin's server always goes by its own name.
+	const nameOf = (l: WatchLink) => (l.kind === 'plugin' || links.filter((o) => o.kind === l.kind).length > 1 ? l.server : kindName[l.kind]);
 </script>
 
 {#each links as l (l.url)}

@@ -4,16 +4,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/accounts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 )
 
 // LeavingTitle is one title on the Leaving soon list.
@@ -25,6 +27,19 @@ type LeavingTitle struct {
 	Bytes    int64    `json:"bytes"`
 	Why      []string `json:"why"`
 	LeavesAt string   `json:"leaves_at"`
+}
+
+// LeavingEpisode is one episode on the Leaving soon list, under its show.
+type LeavingEpisode struct {
+	TitleID   int64    `json:"title_id"`
+	Name      string   `json:"name"`
+	Year      int      `json:"year,omitempty"`
+	EpisodeID int64    `json:"episode_id"`
+	Season    int      `json:"season"`
+	Episode   int      `json:"episode"`
+	Bytes     int64    `json:"bytes"`
+	Why       []string `json:"why"`
+	LeavesAt  string   `json:"leaves_at"`
 }
 
 // cleanupRoutes registers the clean-up rule, Leaving soon and Keep routes.
@@ -73,7 +88,7 @@ func (h *Handlers) listCleanupRules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handlers) addCleanupRule(w http.ResponseWriter, r *http.Request) {
-	in, ok := readRule(w, r)
+	in, ok := readRule(w, r, newRuleWait)
 	if !ok {
 		return
 	}
@@ -99,15 +114,19 @@ func (h *Handlers) editCleanupRule(w http.ResponseWriter, r *http.Request) {
 		ruleFail(w, err)
 		return
 	}
-	in, ok := readRule(w, r)
+	in, ok := readRule(w, r, old.GraceDays)
 	if !ok {
 		return
 	}
 	in.Meta, in.PreviewedAt = old.Meta, old.PreviewedAt
+	if in.AppliesTo == "" {
+		in.AppliesTo = old.AppliesTo // a client that does not know episode rules
+	}
 	if !sameScope(old, in) {
 		in.PreviewedAt = nil // what was previewed is not what runs
 	}
-	if in.State == "on" && (in.PreviewedAt == nil || time.Since(*in.PreviewedAt) > cleanupPreviewKeep) {
+	// Only turning it on, or changing what it picks, asks for a fresh preview.
+	if in.State == "on" && (in.PreviewedAt == nil || (old.State != "on" && time.Since(*in.PreviewedAt) > cleanupPreviewKeep)) {
 		webserver.Fail(w, http.StatusConflict, ErrNeedsPreview.Error())
 		return
 	}
@@ -138,7 +157,7 @@ func (h *Handlers) previewNewCleanupRule(w http.ResponseWriter, r *http.Request)
 	if !h.cleanupOn(w) {
 		return
 	}
-	in, ok := readRule(w, r)
+	in, ok := readRule(w, r, newRuleWait)
 	if !ok {
 		return
 	}
@@ -176,17 +195,26 @@ func (h *Handlers) previewCleanupRule(w http.ResponseWriter, r *http.Request) {
 		internalError(w, err)
 		return
 	}
-	if err := stampCleanupPreview(r.Context(), h.Store, id, time.Now().UTC()); err != nil {
-		internalError(w, err)
-		return
+	// A preview that could not read the collection does not count, nor does one
+	// of a watch rule while watch history is off: it finds nothing.
+	if !out.Unread && (out.WatchHistory || !usesWatch(rule.Conditions)) {
+		if err := stampCleanupPreview(r.Context(), h.Store, rule, time.Now().UTC()); err != nil {
+			internalError(w, err)
+			return
+		}
 	}
 	webserver.WriteJSON(w, http.StatusOK, out)
 }
 
-// leavingSoon lists the titles leaving soon that the person may see,
-// soonest first.
+// leavingSoon lists the titles and the episodes leaving soon that the
+// person may see, soonest first.
 func (h *Handlers) leavingSoon(w http.ResponseWriter, r *http.Request) {
 	marks, err := listCleanupMarks(r.Context(), h.Store.Read())
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	epMarks, err := listEpisodeMarks(r.Context(), h.Store.Read())
 	if err != nil {
 		internalError(w, err)
 		return
@@ -195,7 +223,13 @@ func (h *Handlers) leavingSoon(w http.ResponseWriter, r *http.Request) {
 	for id := range marks {
 		ids = append(ids, id)
 	}
-	briefs, err := mediafiles.TitleBriefs(r.Context(), h.Store.Read(), ids)
+	shows := []int64{}
+	for _, m := range epMarks {
+		if !slices.Contains(shows, m.TitleID) {
+			shows = append(shows, m.TitleID)
+		}
+	}
+	briefs, err := mediafiles.TitleBriefs(r.Context(), h.Store.Read(), append(slices.Clone(ids), shows...))
 	if err != nil {
 		internalError(w, err)
 		return
@@ -204,7 +238,7 @@ func (h *Handlers) leavingSoon(w http.ResponseWriter, r *http.Request) {
 	out := []LeavingTitle{}
 	for _, id := range ids {
 		b, ok := briefs[id]
-		if !ok || !metadata.RatingAllows(max, b.Kind, b.Rating) {
+		if !ok || !max.Allows(b.Kind, b.Rating) {
 			continue
 		}
 		m := marks[id]
@@ -220,7 +254,49 @@ func (h *Handlers) leavingSoon(w http.ResponseWriter, r *http.Request) {
 		}
 		return out[i].ID < out[j].ID
 	})
-	webserver.WriteJSON(w, http.StatusOK, map[string]any{"titles": out})
+	eps, err := h.leavingEpisodes(r, epMarks, briefs)
+	if err != nil {
+		internalError(w, err)
+		return
+	}
+	webserver.WriteJSON(w, http.StatusOK, map[string]any{"titles": out, "episodes": eps})
+}
+
+// leavingEpisodes lists the marked episodes of shows the person may see,
+// soonest first and, within a show, in order.
+func (h *Handlers) leavingEpisodes(r *http.Request, marks map[int64]episodeMark, briefs map[int64]mediafiles.CleanupCandidate) ([]LeavingEpisode, error) {
+	numbers, err := mediafiles.EpisodeNumbers(r.Context(), h.Store.Read(), slices.Collect(maps.Keys(marks)))
+	if err != nil {
+		return nil, err
+	}
+	max := accounts.KidMax(r)
+	out := []LeavingEpisode{}
+	for id, m := range marks {
+		b, ok := briefs[m.TitleID]
+		n, known := numbers[id]
+		if !ok || !known || !max.Allows(b.Kind, b.Rating) {
+			continue
+		}
+		why := m.Why
+		if why == nil {
+			why = []string{}
+		}
+		out = append(out, LeavingEpisode{TitleID: m.TitleID, Name: b.Name, Year: b.Year, EpisodeID: id, Season: n[0], Episode: n[1], Bytes: m.Bytes, Why: why,
+			LeavesAt: m.LeavesAt.UTC().Format(time.RFC3339)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		switch {
+		case a.LeavesAt != b.LeavesAt:
+			return a.LeavesAt < b.LeavesAt
+		case a.TitleID != b.TitleID:
+			return a.TitleID < b.TitleID
+		case a.Season != b.Season:
+			return a.Season < b.Season
+		}
+		return a.Episode < b.Episode
+	})
+	return out, nil
 }
 
 // getKeep answers a title's Keep mark and when it leaves, if it does.
@@ -235,7 +311,7 @@ func (h *Handlers) getKeep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, found := briefs[id]
-	if !found || !metadata.RatingAllows(accounts.KidMax(r), b.Kind, b.Rating) {
+	if !found || !accounts.KidMax(r).Allows(b.Kind, b.Rating) {
 		webserver.Fail(w, http.StatusNotFound, mediafiles.ErrNoTitle.Error())
 		return
 	}
@@ -275,7 +351,10 @@ func (h *Handlers) putKeep(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if in.Keep {
-			return dropCleanupMark(tx, id)
+			if err := dropCleanupMark(tx, id); err != nil {
+				return err
+			}
+			return dropShowEpisodeMarks(tx, id)
 		}
 		return nil
 	})
@@ -297,15 +376,21 @@ func sameScope(a, b CleanupRule) bool {
 	if b.LibraryFolderID != nil {
 		fb = *b.LibraryFolderID
 	}
-	return a.Kind == b.Kind && fa == fb && string(ja) == string(jb)
+	return a.Kind == b.Kind && a.AppliesTo == b.AppliesTo && fa == fb && string(ja) == string(jb)
 }
 
-func readRule(w http.ResponseWriter, r *http.Request) (CleanupRule, bool) {
-	var in CleanupRule
+// newRuleWait is the wait of a new rule that does not say one, in days.
+const newRuleWait = 14
+
+// readRule reads a rule that is saved or previewed. A wait that is left out or
+// empty stays as given: read as 0 days, it would delete with no notice.
+func readRule(w http.ResponseWriter, r *http.Request, wait int) (CleanupRule, bool) {
+	in := CleanupRule{GraceDays: wait}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in); err != nil {
 		webserver.Fail(w, http.StatusBadRequest, "the rule could not be read")
 		return in, false
 	}
+	in.Conditions.InCollection = strings.TrimSpace(in.Conditions.InCollection)
 	return in, true
 }
 

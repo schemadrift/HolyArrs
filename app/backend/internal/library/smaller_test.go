@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -18,7 +19,7 @@ import (
 func TestSmallerMakesASmallCopy(t *testing.T) {
 	dir := t.TempDir()
 	c := &ArtworkCache{Dir: dir}
-	big := ArtworkName("https://api.example.test/v1/img/album/x/500.webp?v=1")
+	big := ArtworkName("https://api.example.test/metadata/v1/img/album/x/500.webp?v=1")
 	if err := os.WriteFile(filepath.Join(dir, big), jpegBytes(t, 500, 400), 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -43,12 +44,56 @@ func TestSmallerMakesASmallCopy(t *testing.T) {
 	// A small PNG stays as it is.
 	var b bytes.Buffer
 	_ = png.Encode(&b, image.NewRGBA(image.Rect(0, 0, 200, 200)))
-	tiny := ArtworkName("https://api.example.test/v1/img/album/y/500.webp")
+	tiny := ArtworkName("https://api.example.test/metadata/v1/img/album/y/500.webp")
 	_ = os.WriteFile(filepath.Join(dir, tiny), b.Bytes(), 0o640)
 	if n, _, err := c.Smaller(tiny, 250); err != nil || n != tiny {
 		t.Fatalf("small picture copied: %q %v", n, err)
 	}
 	if _, _, err := c.Smaller("0123456789abcdef0123456789abcdef.webp", 250); !errors.Is(err, ErrArtworkNotStored) {
 		t.Fatalf("missing picture: %v", err)
+	}
+}
+
+func TestSmallerAskedManyTimesAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	c := &ArtworkCache{Dir: dir}
+	big := ArtworkName("https://api.example.test/metadata/v1/img/album/sf/500.webp?v=1")
+	if err := os.WriteFile(filepath.Join(dir, big), jpegBytes(t, 500, 400), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	const n = 10
+	names := make([]string, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			names[i], _, errs[i] = c.Smaller(big, 250)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := range n {
+		if errs[i] != nil {
+			t.Fatalf("goroutine %d err: %v", i, errs[i])
+		}
+		if names[i] != names[0] {
+			t.Fatalf("goroutine %d got %q, want %q", i, names[i], names[0])
+		}
+	}
+	st, err := os.Stat(filepath.Join(dir, names[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigSt, err := os.Stat(filepath.Join(dir, big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two may be made at the same moment (smallerSlots), the rest use what is there.
+	if c.size > bigSt.Size()+2*st.Size() {
+		t.Fatalf("counted %d bytes for a copy of %d: it was made again and again", c.size, st.Size())
 	}
 }

@@ -194,7 +194,7 @@
 	<section class="see-all" data-testid="new-music-all">
 		<button class="back" type="button" onclick={() => seeAll(null)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 6 8.5 12l6 6" /></svg>{t('music.newMusic')}</button>
 		<h2>{serverWords(all.title)}</h2>
-		<p class="sub">{all.reason}</p>
+		<p class="sub">{serverWords(all.reason)}</p>
 		<ul class="grid">
 			{#each all.items as raw (raw.key)}
 				<li>{@render albumCard(all, live(raw))}</li>
@@ -214,9 +214,9 @@
 								<span class="h-title">{#if c.explicit}<span class="explicit" title={t('music.explicit')} aria-label={t('music.explicit')}>E</span>{/if}{c.name}</span>
 								<span class="h-artist">{c.artist}</span>
 								<span class="art">
-									<img class="wide" src={musicImage({ image: c.artist_image || c.image })} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = 'hidden')} />
+									<img class="wide" src={musicImage({ image: c.artist_image || c.image })} alt="" loading="lazy" decoding="async" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = 'hidden')} />
 									<span class="shade"></span>
-									{#if c.image}<img class="cover" src={musicImage(c)} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).hidden = true)} />{/if}
+									{#if c.image}<img class="cover" src={coverFor(musicImage(c), 60).src ?? musicImage(c)} alt="" width="60" height="60" loading="lazy" decoding="async" onerror={(e) => ((e.currentTarget as HTMLImageElement).hidden = true)} />{/if}
 								</span>
 								<span class="note-below">{heroNote(c)}</span>
 							</a>
@@ -233,13 +233,13 @@
 
 		{#if tracks}
 			<section class="tracks-row" aria-labelledby="np-tracks-h">
-				<header class="sh"><h2 id="np-tracks-h"><button type="button" onclick={() => seeAll(tracks.id)}>{serverWords(tracks.title)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" /></svg></button></h2><p>{tracks.reason}</p></header>
+				<header class="sh"><h2 id="np-tracks-h"><button type="button" onclick={() => seeAll(tracks.id)}>{serverWords(tracks.title)}<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 6l6 6-6 6" /></svg></button></h2><p>{serverWords(tracks.reason)}</p></header>
 				<div class="pager">
 					<ol class="tracks" use:dragScroll bind:this={trackList} onscroll={tEdges} data-testid="new-music-tracks">
 						{#each tracks.items as raw (raw.key)}
 							{@const c = live(raw)}
 							<li class="track">
-								<img src={musicImage(c)} alt="" loading="lazy" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = 'hidden')} />
+								<img src={coverFor(musicImage(c), 44).src ?? musicImage(c)} alt="" width="44" height="44" loading="lazy" decoding="async" onerror={(e) => ((e.currentTarget as HTMLImageElement).style.visibility = 'hidden')} />
 								<a class="t-words" href={musicCardHref(c)}><span class="t-name">{#if c.explicit}<span class="explicit" title={t('music.explicit')} aria-label={t('music.explicit')}>E</span>{/if}{c.name}</span><span class="t-artist">{rowNote(tracks, c)}</span></a>
 								{#if canAct(c)}<IconButton icon="more" label={manage ? t('music.add', { name: c.artist ?? '' }) : t('music.askFor', { name: c.name })} size="sm" aria-haspopup="dialog" aria-busy={busy === c.key || undefined} onclick={() => void quick(c)} />{/if}
 							</li>
@@ -254,19 +254,19 @@
 		{#each rows as row, ri (row.id)}
 			{#if ri === 1 && rising}
 				<div class="row" data-row="rising_today">
-					<Shelf title={serverWords(rising.title)} subtitle={rising.reason} item="var(--music-circle, var(--album-item))" items={rising.items} key={(c) => c.key} placeholder="round" lines={2}>
+					<Shelf title={serverWords(rising.title)} subtitle={serverWords(rising.reason)} item="var(--music-circle, var(--album-item))" items={rising.items} key={(c) => c.key} placeholder="round" lines={2}>
 						{#snippet card(c: MusicCardData)}
-							<PosterCard title={c.name} href={musicCardHref(c)} image={coverFor(musicImage(c), 200).src} kind="artist" subtitle={c.note || undefined} shape="round" music needsArt
+							<PosterCard title={c.name} href={musicCardHref(c)} image={coverFor(musicImage(c), 200).src} kind="artist" subtitle={serverWords(c.note) || undefined} shape="round" music needsArt
 								status={c.title_id ? 'in_library' : undefined} />
 						{/snippet}
 					</Shelf>
 				</div>
 			{/if}
 			{#if row.shape === 'wide'}
-			<MusicVideoRow title={serverWords(row.title)} reason={row.reason} items={row.items} />
+			<MusicVideoRow title={serverWords(row.title)} reason={serverWords(row.reason)} items={row.items} />
 			{:else}
 			<div class="row" data-row={row.type}>
-				<Shelf title={serverWords(row.title)} subtitle={row.reason} item="var(--album-item)" items={row.items} key={(c) => c.key} placeholder="square" lines={2} onseeall={() => seeAll(row.id)}>
+				<Shelf title={serverWords(row.title)} subtitle={serverWords(row.reason)} item="var(--album-item)" items={row.items} key={(c) => c.key} placeholder="square" lines={2} onseeall={() => seeAll(row.id)}>
 					{#snippet card(raw: NewMusicCard)}
 						{@render albumCard(row, live(raw))}
 					{/snippet}
@@ -300,20 +300,20 @@
 	.hero { display: grid; grid-auto-flow: column; grid-auto-columns: var(--h-cols); gap: 20px; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scroll-behavior: smooth; scrollbar-width: none; padding: 4px 2px 10px; }
 	.hero::-webkit-scrollbar { display: none; }
 	.h-card { position: relative; scroll-snap-align: start; min-width: 0; }
-	.h-link { display: flex; flex-direction: column; color: var(--text); text-decoration: none; border-radius: 12px; }
+	.h-link { display: flex; flex-direction: column; color: var(--text); text-decoration: none; border-radius: var(--r-card); }
 	.h-link:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.eyebrow { font: 600 11px/1.3 var(--font-ui); letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-muted); }
 	.h-title { margin-top: 2px; font-size: 17px; line-height: 1.3; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.h-artist { font-size: 17px; line-height: 1.3; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-bottom: 8px; }
-	.art { position: relative; display: block; aspect-ratio: 4 / 3; border-radius: 10px; overflow: hidden; background: var(--surface-2); transition: transform var(--dur) var(--ease-out), filter var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out); }
+	.art { position: relative; display: block; aspect-ratio: 4 / 3; border-radius: var(--r-btn); overflow: hidden; background: var(--surface-2); transition: transform var(--dur) var(--ease-out), filter var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out); }
 	.wide { width: 100%; height: 100%; object-fit: cover; object-position: center 25%; }
 	.shade { position: absolute; inset: 0; background: linear-gradient(to top, rgb(0 0 0 / 0.6), transparent 45%); }
 	.note-below { display: block; margin-top: 8px; color: var(--text-muted); font-size: 13px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.cover { position: absolute; right: 64px; bottom: 10px; width: 60px; height: 60px; border-radius: 4px; object-fit: cover; box-shadow: 0 2px 10px rgb(0 0 0 / 0.4); }
-	.h-card:hover .art, .h-link:focus-visible .art { transform: translateY(-3px); filter: brightness(1.08); box-shadow: 0 10px 24px rgb(0 0 0 / 0.22); }
+	.cover { position: absolute; right: 64px; bottom: 10px; width: 60px; height: 60px; border-radius: calc(4px * var(--radius-scale, 1)); object-fit: cover; box-shadow: 0 2px 10px color-mix(in srgb, var(--shade, #000) 40%, transparent); }
+	.h-card:hover .art, .h-link:focus-visible .art { transform: translateY(-3px); filter: brightness(1.08); box-shadow: 0 10px 24px color-mix(in srgb, var(--shade, #000) 22%, transparent); }
 	.h-act { position: absolute; bottom: 16px; right: 12px; opacity: 0; transition: opacity var(--dur-fast) var(--ease-out); }
 	.h-card:hover .h-act, .h-card:focus-within .h-act { opacity: 1; }
-	.paddle { position: absolute; top: calc(50% + 2.3em); transform: translateY(-50%); width: 36px; height: 36px; border-radius: 50%; border: 0; display: grid; place-items: center; cursor: pointer; background: color-mix(in srgb, var(--surface-1, var(--bg)) 86%, transparent); color: var(--text); box-shadow: 0 2px 10px rgb(0 0 0 / 0.25); opacity: 0; pointer-events: none; transition: opacity var(--dur) var(--ease-out); z-index: 2; }
+	.paddle { position: absolute; top: calc(50% + 2.3em); transform: translateY(-50%); width: 36px; height: 36px; border-radius: 50%; border: 0; display: grid; place-items: center; cursor: pointer; background: color-mix(in srgb, var(--surface-1, var(--bg)) 86%, transparent); color: var(--text); box-shadow: 0 2px 10px color-mix(in srgb, var(--shade, #000) 25%, transparent); opacity: 0; pointer-events: none; transition: opacity var(--dur) var(--ease-out); z-index: 2; }
 	.paddle svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 	.paddle.prev { left: -10px; }
 	.paddle.next { right: -10px; }
@@ -327,14 +327,14 @@
 	.tracks { list-style: none; margin: 0; padding: 0; display: grid; grid-auto-flow: column; grid-template-rows: repeat(4, 56px); grid-auto-columns: calc(25% - 15px); column-gap: 20px; row-gap: 0; height: 224px; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x mandatory; scroll-behavior: smooth; scrollbar-width: none; }
 	@media (prefers-reduced-motion: reduce) { .tracks { scroll-behavior: auto; } }
 	.tracks::-webkit-scrollbar { display: none; }
-	.track { display: flex; align-items: center; gap: 10px; min-width: 0; height: 56px; padding: 0 8px; box-sizing: border-box; border-radius: 7px; }
+	.track { display: flex; align-items: center; gap: 10px; min-width: 0; height: 56px; padding: 0 8px; box-sizing: border-box; border-radius: calc(7px * var(--radius-scale, 1)); }
 	.track:hover { background: rgb(255 255 255 / 0.12); }
 	.track:nth-child(4n + 1) { scroll-snap-align: start; }
-	.track img { flex: none; width: 44px; height: 44px; border-radius: 4px; object-fit: cover; background: var(--surface-2); }
+	.track img { flex: none; width: 44px; height: 44px; border-radius: calc(4px * var(--radius-scale, 1)); object-fit: cover; background: var(--surface-2); }
 	.t-words { flex: 1; min-width: 0; display: flex; flex-direction: column; color: var(--text); text-decoration: none; }
 	.t-name, .t-artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; line-height: 1.35; }
 	.t-artist { color: var(--text-muted); font-size: 13px; }
-	.explicit { display: inline-grid; place-items: center; inline-size: 14px; block-size: 14px; margin-inline-end: 6px; border-radius: 3px; background: var(--text-muted); color: var(--bg, #000); font-size: 10px; font-weight: 600; line-height: 1; vertical-align: 1px; }
+	.explicit { display: inline-grid; place-items: center; inline-size: 14px; block-size: 14px; margin-inline-end: 6px; border-radius: calc(3px * var(--radius-scale, 1)); background: var(--text-muted); color: var(--bg, #000); font-size: 10px; font-weight: 600; line-height: 1; vertical-align: 1px; }
 	@media (max-width: 1023px) { .tracks { grid-auto-columns: calc(50% - 8px); } }
 	@media (max-width: 640px) { .tracks { grid-auto-columns: 88%; } }
 	.row { position: relative; min-width: 0; }
@@ -344,6 +344,6 @@
 	.grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 24px 20px; }
 	.loading { display: flex; flex-direction: column; gap: 12px; }
 	.hero-sk { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
-	.hero-sk span { aspect-ratio: 4 / 3; border-radius: 10px; margin-top: 60px; }
+	.hero-sk span { aspect-ratio: 4 / 3; border-radius: var(--r-btn); margin-top: 60px; }
 	@media (max-width: 640px) { .hero-sk { grid-template-columns: 1fr; } .hero-sk span:nth-child(n + 2) { display: none; } }
 </style>

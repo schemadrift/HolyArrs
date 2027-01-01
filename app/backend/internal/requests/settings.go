@@ -11,6 +11,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/accounts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/alerts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
@@ -59,6 +60,16 @@ type Settings struct {
 	// 0: anime goes where every other ask of its kind goes.
 	AnimeLibraryFolderID     int64 `json:"anime_library_folder_id"`
 	ShowAnimeLibraryFolderID int64 `json:"show_anime_library_folder_id"`
+	// The anime Pick rules, 4K choice (empty, FourKOn or FourKOff),
+	// 4K folder and 4K Pick rules of movies and of shows. 0: as other asks.
+	AnimePickRulesID              int64  `json:"anime_pick_rules_id"`
+	ShowAnimePickRulesID          int64  `json:"show_anime_pick_rules_id"`
+	AnimeFourK                    string `json:"anime_four_k"`
+	ShowAnimeFourK                string `json:"show_anime_four_k"`
+	AnimeFourKLibraryFolderID     int64  `json:"anime_four_k_library_folder_id"`
+	ShowAnimeFourKLibraryFolderID int64  `json:"show_anime_four_k_library_folder_id"`
+	AnimeFourKPickRulesID         int64  `json:"anime_four_k_pick_rules_id"`
+	ShowAnimeFourKPickRulesID     int64  `json:"show_anime_four_k_pick_rules_id"`
 	// PlexWatchlists lets people have their Plex watchlist asked for as
 	// them (each turns it on for themselves; off by default).
 	PlexWatchlists bool `json:"plex_watchlists"`
@@ -68,12 +79,17 @@ type Settings struct {
 	// PlexWatchlistAdd lets people have what they ask for added to their
 	// Plex watchlist (each turns it on for themselves; off by default).
 	PlexWatchlistAdd bool `json:"plex_watchlist_add"`
+	// MediaFavourites lets people have what they asked for marked as their
+	// Jellyfin or Emby favourite once it arrives.
+	MediaFavourites bool `json:"media_favourites"`
 	// PlexFriends also reads the watchlists of people imported from the
 	// owner's Plex account, with the owner's Plex link (off by default).
 	PlexFriends bool `json:"plex_friends"`
-	// OwnerAutoApprove approves the owner's own asks straight away, their
-	// Plex watchlist ones too (on by default).
+	// OwnerAutoApprove approves the owner's own movie and music asks straight
+	// away, their Plex watchlist ones too (on by default).
 	OwnerAutoApprove bool `json:"owner_auto_approve"`
+	// OwnerAutoApproveShows does the same for the owner's show asks.
+	OwnerAutoApproveShows bool `json:"owner_auto_approve_shows"`
 	// Qualities are what people can ask for, per kind (qualities.go). The
 	// API answers them filled from the settings above; only names and
 	// hidden are kept from what is sent.
@@ -106,12 +122,14 @@ var settingKeys = []string{"ask_movies_per_week", "ask_library_folder_id", "ask_
 	"ask_show_library_folder_id", "ask_show_pick_rules_id", "ask_shows_per_week", "ask_music_library_folder_id", "ask_music_pick_rules_id", "ask_music_per_week", "ask_plex_watchlists", "ask_plex_watchlists_everyone", "ask_plex_friends",
 	"ask_four_k_library_folder_id", "ask_four_k_pick_rules_id", "ask_show_four_k_library_folder_id", "ask_show_four_k_pick_rules_id", "ask_qualities", "ask_owner_auto_approve", "ask_pick_many",
 	"ask_streaming_region", "ask_streaming_services", "ask_skip_on_services",
-	"ask_anime_library_folder_id", "ask_show_anime_library_folder_id", "ask_plex_watchlist_add"}
+	"ask_anime_library_folder_id", "ask_show_anime_library_folder_id", "ask_plex_watchlist_add", "ask_media_favourites", "ask_owner_auto_approve_shows",
+	"ask_anime_pick_rules_id", "ask_show_anime_pick_rules_id", "ask_anime_four_k", "ask_show_anime_four_k",
+	"ask_anime_four_k_library_folder_id", "ask_show_anime_four_k_library_folder_id", "ask_anime_four_k_pick_rules_id", "ask_show_anime_four_k_pick_rules_id"}
 
 // ReadSettings reads the Request settings (10 a week of each kind, search
 // on approve).
 func ReadSettings(ctx context.Context, db database.Lister) (Settings, error) {
-	s := Settings{MoviesPerWeek: DefaultPerWeek, ShowsPerWeek: DefaultPerWeek, MusicPerWeek: DefaultPerWeek, SearchOnApprove: true, OwnerAutoApprove: true, Qualities: defaultQualities(), StreamingServices: []int64{}}
+	s := Settings{MoviesPerWeek: DefaultPerWeek, ShowsPerWeek: DefaultPerWeek, MusicPerWeek: DefaultPerWeek, SearchOnApprove: true, OwnerAutoApprove: true, OwnerAutoApproveShows: true, Qualities: defaultQualities(), StreamingServices: []int64{}}
 	args := make([]any, len(settingKeys))
 	for i, k := range settingKeys {
 		args[i] = k
@@ -150,6 +168,8 @@ func ReadSettings(ctx context.Context, db database.Lister) (Settings, error) {
 			s.PlexWatchlists = v == "true"
 		case "ask_plex_watchlist_add":
 			s.PlexWatchlistAdd = v == "true"
+		case "ask_media_favourites":
+			s.MediaFavourites = v == "true"
 		case "ask_plex_watchlists_everyone":
 			s.PlexWatchlistsEveryone = v == "true"
 		case "ask_plex_friends":
@@ -166,10 +186,28 @@ func ReadSettings(ctx context.Context, db database.Lister) (Settings, error) {
 			s.AnimeLibraryFolderID = n
 		case "ask_show_anime_library_folder_id":
 			s.ShowAnimeLibraryFolderID = n
+		case "ask_anime_pick_rules_id":
+			s.AnimePickRulesID = n
+		case "ask_show_anime_pick_rules_id":
+			s.ShowAnimePickRulesID = n
+		case "ask_anime_four_k":
+			s.AnimeFourK = v
+		case "ask_show_anime_four_k":
+			s.ShowAnimeFourK = v
+		case "ask_anime_four_k_library_folder_id":
+			s.AnimeFourKLibraryFolderID = n
+		case "ask_show_anime_four_k_library_folder_id":
+			s.ShowAnimeFourKLibraryFolderID = n
+		case "ask_anime_four_k_pick_rules_id":
+			s.AnimeFourKPickRulesID = n
+		case "ask_show_anime_four_k_pick_rules_id":
+			s.ShowAnimeFourKPickRulesID = n
 		case "ask_qualities":
 			s.Qualities = parseQualities(v)
 		case "ask_owner_auto_approve":
 			s.OwnerAutoApprove = v != "false"
+		case "ask_owner_auto_approve_shows":
+			s.OwnerAutoApproveShows = v != "false"
 		case "ask_pick_many":
 			s.PickMany = v == "true"
 		case "ask_streaming_region":
@@ -232,7 +270,8 @@ func SaveSettings(ctx context.Context, st *database.Store, s Settings, by domain
 		kind string
 		bad  error
 	}{{s.FourKLibraryFolderID, "movie", library.ErrNotMovieFolder}, {s.ShowFourKLibraryFolderID, "show", library.ErrNotShowFolder},
-		{s.AnimeLibraryFolderID, "movie", library.ErrNotMovieFolder}, {s.ShowAnimeLibraryFolderID, "show", library.ErrNotShowFolder}} {
+		{s.AnimeLibraryFolderID, "movie", library.ErrNotMovieFolder}, {s.ShowAnimeLibraryFolderID, "show", library.ErrNotShowFolder},
+		{s.AnimeFourKLibraryFolderID, "movie", library.ErrNotMovieFolder}, {s.ShowAnimeFourKLibraryFolderID, "show", library.ErrNotShowFolder}} {
 		if f.id == 0 {
 			continue
 		}
@@ -246,7 +285,13 @@ func SaveSettings(ctx context.Context, st *database.Store, s Settings, by domain
 			return f.bad
 		}
 	}
-	for _, id := range []int64{s.PickRulesID, s.ShowPickRulesID, s.MusicPickRulesID, s.FourKPickRulesID, s.ShowFourKPickRulesID} {
+	for _, v := range []string{s.AnimeFourK, s.ShowAnimeFourK} {
+		if v != "" && v != FourKOn && v != FourKOff {
+			return ErrAnimeFourK
+		}
+	}
+	for _, id := range []int64{s.PickRulesID, s.ShowPickRulesID, s.MusicPickRulesID, s.FourKPickRulesID, s.ShowFourKPickRulesID,
+		s.AnimePickRulesID, s.ShowAnimePickRulesID, s.AnimeFourKPickRulesID, s.ShowAnimeFourKPickRulesID} {
 		if id == 0 {
 			continue
 		}
@@ -329,7 +374,10 @@ func SaveSettings(ctx context.Context, st *database.Store, s Settings, by domain
 			strconv.FormatBool(s.PlexFriends), strconv.FormatInt(s.FourKLibraryFolderID, 10), strconv.FormatInt(s.FourKPickRulesID, 10),
 			strconv.FormatInt(s.ShowFourKLibraryFolderID, 10), strconv.FormatInt(s.ShowFourKPickRulesID, 10), storeQualities(q), strconv.FormatBool(s.OwnerAutoApprove), strconv.FormatBool(s.PickMany),
 			s.StreamingRegion, storeServices(s.StreamingServices), strconv.FormatBool(s.SkipOnServices),
-			strconv.FormatInt(s.AnimeLibraryFolderID, 10), strconv.FormatInt(s.ShowAnimeLibraryFolderID, 10), strconv.FormatBool(s.PlexWatchlistAdd)}
+			strconv.FormatInt(s.AnimeLibraryFolderID, 10), strconv.FormatInt(s.ShowAnimeLibraryFolderID, 10), strconv.FormatBool(s.PlexWatchlistAdd), strconv.FormatBool(s.MediaFavourites), strconv.FormatBool(s.OwnerAutoApproveShows),
+			strconv.FormatInt(s.AnimePickRulesID, 10), strconv.FormatInt(s.ShowAnimePickRulesID, 10), s.AnimeFourK, s.ShowAnimeFourK,
+			strconv.FormatInt(s.AnimeFourKLibraryFolderID, 10), strconv.FormatInt(s.ShowAnimeFourKLibraryFolderID, 10),
+			strconv.FormatInt(s.AnimeFourKPickRulesID, 10), strconv.FormatInt(s.ShowAnimeFourKPickRulesID, 10)}
 		for i, k := range settingKeys {
 			_, err := tx.Exec(saveSettingsSQL2,
 				k, vals[i], now, string(who), now, string(who))
@@ -372,8 +420,13 @@ func SetPersonLimit(ctx context.Context, st *database.Store, userID int64, l Per
 
 // Targets is where Alerts reach a person.
 type Targets struct {
-	Email     string `json:"email"`
-	DiscordID string `json:"discord_id"`
+	// Email is where emails reach them; left out of a save, the stored one
+	// stays, because the owner can type it too.
+	Email     *string `json:"email"`
+	DiscordID string  `json:"discord_id"`
+	// PushoverKey is the person's own Pushover user key; left out of a
+	// save, the stored one stays.
+	PushoverKey *string `json:"pushover_key"`
 	// NewEpisodes: tell this person when new episodes of a show they asked
 	// for arrive (on unless turned off).
 	NewEpisodes *bool `json:"new_episodes"`
@@ -381,34 +434,98 @@ type Targets struct {
 
 // Errors from saving Targets.
 var (
-	ErrEmail     = errors.New("that email address does not look right")
-	ErrDiscordID = errors.New("a Discord user id is a long number (turn on Developer Mode in Discord, then Copy User ID)")
+	ErrEmail       = accounts.ErrEmail
+	ErrDiscordID   = errors.New("a Discord user id is a long number (turn on Developer Mode in Discord, then Copy User ID)")
+	ErrPushoverKey = errors.New("a Pushover user key is 30 letters and numbers (on pushover.net, at the top of your dashboard)")
 )
+
+// FillEmail saves the email a sign-in provider sent, for a person who has none
+// and never took theirs out.
+func FillEmail(ctx context.Context, st *database.Store, userID int64, email string) error {
+	if !alerts.CheckAddress(email) {
+		return nil
+	}
+	may := true
+	if err := st.Read().QueryRowContext(ctx, mayFillEmailSQL, userID).Scan(&may); err != nil && !errors.Is(err, sql.ErrNoRows) || !may {
+		return err
+	}
+	// Somebody is signing in, so it doesn't wait behind an import.
+	return st.WriteCore(ctx, func(tx *sql.Tx) error {
+		_, err := tx.Exec(fillEmailSQL, userID, email)
+		return err
+	})
+}
 
 // ReadTargets reads where Alerts reach a person.
 func ReadTargets(ctx context.Context, db database.Querier, userID int64) (Targets, error) {
 	var t Targets
 	on := true
 	t.NewEpisodes = &on
-	err := db.QueryRowContext(ctx, readTargetsSQL, userID).Scan(&t.Email, &t.DiscordID, &on)
+	key, email := "", ""
+	t.PushoverKey, t.Email = &key, &email
+	err := db.QueryRowContext(ctx, readTargetsSQL, userID).Scan(&email, &t.DiscordID, &on, &key)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
 	return t, err
 }
 
+// Emails reads the email of everybody who has one, by user.
+func Emails(ctx context.Context, db *sql.DB) (map[int64]string, error) {
+	rows, err := db.QueryContext(ctx, emailsSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var email string
+		if err := rows.Scan(&id, &email); err != nil {
+			return nil, err
+		}
+		out[id] = email
+	}
+	return out, rows.Err()
+}
+
+// SaveEmail checks and stores a person's email, "" for none, whoever typed
+// it. It says whether that changed anything.
+func SaveEmail(tx *sql.Tx, userID int64, email string) (bool, error) {
+	if email != "" && !alerts.CheckAddress(email) {
+		return false, ErrEmail
+	}
+	var old string
+	if err := tx.QueryRow(readEmailSQL, userID).Scan(&old); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if email == old {
+		return false, nil
+	}
+	_, err := tx.Exec(saveEmailSQL, userID, email)
+	return err == nil, err
+}
+
 // SaveTargets stores where Alerts reach a person.
 func SaveTargets(ctx context.Context, st *database.Store, userID int64, t Targets) error {
-	if t.Email != "" && !alerts.CheckAddress(t.Email) {
-		return ErrEmail
-	}
 	if !alerts.CheckDiscordID(t.DiscordID) {
 		return ErrDiscordID
 	}
+	if t.PushoverKey != nil && !alerts.CheckPushoverKey(*t.PushoverKey) {
+		return ErrPushoverKey
+	}
 	return st.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.Exec(saveTargetsSQL, userID, t.Email, t.DiscordID)
+		if t.Email != nil {
+			if _, err := SaveEmail(tx, userID, strings.TrimSpace(*t.Email)); err != nil {
+				return err
+			}
+		}
+		_, err := tx.Exec(saveTargetsSQL, userID, t.DiscordID)
 		if err == nil && t.NewEpisodes != nil {
 			_, err = tx.Exec(saveTargetsSQL2, *t.NewEpisodes, userID)
+		}
+		if err == nil && t.PushoverKey != nil {
+			_, err = tx.Exec(saveTargetsPushoverSQL, strings.TrimSpace(*t.PushoverKey), userID)
 		}
 		return err
 	})

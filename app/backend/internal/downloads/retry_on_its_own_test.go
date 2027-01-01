@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	notYetThere = "HolyArrs can't find the downloaded file where the Downloader says it is; check the path pair in Settings > Downloaders and that the download folder is mounted, then import again"
+	notYetThere = "HolyArrs can't find the downloaded file where the Downloader says it is; check the path pair in Settings › Downloaders and that the download folder is mounted, then import again"
 	noWrite     = "HolyArrs may not write to the folder this file goes to in the Library; give the user HolyArrs runs as (PUID and PGID) write access to it, then import again"
 	noMatch     = "no file in the download matched an episode; match the files by hand"
 )
@@ -220,5 +220,31 @@ func TestMissingFileInVisibleFolderImportsWhenItArrives(t *testing.T) {
 	}
 	if n := w.countDownloads(t); n != 1 {
 		t.Fatalf("%d downloads", n)
+	}
+}
+
+// A movie switched off in qBittorrent before it was finished waits, and comes
+// in once a person switched it on again and it is complete.
+func TestMovieSwitchedOnAgainImportsItself(t *testing.T) {
+	w, m, e, id, root := unseenJob(t)
+	job := filepath.Join(root, "Dune.Part.Two.2024.1080p.WEB.H264-HOLYARRS.mkv")
+	if err := os.WriteFile(job, make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.exec(t, "UPDATE downloaders SET protocol = 'torrent', adapter = 'qbittorrent'")
+	w.exec(t, `UPDATE downloads SET files_seen = json_array(json_object('name', ?, 'size', 2048, 'progress', 0.7)), save_path = ? WHERE id = ?`, filepath.Base(job), root, id)
+	e.job.SavePath, e.job.ContentPath = root, job
+	e.job.Files = []File{{Name: filepath.Base(job), Size: 2048, Progress: 0.7}}
+	w.exec(t, "UPDATE slots SET state = 'importing', active_download_id = ? WHERE id = ?", id, w.slotID)
+	m.OnFinished(context.Background(), id)
+	clock := time.Now().UTC()
+	m.Now = func() time.Time { return clock }
+	for _, want := range []mediafiles.SlotState{mediafiles.SlotNeedsADecision, mediafiles.SlotInLibrary} {
+		clock = clock.Add(2 * time.Minute)
+		m.retryWaitingImports(context.Background())
+		if sl := w.slot(t); sl.State != want {
+			t.Fatalf("slot %s, want %s, reason %v", sl.State, want, sl.LastReason)
+		}
+		e.job.Files[0].Progress, e.job.Files[0].Priority = 1, 1
 	}
 }

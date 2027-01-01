@@ -2,8 +2,6 @@ package discover
 
 import (
 	"context"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
-	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 	"net/http"
 	"slices"
 	"sort"
@@ -11,6 +9,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/requests"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
@@ -145,7 +146,7 @@ type Suggest struct {
 	Music         func() SuggestMusic
 	ShowSource    func(name string) (metadata.ShowProvider, error)
 	PartOn        func(parts.Part) bool
-	KidMax        func(*http.Request) string
+	KidMax        func(*http.Request) metadata.View
 	UserID        func(*http.Request) int64
 	TitleAllowed  func(*http.Request, mediafiles.Title) bool
 	TitleView     func(ctx context.Context, t mediafiles.Title) (TitleView, error)
@@ -154,6 +155,7 @@ type Suggest struct {
 	OpenShowAsk   func(ctx context.Context, ids map[string]string, me int64) (*requests.AskBrief, error)
 	// LookupShow finds one show by "<kind>:<id>" for a details source.
 	LookupShow func(ctx context.Context, id, source string) (metadata.Show, error)
+	limit      suggestLimit
 }
 
 // SuggestMusic is what live search asks the music module.
@@ -191,11 +193,12 @@ func (h *Suggest) searchSuggest(w http.ResponseWriter, r *http.Request) {
 		p, ok := parts.ForTitleKind(k)
 		return !ok || h.PartOn(p) || h.SafeMode()
 	}
-	kid := h.KidMax(r) != ""
+	view := h.KidMax(r)
+	kid := view.Max != ""
 	// Music has no ratings, so a Kid limit shows none of it (as Explore does).
 	// An id names a movie or show, never an artist or a person.
 	_, _, byID := mediafiles.IDTerm(q)
-	withMusic := want("music") && h.Music().MusicOn() && !kid && !byID
+	withMusic := want("music") && h.Music().MusicOn() && !view.NoMusic() && !byID
 	ctx, cancel := context.WithTimeout(r.Context(), suggestWait)
 	defer cancel()
 	results := make(chan []SuggestRow, 4)
@@ -204,17 +207,26 @@ func (h *Suggest) searchSuggest(w http.ResponseWriter, r *http.Request) {
 		jobs++
 		go func() { results <- f(ctx) }()
 	}
-	if withMusic && h.MusicSuggest() != nil {
+	// Someone asking without end still gets the Library's own rows.
+	outside := h.limit.within(h.UserID(r), time.Now())
+	if !outside {
+		done, ok := h.limit.alone(r.Context(), h.UserID(r))
+		if !ok {
+			return
+		}
+		defer done()
+	}
+	if outside && withMusic && h.MusicSuggest() != nil {
 		run(func(ctx context.Context) []SuggestRow { return h.suggestMusicServer(ctx, r, q) })
 	}
 	// TMDB is the existing search's source. A Kid's lookups stay on the full
 	// results page, where their rating checks and lookup limit run.
-	if !kid && h.Metadata() != nil {
+	if outside && !kid && h.Metadata() != nil {
 		if want("movie") && on("movie") {
-			run(func(ctx context.Context) []SuggestRow { return h.suggestMovies(ctx, r, q) })
+			run(func(ctx context.Context) []SuggestRow { return h.suggestMovies(metadata.SearchContext(ctx, r), r, q) })
 		}
 		if want("show") && on("show") {
-			run(func(ctx context.Context) []SuggestRow { return h.suggestShows(ctx, r, q) })
+			run(func(ctx context.Context) []SuggestRow { return h.suggestShows(metadata.SearchContext(ctx, r), r, q) })
 		}
 		if want("people") && !byID {
 			run(func(ctx context.Context) []SuggestRow { return h.suggestPeople(ctx, q) })
@@ -230,6 +242,8 @@ wait:
 			break wait
 		}
 	}
+	// A Library part hidden from the person suggests nothing (#1346).
+	rows = slices.DeleteFunc(rows, func(x SuggestRow) bool { return view.Hides(x.Kind) })
 	words, items := pickSuggest(mergeSuggest(rows), q)
 	h.CoverAlbums(items)
 	webserver.WriteJSON(w, http.StatusOK, map[string]any{"q": q, "completions": words, "items": items})
@@ -299,21 +313,30 @@ func (h *Suggest) suggestLocal(r *http.Request, q, kind string, withMusic bool) 
 	scopeOf := map[string]string{"movie": "movie", "show": "show", "artist": "music"}
 	if kind != "people" {
 		if ts, err := mediafiles.SearchTitles(ctx, h.Store(), q); err == nil {
-			n := 0
+			picked := make([]mediafiles.Title, 0, min(len(ts), 3*suggestFromEach))
 			for _, t := range ts {
-				if n == 3*suggestFromEach {
+				if len(picked) == 3*suggestFromEach {
 					break
 				}
 				sc, ok := scopeOf[t.Kind]
 				if !ok || !visible(t) || (t.Kind == "artist" && !withMusic) || (kind != "all" && sc != kind) {
 					continue
 				}
+				picked = append(picked, t)
+			}
+			var fillText func(*TitleView, string)
+			if h.Metadata != nil {
+				fillText = TitleTextFiller(r, h.Metadata(), picked)
+			}
+			for _, t := range picked {
 				v, err := h.TitleView(ctx, t)
 				if err != nil {
 					continue
 				}
-				n++
-				row := SuggestRow{Kind: t.Kind, Name: t.Name, TitleID: t.ID, State: "have"}
+				if fillText != nil {
+					fillText(&v, t.TrustedTMDB())
+				}
+				row := SuggestRow{Kind: t.Kind, Name: v.Name, TitleID: t.ID, State: "have"}
 				if len(v.Artwork) > 0 {
 					row.Art = v.Artwork[0]
 				}
@@ -327,7 +350,9 @@ func (h *Suggest) suggestLocal(r *http.Request, q, kind string, withMusic bool) 
 					}
 					row.TMDB = t.SourceIDs["tmdb"]
 				}
-				row.score = suggestScore(suggestText(t.Name, q), 0.5, row.State)
+				// Score against both the localized display name and the canonical name so
+				// queries in either language rank Library matches accurately.
+				row.score = suggestScore(max(suggestText(v.Name, q), suggestText(t.Name, q)), 0.5, row.State)
 				out = append(out, row)
 			}
 		}

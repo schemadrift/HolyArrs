@@ -13,11 +13,13 @@
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
 	import { api, ApiError } from '#lib/core/api.ts';
 	import { plainMessage as message } from '#lib/core/settings.ts';
 	import { session } from '#lib/core/session.svelte.ts';
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { outsideWay } from '#lib/ui/sensitive.ts';
+	import PermLine from './PermLine.svelte';
 	import { tickPerm } from './perm-ticks.ts';
 
 	// people is what the server holds; onsaved gets the saved list, onapplied runs after members were changed.
@@ -75,22 +77,19 @@
 </script>
 
 <SettingsCard id="new-people-card" title={t('accounts.sso.newPeople')}>
-	<fieldset class="field" disabled={!isOwner}>
-		<legend class="label">{t('settings.users.may')}</legend>
+	<fieldset disabled={!isOwner}>
+		<legend><h3>{t('settings.users.may')}</h3></legend>
 		{#each people.options as p (p)}
-			<label class="checkline"
-				><input type="checkbox" data-testid="new-people-{p}" checked={draft.includes(p)} onchange={(e) => tick(p, e.currentTarget.checked)} />
-				{permWord[p]}</label
-			>
+			<PermLine perms={draft} {p} {permWord} testid="new-people-{p}" onchange={(on) => tick(p, on)} />
 		{/each}
 	</fieldset>
 	{#if !isOwner}
 		<p class="xs muted">{t('settings.signIn.onlyOwnerChange')}</p>
 	{:else}
-		<div class="row">
-			<Button variant="primary" type="button" data-testid="new-people-save" disabled={!dirty || saving} onclick={save}>{t('settings.users.save')}</Button>
-			<Button variant="secondary" type="button" data-testid="new-people-apply" disabled={dirty || applying || people.to_change === 0} onclick={apply}>{t('settings.logs.apply')} ({people.to_change})</Button>
-		</div>
+		<FormActions>
+			{#snippet start()}<Button variant="secondary" type="button" data-testid="new-people-apply" disabled={dirty || applying || people.to_change === 0} onclick={apply}>{t('settings.logs.apply')} ({people.to_change})</Button>{/snippet}
+			{#snippet primary()}<Button variant="primary" type="button" data-testid="new-people-save" disabled={!dirty || saving} onclick={save}>{t('settings.users.save')}</Button>{/snippet}
+		</FormActions>
 		{#if note}<p class="xs" role="alert">{note}</p>{/if}
 	{/if}
 </SettingsCard>

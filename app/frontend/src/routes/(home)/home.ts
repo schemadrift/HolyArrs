@@ -5,8 +5,8 @@ import type { DownloadRow } from '#lib/core/types.ts';
 import { stageOf } from '#lib/downloads/index.ts';
 import type { CalendarEntry, HealthCheck, TitleView } from '#lib/core/types.ts';
 import type { Fresh } from '#lib/ui/fresh.ts';
-import { t, appLocale } from '#lib/core/i18n/i18n.svelte.ts';
-import { serverWords } from '#lib/core/i18n/server-words.ts';
+import { t, appLocale, relativeLocale } from '#lib/core/i18n/i18n.svelte.ts';
+import { indexerCheck, serverWords } from '#lib/core/i18n/server-words.ts';
 import { serverRow, type ServerRow } from '#lib/discover/index.ts';
 import type { ExploreRow } from '#lib/ui/title-cards.ts';
 
@@ -88,6 +88,8 @@ export interface Attention {
 	cause: string;
 	/** What the Downloader said, in plain words. Shown to everyone who sees the row. */
 	note?: string;
+	/** When the problem began. */
+	since?: string;
 	/** Raw text for admins, shown inside a Details disclosure. */
 	detail?: string;
 	/** The part a health row is about (a Source's or Downloader's name), so a grouped row can name them. */
@@ -108,6 +110,7 @@ export function healthFix(kind: HealthCheck['kind']): string {
 		case 'save_folder':
 		case 'no_downloader':
 		case 'same_downloader':
+		case 'unconfirmed_send':
 			return '/settings/downloaders';
 		case 'people_check':
 			return '/settings/media-servers';
@@ -143,6 +146,7 @@ const healthWords = (): Record<HealthKind, { one: string; many: string; error: [
 	save_folder: { one: t('home.downloader'), many: t('home.downloaders'), error: [t('home.noSaveFolder'), t('home.noSaveFolderMany')], warning: [t('home.noSaveFolder'), t('home.noSaveFolderMany')] },
 	no_downloader: { one: t('home.downloader'), many: t('home.downloaders'), error: [t('home.noneForSources'), t('home.noneForSources')], warning: [t('home.noneForSources'), t('home.noneForSources')] },
 	same_downloader: { one: t('home.downloader'), many: t('home.downloaders'), error: [t('home.addedTwice'), t('home.addedTwiceMany')], warning: [t('home.addedTwice'), t('home.addedTwiceMany')] },
+	unconfirmed_send: { one: t('home.downloader'), many: t('home.downloaders'), error: [t('home.sendToCheck'), t('home.sendToCheckMany')], warning: [t('home.sendToCheck'), t('home.sendToCheckMany')] },
 	// The backups:key check: no key kit saved for the current master key.
 	key_kit: { one: t('home.masterKey'), many: t('home.masterKey'), error: [t('home.noKeyKitSaved'), t('home.noKeyKitSaved')], warning: [t('home.noKeyKitSaved'), t('home.noKeyKitSaved')] },
 	trailers: { one: t('home.trailers'), many: t('home.trailers'), error: [t('home.notLoading'), t('home.notLoading')], warning: [t('home.lookupsFailing'), t('home.lookupsFailing')] },
@@ -161,14 +165,22 @@ export function shownState(c: Pick<HealthCheck, 'state'> & { confirmed?: string 
 }
 
 // A Source or Downloader goes by its name ("SABnzbd not answering"); a folder's path comes last, so a long one is what gets cut ("out of space: /data/media").
-const NAMED = new Set<string>(['source', 'downloader']);
+const NAMED = new Set<string>(['source', 'downloader', 'unconfirmed_send']);
 const PLACED = new Set<string>(['library_folder', 'disk_space']);
 
 function healthItem(c: HealthCheck, tone: 'fail' | 'wait', word: string, action: string, admin: boolean): Attention {
+	return { ...healthItemBase(c, tone, word, action, admin), since: c.since };
+}
+function healthItemBase(c: HealthCheck, tone: 'fail' | 'wait', word: string, action: string, admin: boolean): Attention {
 	const kind = c.key === 'backups:key' ? 'key_kit' : c.kind;
 	const w = healthWords()[kind];
 	const level = tone === 'fail' ? 'error' : 'warning';
 	const href = admin ? healthFix(c.kind) : '/health';
+	const ix = indexerCheck(c.key);
+	if (ix) {
+		const { label, message } = ix;
+		return { key: `h${c.key}`, tone, word, text: message, title: label, reason: message, cause: `health:${c.key}`, detail: `${label}: ${message}`, href, action };
+	}
 	return {
 		key: `h${c.key}`,
 		tone,
@@ -266,7 +278,7 @@ export function groupAttention(items: Attention[]): AttentionGroup[] {
 		const level = cause.endsWith(':error') ? 'error' : 'warning';
 		const names = list.map((i) => i.subject).filter(Boolean);
 		if (w) out.push({ ...base, key: `g${cause}`, title: `${n} ${w.many}`, reason: names.length === n ? `${names.join(', ')} ${w[level][1]}` : w[level][1] });
-		else if (cause === 'decision') out.push({ ...base, key: `g${cause}`, title: t('home.needADecision', { n: n }), reason: list.map((i) => i.title).join(', ') });
+		else if (cause === 'decision') out.push({ ...base, key: `g${cause}`, title: t(n === 1 ? 'home.needADecisionOne' : 'home.needADecision', { n: n }), reason: list.map((i) => i.title).join(', ') });
 		else out.push({ ...base, key: `g${cause}`, title: t('home.downloadsFailed', { n: n }), reason: list.map((i) => i.title).join(', ') });
 	}
 	return out;
@@ -364,6 +376,20 @@ export function upLine(c: { line?: string; at?: string }, today: string, locale 
 	return { sub, when: outNow ? t('home.outNow') : now ? t('home.today') : day || (tail ?? ''), now };
 }
 
+/** upCard is what a Coming up card says about its line: how soon, the episode, and the date with its weekday. */
+export function upCard(at: string | undefined, line: { sub: string; when: string; now: boolean }, today: string, locale = appLocale()): { soon: string; tag: string; more: string; date: string } {
+	const day = /^\d{4}-\d{2}-\d{2}/.test(at ?? '') ? Date.parse(`${at!.slice(0, 10)}T00:00:00Z`) : NaN;
+	const left = Math.round((day - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+	const words = !line.now && left > 0 ? new Intl.RelativeTimeFormat(relativeLocale(locale), { numeric: 'auto' }).format(left, 'day') : '';
+	const tag = /^S\d+\s*E\d+$/i.test(line.sub) ? line.sub : '';
+	return {
+		soon: words ? words.charAt(0).toLocaleUpperCase(locale) + words.slice(1) : line.when,
+		tag,
+		more: tag ? '' : line.sub,
+		date: Number.isNaN(day) ? '' : new Date(day).toLocaleDateString(locale, { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' })
+	};
+}
+
 /** soonTitle is Coming soon's subtitle: what is next and when. */
 export function soonLine(first: { name: string; subtitle?: string } | undefined): string {
 	if (!first) return t('home.theNext30Days');
@@ -401,6 +427,8 @@ export interface AskProgress {
 export interface HomeAnswer {
 	rows: HomeRow[];
 	owner: boolean;
+	// Set with the personal view on.
+	personal?: boolean;
 	kid: boolean;
 	arrived: HomeCard[];
 	new_seasons: HomeCard[];
@@ -494,6 +522,9 @@ export function libraryCards(lib: HomeAnswer['library'], downloadsHref?: string)
 	}
 	return out;
 }
+
+/** libraryEmpty: no item of any kind has a file on disk yet, so the disk tile's 0 B says nothing on its own (#2499). */
+export const libraryEmpty = (cards: Pick<LibraryCardView, 'segments'>[]) => !cards.some((c) => c.segments.some((s) => s.key === 'on_disk' && s.count > 0));
 
 /** fallbackRows is the order used while GET /home is unreachable: only the rows the page can fill itself. */
 export function fallbackRows(owner: boolean): HomeRow[] {
