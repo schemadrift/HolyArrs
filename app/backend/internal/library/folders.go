@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,14 +26,17 @@ const MinFreeSpace = importer.MinFreeSpace
 
 // Health is the outcome of checking one Library folder.
 type Health struct {
-	State     string `json:"health"` // ok, missing, read_only, no_hardlink
+	State     string `json:"health"` // ok, missing, read_only, no_hardlink, unknown
 	Reason    string `json:"reason"`
 	FreeSpace int64  `json:"free_space"` // bytes, -1 when unknown
 }
 
 // Usable reports whether files can be placed in the folder at all. A folder
-// without hardlinks still works: files are copied.
-func (h Health) Usable() bool { return h.State == "ok" || h.State == "no_hardlink" }
+// without hardlinks still works: files are copied. So does one whose
+// hardlinks could not be tested.
+func (h Health) Usable() bool {
+	return h.State == "ok" || h.State == "no_hardlink" || h.State == "unknown"
+}
 
 // checkLookOnly looks at a look-only Library folder without writing to it:
 // it only has to be there.
@@ -57,8 +60,10 @@ func CheckUse(lf mediafiles.LibraryFolder, downloadPaths []string) Health {
 }
 
 // CheckFolder looks at a Library folder: it must exist, take writes, and
-// take hardlinks from each Downloader folder in downloadPaths. Free space
-// under MinFreeSpace adds a warning. Its probe files are removed again.
+// take hardlinks from each Downloader folder in downloadPaths. It is
+// "no_hardlink" when a hardlink was tried and failed, and "unknown" when
+// none failed but one could not be tried. Free space under MinFreeSpace adds
+// a warning. Its probe files are removed again.
 func CheckFolder(path string, downloadPaths []string) Health {
 	h := Health{State: "ok", FreeSpace: -1}
 	st, err := os.Stat(path)
@@ -78,10 +83,16 @@ func CheckFolder(path string, downloadPaths []string) Health {
 		if dp == "" {
 			continue
 		}
-		if ok, why := canLink(dp, path); !ok {
-			h.State = "no_hardlink"
-			reasons = append(reasons, why)
+		ok, tried, why := canLink(dp, path)
+		if ok {
+			continue
 		}
+		if tried {
+			h.State = "no_hardlink"
+		} else if h.State == "ok" {
+			h.State = "unknown"
+		}
+		reasons = append(reasons, why)
 	}
 	h.FreeSpace = importer.FreeSpace(path)
 	if h.FreeSpace >= 0 && h.FreeSpace < MinFreeSpace {
@@ -91,20 +102,21 @@ func CheckFolder(path string, downloadPaths []string) Health {
 	return h
 }
 
-// canLink tries a hardlink from a probe file in from into to.
-func canLink(from, to string) (bool, string) {
+// canLink tries a hardlink from a probe file in from into to. tried is false
+// when no probe file could be made, which says nothing about hardlinks.
+func canLink(from, to string) (ok, tried bool, why string) {
 	src, err := os.CreateTemp(from, ".holyarrs-link-*")
 	if err != nil {
-		return false, fmt.Sprintf("cannot write in the Downloader folder %s to test hardlinks", from)
+		return false, false, fmt.Sprintf("cannot write in the Downloader folder %s to test hardlinks", from)
 	}
 	_ = src.Close()
 	defer os.Remove(src.Name())
 	dst := filepath.Join(to, filepath.Base(src.Name()))
-	if err := os.Link(src.Name(), dst); err != nil {
-		return false, fmt.Sprintf("no hardlinks from %s (files will be copied)", from)
+	if err := linkFile(src.Name(), dst); err != nil {
+		return false, true, fmt.Sprintf("no hardlinks from %s (files will be copied)", from)
 	}
 	_ = os.Remove(dst)
-	return true, ""
+	return true, true, ""
 }
 
 // DownloadPaths lists the folders Downloaders save into, as HolyArrs sees
@@ -170,6 +182,14 @@ func RoutedPaths(ctx context.Context, db database.Lister, paths, tags []string) 
 	return out
 }
 
+// MayMove says HolyArrs may change a Downloader's files. main sets it to
+// the importer's own rule; the default is the Downloader's own setting.
+var MayMove = func(d domain.Downloader) bool { return d.Writable }
+
+// movesFiles says imports from d move the files instead of linking them,
+// as the importer decides: a Usenet Downloader HolyArrs may change.
+func movesFiles(d domain.Downloader) bool { return d.Protocol == "usenet" && MayMove(d) }
+
 // LinkPaths is RoutedPaths for the Library folder at path, with one more
 // step: when one Downloader saves into several folders (often one per kind
 // of title, each on its own disk), the Library folder only needs hardlinks
@@ -188,8 +208,30 @@ func LinkPaths(ctx context.Context, db database.Lister, path string, paths, tags
 	for _, p := range paths {
 		in[p] = true
 	}
-	drop, alone := map[string]bool{}, map[string]bool{}
+	// Usenet files are moved, not hardlinked (nothing seeds them), so a
+	// folder only such Downloaders save into does not need hardlinks, as in
+	// Sonarr and Radarr (#1906). A read-only one keeps its files, so its
+	// imports still link and its folders still count.
+	usenet, linked := map[string]bool{}, map[string]bool{}
 	for _, d := range dls {
+		for _, m := range d.PathMap {
+			if movesFiles(d) {
+				usenet[m.Ours] = true
+			} else {
+				linked[m.Ours] = true
+			}
+		}
+	}
+	drop, alone := map[string]bool{}, map[string]bool{}
+	for p := range usenet {
+		if !linked[p] {
+			drop[p] = true
+		}
+	}
+	for _, d := range dls {
+		if movesFiles(d) {
+			continue
+		}
 		var own []string
 		for _, m := range d.PathMap {
 			if in[m.Ours] {
@@ -203,7 +245,7 @@ func LinkPaths(ctx context.Context, db database.Lister, path string, paths, tags
 			continue
 		}
 		for _, p := range own {
-			if ok, _ := canLink(p, path); ok {
+			if ok, _, _ := canLink(testFolders(ctx, db, p, path)[0], path); ok {
 				for _, q := range own {
 					drop[q] = true
 				}
@@ -213,8 +255,8 @@ func LinkPaths(ctx context.Context, db database.Lister, path string, paths, tags
 	}
 	var out []string
 	for _, p := range paths {
-		if !drop[p] || alone[p] {
-			out = append(out, p)
+		if !drop[p] || alone[p] && !usenet[p] {
+			out = append(out, testFolders(ctx, db, p, path)...)
 		}
 	}
 	return out
@@ -250,21 +292,6 @@ type FolderInput struct {
 	LookOnly bool `json:"look_only"`
 	// Flat: movies sit as files directly in the folder (movie folders only).
 	Flat bool `json:"flat"`
-}
-
-// FullPath reports whether p is a full folder path HolyArrs can use: a
-// Linux container path (/data/media/movies, on any host) or a full path of
-// the host it runs on. A path Git Bash mangled ("C:/Program Files/Git/data/...",
-// made when a container is set up without MSYS_NO_PATHCONV=1) never is.
-func FullPath(p string) bool {
-	slash := strings.ToLower(filepath.ToSlash(p))
-	if len(slash) > 2 && slash[1] == ':' && strings.HasPrefix(slash[2:], "/program files/git/") {
-		return false
-	}
-	if path.IsAbs(filepath.ToSlash(p)) && filepath.VolumeName(p) == "" {
-		return true
-	}
-	return filepath.IsAbs(p)
 }
 
 // UnsafeFolder reports whether p, symlinks followed, is a filesystem or
@@ -364,6 +391,9 @@ func AddFolder(ctx context.Context, s *database.Store, in FolderInput, downloadP
 		}
 		return nil
 	})
+	if err == nil && !lf.LookOnly && h.Usable() {
+		markDrive(ctx, s, lf, importer.MarkFolder)
+	}
 	return lf, err
 }
 
@@ -444,6 +474,11 @@ type FolderChange struct {
 	LookOnly          *bool     `json:"look_only"`
 	// Flat changes only the setting: no file moves either way.
 	Flat *bool `json:"flat"`
+	// Process is what a plugin changes in each new file after import
+	// (held back).
+	Process *mediafiles.ProcessRecipe `json:"process_recipe"`
+	// ThisDrive: a person says the drive at the path now is the right one.
+	ThisDrive bool `json:"this_drive"`
 }
 
 // UpdateFolder changes a Library folder's label, default Pick rules (id 0
@@ -499,13 +534,20 @@ func UpdateFolder(ctx context.Context, s *database.Store, id int64, c FolderChan
 			lf.LookOnly = *c.LookOnly
 			if lf.LookOnly {
 				// A folder that was found not writable is fine now: nothing is written there.
-				if lf.Health == "read_only" || lf.Health == "no_hardlink" {
+				if lf.Health == "read_only" || lf.Health == "no_hardlink" || lf.Health == "unknown" {
 					lf.Health, lf.HealthReason = "ok", ""
 				}
 			}
 		}
 		if c.Flat != nil {
 			lf.Flat = *c.Flat && lf.Kind == "movie"
+		}
+		if c.Process != nil && startup.FeatureOn(startup.ProcessFiles) {
+			r, err := folderRecipe(lf.Kind, *c.Process)
+			if err != nil {
+				return err
+			}
+			lf.Process = r
 		}
 		// Without tags there is nothing to keep to, and a tag typed later must not bring the switch back unasked.
 		if len(lf.NewTitleTags) == 0 {
@@ -516,6 +558,12 @@ func UpdateFolder(ctx context.Context, s *database.Store, id int64, c FolderChan
 		}
 		return stopKeepingLookOnly(tx, id)
 	})
+	if err == nil && c.LookOnly != nil && !lf.LookOnly && CheckFolder(lf.Path, nil).Usable() {
+		markDrive(ctx, s, lf, importer.MarkFirst)
+	}
+	if err == nil && c.ThisDrive {
+		err = useThisDrive(ctx, s, lf)
+	}
 	return lf, err
 }
 
@@ -559,14 +607,18 @@ func freeLabel(all []mediafiles.LibraryFolder, kind, label string, skip int64, n
 // DeleteFolder removes a Library folder no title in the Library uses. Titles
 // deleted from the Library stay in History; their Version and File rows on
 // this folder go with it, unless deleted files there can still be restored.
-// Nothing on disk is touched.
+// Nothing on disk is touched but the marker file HolyArrs put there.
 func DeleteFolder(ctx context.Context, s *database.Store, id int64) error {
 	// Holding a file or restoring one waits, so nothing restorable lands
 	// in the folder between the check and the delete.
 	unlock := s.LockFiles()
 	defer unlock()
-	return s.Write(ctx, func(tx *sql.Tx) error {
-		var root string
+	marker, err := mediafiles.FolderMarker(ctx, s.Read(), id)
+	if err != nil {
+		return err
+	}
+	var root string
+	err = s.Write(ctx, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("SELECT path FROM library_folders WHERE id = ?", id).Scan(&root); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return database.ErrNotFound
@@ -652,21 +704,29 @@ func DeleteFolder(ctx context.Context, s *database.Store, id int64) error {
 		if k, _ := res.RowsAffected(); k == 0 {
 			return database.ErrNotFound
 		}
-		return nil
+		// Out of its storage group too, so a later folder given the same id
+		// never joins that group by itself.
+		_, err = tx.Exec(`UPDATE storage_groups SET folder_ids = (SELECT json_group_array(value) FROM json_each(folder_ids) WHERE value != ?)
+			WHERE EXISTS (SELECT 1 FROM json_each(folder_ids) WHERE value = ?)`, id, id)
+		return err
 	})
+	if err == nil {
+		importer.DropMarker(root, marker)
+	}
+	return err
 }
 
 // RecheckFolder checks one Library folder and stores the outcome. changed is
 // true when its health or reason moved. quick only reads: a folder last
-// found ok or without hardlinks keeps that health and its "last checked"
-// time, and only its free space is read again (no probe files, so a
-// sleeping disk is not written to). A folder never checked, or last found
+// found ok, without hardlinks or not testable keeps that health and its "last
+// checked" time, and only its free space is read again (no probe files, so a
+// sleeping disk is not written to; only a marker that is gone is made again). A folder never checked, or last found
 // missing or not writable, gets the full test anyway.
 func RecheckFolder(ctx context.Context, s *database.Store, id int64, downloadPaths []string, by domain.Actor, quick bool) (lf mediafiles.LibraryFolder, changed bool, err error) {
 	if err := database.Get(ctx, s.Read(), "library_folders", id, &lf); err != nil {
 		return lf, false, err
 	}
-	if quick && !lf.LookOnly && lf.HealthCheckedAt != nil && (lf.Health == "ok" || lf.Health == "no_hardlink") {
+	if quick && !lf.LookOnly && lf.HealthCheckedAt != nil && (Health{State: lf.Health}).Usable() && keptDrive(ctx, s, lf) {
 		if st, serr := os.Stat(lf.Path); serr == nil && st.IsDir() {
 			free := importer.FreeSpace(lf.Path)
 			reason := freeSpaceReason(lf.HealthReason, free)
@@ -686,6 +746,7 @@ func RecheckFolder(ctx context.Context, s *database.Store, id int64, downloadPat
 		h = checkLookOnly(lf.Path)
 	} else {
 		h = CheckFolder(lf.Path, LinkPaths(ctx, s.Read(), lf.Path, downloadPaths, TagsFromFolder(lf)))
+		h = checkDrive(ctx, s, lf, h)
 	}
 	changed = h.State != lf.Health || h.Reason != lf.HealthReason
 	now := time.Now().UTC()

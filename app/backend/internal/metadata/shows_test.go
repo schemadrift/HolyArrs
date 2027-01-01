@@ -205,9 +205,9 @@ func TestTMDBShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkLabShow(t, "tmdb", s)
-	// TMDB knows the day only: the episode counts as aired once that day
-	// has ended in UTC.
-	if got := ep(s, 1, 1).AirDate; !got.Equal(at("2025-01-06T00:00:00Z")) {
+	// TMDB knows the day only: the episode is looked for from the start of
+	// that day in UTC.
+	if got := ep(s, 1, 1).AirDate; !got.Equal(at("2025-01-05T00:00:00Z")) {
 		t.Fatalf("pilot air time %v", got)
 	}
 	if ep(s, 1, 1).Runtime != 44 || s.Runtime != 42 {
@@ -298,6 +298,9 @@ func TestTVDBShows(t *testing.T) {
 	}
 	if _, err := p.Show(ctx, "imdb:tt0100"); err != nil {
 		t.Fatalf("imdb lookup: %v", err)
+	}
+	if s, err := p.Show(ctx, "tmdb:100"); err != nil || s.IDs["tvdb"] != "200" {
+		t.Fatalf("tmdb lookup: %+v %v", s.IDs, err)
 	}
 	if logins.Load() != 1 {
 		t.Fatalf("logins %d, want 1 (the session is kept)", logins.Load())

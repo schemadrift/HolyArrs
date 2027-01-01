@@ -200,29 +200,29 @@
 	:global(.panel.light) .pl-title { color: #111; }
 	:global(.panel.light) .pl-lead { color: rgb(0 0 0 / 0.74); }
 	:global(.panel.light) .langs { color: #1d1d1f; }
-	:global(.panel.light) .hint { color: rgb(0 0 0 / 0.62); }
+	:global(.panel.light) .hint { color: rgb(0 0 0 / 0.74); }
 	:global(.panel.light) .langs li.on { background: rgb(255 255 255 / 0.55); }
 	.langs .box { border-color: currentColor; opacity: 1; }
 	.spin { width: 10px; height: 10px; border-radius: 50%; border: 2px solid currentColor; border-top-color: transparent; animation: pl-spin 0.8s linear infinite; }
-	li.on .box:has(.spin) { background: transparent; border-color: var(--accent); color: var(--accent); }
+	li.on .box:has(.spin) { background: transparent; border-color: color-mix(in srgb, var(--text) 35%, transparent); color: var(--text); }
 	li.failed .box { background: transparent; border-color: #ff6961; color: #ff6961; }
 	:global(.panel.light) li.failed .box { border-color: #d70015; color: #d70015; }
 	@keyframes pl-spin { to { transform: rotate(360deg); } }
 	@media (prefers-reduced-motion: reduce) { .spin { animation: none; border-top-color: currentColor; opacity: 0.6; } }
-	/* All 44 at once with no scrolling: four columns on desktop, three on phones (names wrap to two lines there). */
+	/* All the languages at once with no scrolling: four columns on desktop, three on phones (names wrap to two lines there). */
 	.langs { list-style: none; margin: 4px 0 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px 8px; text-align: start; }
 	.langs li { position: relative; display: flex; align-items: center; min-width: 0; border-radius: var(--r-sm); }
 	.langs li.on { background: rgb(255 255 255 / 0.12); }
 	.pick[aria-disabled="true"] { cursor: default; }
 	.pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 0 8px; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; text-align: start; cursor: pointer; border-radius: inherit; }
-	.pick:focus-visible, .star:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-	.box { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid; }
+	.pick:focus-visible, .star:focus-visible { outline: 2px solid color-mix(in srgb, var(--text, #fff) 35%, transparent); outline-offset: 1px; }
+	.box { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: calc(4px * var(--radius-scale, 1)); border: 1.5px solid; }
 	li.on .box { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
 	.nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.star { position: relative; flex: none; display: grid; place-items: center; width: 26px; height: 26px; margin-inline-end: 2px; border: 0; border-radius: 50%; background: none; color: inherit; opacity: 0.55; cursor: pointer; }
 	li.main .star { color: var(--accent); opacity: 1; }
 	li.main .star :global(svg) { fill: currentColor; }
-	/* A 44px tap area on touch without changing the look (rows stay 30px so all 44 fit). */
+	/* A 44px tap area on touch without changing the look (rows stay 30px so they all fit). */
 	@media (pointer: coarse) { .star::before { content: ''; position: absolute; inset-block: -2px; inset-inline: -9px; } }
 	.hint { margin-top: 8px; }
 	@media (max-width: 600px) {
@@ -231,6 +231,6 @@
 		.pl-title { font-size: 20px; line-height: 1.15; }
 		.pl-lead { margin: var(--s-1) 0 var(--gap); }
 		.star { width: 18px; height: 22px; margin-inline-end: 0; }
-		.nm { white-space: normal; text-overflow: clip; overflow-wrap: normal; hyphens: auto; line-height: 1.15; font-size: 12px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
+		.nm { padding-top: .16em; margin-top: -.16em; white-space: normal; text-overflow: clip; overflow-wrap: normal; hyphens: auto; line-height: 1.15; font-size: 12px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
 	}
 </style>

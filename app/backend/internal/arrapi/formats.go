@@ -120,7 +120,7 @@ func (h *handler) formatSpecs(f wireFormat) []library.FormatSpec {
 		fs := library.FormatSpec{Name: s.Name, Implementation: s.Implementation, Negate: s.Negate, Required: s.Required,
 			Value: fieldText(v["value"]), Min: fieldNum(v["min"]), Max: fieldNum(v["max"]), Except: v["exceptlanguage"] == true}
 		if s.Implementation == "LanguageSpecification" {
-			fs.Language = languageCode(sideLanguages[h.side][int64(fieldNum(v["value"]))])
+			fs.Language = formatLanguageCode(sideLanguages[h.side][int64(fieldNum(v["value"]))])
 		}
 		out = append(out, fs)
 	}
@@ -193,8 +193,12 @@ func (h *handler) saveFormat(w http.ResponseWriter, r *http.Request, id int64) {
 		return
 	}
 	f := pushedFormat{ID: id, Side: h.side, Name: in.Name, Body: string(raw)}
+	var same map[int64][]string // the traits that were this format before
 	if id != 0 {
 		old, err := formatRow(ctx, h.Store.Read(), h.side, id)
+		if err == nil {
+			same, err = h.formatKeys(ctx, []pushedFormat{old})
+		}
 		if err != nil {
 			internalError(w, err)
 			return
@@ -213,7 +217,7 @@ func (h *handler) saveFormat(w http.ResponseWriter, r *http.Request, id int64) {
 		refuse(w, failure{PropertyName: "Name", ErrorMessage: "Must be unique", AttemptedValue: f.Name})
 		return
 	}
-	specs, kinds := library.ConvertFormat(h.side, h.formatSpecs(in), library.ConvertOptions{MoreKinds: true})
+	specs, kinds := library.ConvertFormat(h.side, h.formatSpecs(in))
 	if len(kinds) > 0 {
 		f.Skipped = "it tests " + strings.Join(kinds, ", ") + ", which HolyArrs cannot test"
 		log.Printf("arrapi: %s format %q becomes no trait: %s", h.side, clipName(f.Name), f.Skipped)
@@ -245,6 +249,18 @@ func (h *handler) saveFormat(w http.ResponseWriter, r *http.Request, id int64) {
 			return
 		}
 		f.TraitID = trait
+		// Imported profiles may still score the import's trait for this
+		// format: it follows what the app sends.
+		if id == 0 {
+			same, err = h.formatKeys(ctx, []pushedFormat{f})
+		}
+		if err == nil {
+			err = library.SetTraitSpecs(ctx, h.Store, same[f.ID], specs, by)
+		}
+		if err != nil {
+			internalError(w, err)
+			return
+		}
 	}
 	code := http.StatusAccepted
 	if id == 0 {

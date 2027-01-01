@@ -19,13 +19,15 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources/cards"
 )
 
 var version = "0.0.0-skeleton"
 
 type config struct {
-	ConfigDir string
-	Addr      string
+	ConfigDir    string
+	Addr         string
+	RequestsAddr string
 	// Skeleton setup: one Source, one Downloader, one movie Library folder.
 	SourceURL string
 	QbitURL   string
@@ -40,6 +42,11 @@ type config struct {
 	urlBaseFlag bool
 	// PluginListURL is the https base of the signed plugin list.
 	PluginListURL string
+	// CardListURL is the signed site card list.
+	CardListURL string
+	// ThemeListURL is the https base of the signed theme list; empty
+	// leaves theme packs to offline import only.
+	ThemeListURL string
 }
 
 func env(key, def string) string {
@@ -67,8 +74,9 @@ const defaultPort = "6262"
 // EnvAddr sets the listen address (such as :8080) and EnvPort only its port
 // (such as 8080). -addr wins over both, and EnvAddr over EnvPort.
 const (
-	EnvAddr = "HOLYARRS_ADDR"
-	EnvPort = "HOLYARRS_PORT"
+	EnvAddr         = "HOLYARRS_ADDR"
+	EnvPort         = "HOLYARRS_PORT"
+	EnvRequestsAddr = "HOLYARRS_REQUESTS_ADDR"
 )
 
 // envListenAddr is the listen address from EnvAddr or EnvPort, or the
@@ -106,6 +114,7 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 	var c config
 	fs.StringVar(&c.ConfigDir, "config", "/config", "folder for the database and settings (must be on local disk)")
 	fs.StringVar(&c.Addr, "addr", ":"+defaultPort, "address to listen on ("+EnvAddr+", or "+EnvPort+" for the port only)")
+	fs.StringVar(&c.RequestsAddr, "requests-addr", env(EnvRequestsAddr, ""), "optional second address to listen on, for people who only ask for titles ("+EnvRequestsAddr+")")
 	fs.StringVar(&c.SourceURL, "source-url", env("HOLYARRS_SOURCE_URL", ""), "Torznab Source to add on start (no key)")
 	fs.StringVar(&c.QbitURL, "qbittorrent-url", env("HOLYARRS_QBITTORRENT_URL", ""), "qBittorrent Web UI to add on start")
 	fs.StringVar(&c.Movies, "movies", env("HOLYARRS_MOVIES", ""), "movie Library folder to add on start")
@@ -113,6 +122,8 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 	fs.BoolVar(&c.SafeMode, "safe-mode", envOn(EnvSafeMode), "start only the core: sign-in, the Library, settings, backups and health ("+EnvSafeMode+"=1)")
 	fs.StringVar(&c.URLBase, "url-base", env(webserver.URLBaseEnv, ""), "serve under this path behind a reverse proxy, such as /holyarrs ("+webserver.URLBaseEnv+")")
 	fs.StringVar(&c.PluginListURL, "plugin-list-url", env("HOLYARRS_PLUGIN_LIST_URL", defaultPluginListURL), "https base of the signed plugin list (HOLYARRS_PLUGIN_LIST_URL)")
+	fs.StringVar(&c.CardListURL, "card-list-url", env("HOLYARRS_CARD_LIST_URL", cards.DefaultListURL), "signed site card list (HOLYARRS_CARD_LIST_URL)")
+	fs.StringVar(&c.ThemeListURL, "theme-list-url", env("HOLYARRS_THEME_LIST_URL", defaultThemeListURL), "https base of the signed theme list (HOLYARRS_THEME_LIST_URL)")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -128,6 +139,16 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 			return c, err
 		}
 		c.Addr = addr
+	}
+	if c.RequestsAddr = strings.TrimSpace(c.RequestsAddr); c.RequestsAddr != "" {
+		_, port, err := net.SplitHostPort(c.RequestsAddr)
+		if err == nil {
+			err = validPort(port)
+		}
+		if err != nil {
+			fmt.Fprintf(errOut, "%s=%q is not a listen address such as :8090 or 127.0.0.1:8090\n", EnvRequestsAddr, c.RequestsAddr)
+			return c, err
+		}
 	}
 	base, err := webserver.CleanURLBase(c.URLBase)
 	if err != nil {

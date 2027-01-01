@@ -42,9 +42,18 @@ type UserView struct {
 	// MaxRating is a Kid's age-rating limit ("" for no limit).
 	MaxRating     string `json:"max_rating"`
 	RatingCountry string `json:"rating_country"`
+	// HiddenParts are the Library parts (movies, shows, music) this person
+	// never sees (#1346); always empty for the owner.
+	HiddenParts []string `json:"hidden_parts"`
+	// PersonalView limits this member's Calendar and Coming this week to
+	// their own titles.
+	PersonalView bool `json:"personal_view"`
 	// OffReason is the kind of media server (jellyfin or emby) their linked
 	// account was removed on, when that turned them off; "" otherwise.
 	OffReason string `json:"off_reason"`
+	// Email is where messages reach them, only for people the caller may
+	// change; left out for the others.
+	Email *string `json:"email,omitempty"`
 }
 
 // LinkView is an outside account linked to a user.
@@ -58,9 +67,9 @@ type LinkView struct {
 func (a *Auth) SkipLocal() bool { return a.skipBlocksKids(context.Background()) }
 
 // OutsideJoinOpen says new people can join by signing in with Plex,
-// Jellyfin, Emby or single sign-on.
+// Jellyfin, Emby, Silo or single sign-on.
 func (a *Auth) OutsideJoinOpen(ctx context.Context) bool {
-	for _, p := range []string{ProviderPlex, ProviderJellyfin, ProviderEmby} {
+	for _, p := range outsideWays {
 		if v := a.way(ctx, p); v.On && v.Join != JoinNobody {
 			return true
 		}
@@ -104,7 +113,7 @@ func kidLimit(role, max, country string, perms []webserver.Perm, skipLocal bool)
 		// A Kid may only ask: any other permission would open routes
 		// (live events, downloads, history, jobs) the limit does not cover.
 		for _, p := range perms {
-			if p != webserver.PermAsk && p != webserver.PermAskFourK && p != webserver.PermAutoApprove && p != webserver.PermAutoApproveFourK {
+			if p != webserver.PermAsk && p != webserver.PermAskFourK && p != webserver.PermAutoApprove && p != webserver.PermAutoApproveShows && p != webserver.PermAutoApproveFourK {
 				return "", "", errors.New("A Kid account can only ask for titles.")
 			}
 		}
@@ -142,6 +151,20 @@ func (a *Auth) listUsers(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		serverError(w, "users", err)
 		return
+	}
+	if a.emails.All != nil {
+		emails, err := a.emails.All(r.Context())
+		if err != nil {
+			serverError(w, "users", err)
+			return
+		}
+		by, _ := webserver.From(r.Context())
+		for i, u := range out {
+			if refuseEdit(by, u.ID, u.Role) == "" {
+				email := emails[u.ID]
+				out[i].Email = &email
+			}
+		}
 	}
 	people, err := a.newPeopleView(r.Context())
 	if err != nil {
@@ -186,12 +209,25 @@ func readPerms(raw []string) ([]webserver.Perm, error) {
 // control scope included, so an API key may invite or promote an admin
 // only when it holds the control scope itself. The admin scope does not
 // imply control. It writes 403 and returns false otherwise.
-func mayMakeAdmin(w http.ResponseWriter, by webserver.Caller) bool {
+func MayMakeAdmin(w http.ResponseWriter, by webserver.Caller) bool {
 	if by.Via == "api_key" && !webserver.ScopesCover(by.Scopes, webserver.ScopeControl) {
 		fail(w, http.StatusForbidden, "making an admin with an API key needs the control scope")
 		return false
 	}
 	return true
+}
+
+// refuseEdit says why the caller may not change this person, "" when they may.
+func refuseEdit(by webserver.Caller, id int64, role string) string {
+	switch {
+	case role == webserver.RoleOwner:
+		return "the owner cannot be changed here; use the reset-owner command to change the owner"
+	case by.Role != webserver.RoleOwner && role != webserver.RoleMember:
+		return "only the owner can change an admin"
+	case id == by.UserID:
+		return "you cannot change your own role or permissions"
+	}
+	return ""
 }
 
 func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
@@ -210,6 +246,9 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 		State         *string   `json:"state"`
 		MaxRating     *string   `json:"max_rating"`
 		RatingCountry *string   `json:"rating_country"`
+		HiddenParts   *[]string `json:"hidden_parts"`
+		PersonalView  *bool     `json:"personal_view"`
+		Email         *string   `json:"email"` // left out: unchanged, "": none
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&body); err != nil {
 		fail(w, http.StatusBadRequest, `send {"role": "...", "perms": [...], "state": "active|disabled"}`)
@@ -224,19 +263,11 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 		serverError(w, "edit user", err)
 		return
 	}
-	if role == webserver.RoleOwner {
-		fail(w, http.StatusForbidden, "the owner cannot be changed here; use the reset-owner command to change the owner")
+	if why := refuseEdit(by, id, role); why != "" {
+		fail(w, http.StatusForbidden, why)
 		return
 	}
 	oldRating, oldCountry := maxRating, country
-	if by.Role != webserver.RoleOwner && role != webserver.RoleMember {
-		fail(w, http.StatusForbidden, "only the owner can change an admin")
-		return
-	}
-	if id == by.UserID {
-		fail(w, http.StatusForbidden, "you cannot change your own role or permissions")
-		return
-	}
 	newRole, newState, perms := role, state, parsePerms(permsRaw)
 	if body.Role != nil {
 		if *body.Role != webserver.RoleAdmin && *body.Role != webserver.RoleMember {
@@ -273,7 +304,7 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if newRole == webserver.RoleAdmin && role != webserver.RoleAdmin && !mayMakeAdmin(w, by) {
+	if newRole == webserver.RoleAdmin && role != webserver.RoleAdmin && !MayMakeAdmin(w, by) {
 		return
 	}
 	if err := mayGrant(by, newRole, perms); err != nil {
@@ -281,9 +312,27 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := json.Marshal(webserver.Actor(r.Context()))
+	newEmail := false
 	err = a.s.WriteCore(r.Context(), func(tx *sql.Tx) error {
+		if body.Email != nil && a.emails.Save != nil {
+			var err error
+			if newEmail, err = a.emails.Save(tx, id, strings.TrimSpace(*body.Email)); err != nil {
+				return err
+			}
+		}
 		if err := updateUserRow(r.Context(), tx, newRole, permsJSON(perms), newState, maxRating, country, database.FormatTime(a.now()), string(actor), id); err != nil {
 			return err
+		}
+		if body.HiddenParts != nil {
+			hidden, _ := json.Marshal(metadata.CleanHidden(*body.HiddenParts))
+			if err := setUserHidden(r.Context(), tx, string(hidden), id); err != nil {
+				return err
+			}
+		}
+		if body.PersonalView != nil {
+			if err := setUserPersonalView(r.Context(), tx, *body.PersonalView, id); err != nil {
+				return err
+			}
 		}
 		if newState != "active" {
 			// A disabled person is signed out everywhere and their keys stop.
@@ -294,6 +343,10 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, ErrEmail) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "code": "email"})
+		return
+	}
 	if err != nil {
 		serverError(w, "edit user", err)
 		return
@@ -315,6 +368,15 @@ func (a *Auth) editUser(w http.ResponseWriter, r *http.Request) {
 	}
 	if maxRating != oldRating || country != oldCountry {
 		what = append(what, "age-rating limit")
+	}
+	if body.HiddenParts != nil {
+		what = append(what, "Library access")
+	}
+	if body.PersonalView != nil {
+		what = append(what, "personal view")
+	}
+	if newEmail {
+		what = append(what, "email")
 	}
 	if len(what) > 0 {
 		a.accountEvent(r, id, "edited", byName(r)+" changed "+a.userName(r.Context(), id)+": "+strings.Join(what, ", "),

@@ -45,9 +45,29 @@ func newOpenSubtitles(c *client) *openSubtitles {
 }
 
 // osStatus reads the site's own error answers. A 406 means no downloads are
-// left today and carries the time the count resets.
+// left today and carries the time the count resets. The sign-in answers a wrong
+// username or password with 400, not 401.
+//
+// Only the sign-in and a call carrying its token can say the account details
+// are wrong. The site also answers 401 or 403 when it throttles or blocks the
+// API key for a while, or when the gateway in front of it turns a call away,
+// and then two accounts fail in the same second. Those rest the site briefly
+// as refused, so a working login is not paused for half a day.
 func osStatus(resp *http.Response, body []byte) error {
-	if resp.StatusCode != http.StatusNotAcceptable {
+	code := resp.StatusCode
+	signIn := resp.Request != nil && strings.HasSuffix(resp.Request.URL.Path, "/login")
+	withToken := resp.Request != nil && resp.Request.Header.Get("Authorization") != ""
+	switch {
+	case signIn && (code == http.StatusBadRequest || code == http.StatusUnauthorized):
+		return &Error{Kind: KindLoginRefused, Msg: resp.Status}
+	case withToken && code == http.StatusUnauthorized:
+		// The token was refused. Download signs in again once, and a refusal
+		// of the fresh token stays a refused login.
+		return &Error{Kind: KindLoginRefused, Msg: resp.Status}
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return &Error{Kind: KindRefused, Msg: "the site turned the call away for now (" + resp.Status + ")"}
+	}
+	if code != http.StatusNotAcceptable {
 		return nil
 	}
 	var q struct {
@@ -261,7 +281,7 @@ func (o *openSubtitles) Search(ctx context.Context, q Query) ([]Candidate, error
 			c.MatchedByID = (imdb > 0 && f.IMDbID == imdb) || (tmdb > 0 && f.TMDBID == tmdb)
 		}
 		if a.MovieHashMatch && q.Hash != "" {
-			c.MatchedByID = true
+			c.MatchedByID, c.HashMatch = true, true
 		}
 		out = append(out, c)
 	}
@@ -292,7 +312,11 @@ func (o *openSubtitles) signIn(ctx context.Context, fresh bool) (string, error) 
 	if err != nil {
 		var se *Error
 		if errors.As(err, &se) && se.Kind == KindLoginRefused {
-			return "", &Error{Kind: KindLoginRefused, Msg: "the site refused the username, password or API key"}
+			msg := "the site refused the username, password or API key"
+			if strings.Contains(o.c.cfg.Username, "@") {
+				msg = "the site refused the sign-in: use your OpenSubtitles.com username, not your email"
+			}
+			return "", &Error{Kind: KindLoginRefused, Msg: msg, Status: se.Status, Said: se.Said}
 		}
 		return "", err
 	}
@@ -310,6 +334,13 @@ func (o *openSubtitles) signIn(ctx context.Context, fresh bool) (string, error) 
 	}
 	o.token, o.tokenAt, o.vip = res.Token, time.Now(), res.User.VIP
 	return o.token, nil
+}
+
+// CheckSignIn signs in, or reuses a recent sign-in, so a site test can show a
+// wrong username or password that a search alone never uses.
+func (o *openSubtitles) CheckSignIn(ctx context.Context) error {
+	_, err := o.signIn(ctx, false)
+	return err
 }
 
 func (o *openSubtitles) Download(ctx context.Context, c Candidate) ([]byte, error) {
@@ -363,6 +394,17 @@ type subdl struct{ c *client }
 // serves them itself.
 const subdlDownloadHost = "https://dl.subdl.com"
 
+// sdPerPage is subdl's own cap per page; sdPages is how many pages one search reads.
+const sdPerPage, sdPages = 30, 2
+
+// sdMustStop reports whether a failed later page must fail the whole search:
+// a cancelled search, a refused key or a slow-down request. Other failures keep
+// what the first page found.
+func sdMustStop(ctx context.Context, err error) bool {
+	var e *Error
+	return ctx.Err() != nil || (errors.As(err, &e) && (e.Kind == KindRateLimited || e.Kind == KindLoginRefused))
+}
+
 type sdSub struct {
 	ReleaseName string `json:"release_name"`
 	Name        string `json:"name"`
@@ -374,6 +416,13 @@ type sdSub struct {
 	Episode     *int   `json:"episode"`
 	HI          bool   `json:"hi"`
 	FullSeason  bool   `json:"full_season"`
+}
+
+// sdLink is the part of a link that names the subtitle. What follows a "?" can
+// change while the subtitle stays the same; Download adds what the site needs.
+func sdLink(link string) string {
+	link, _, _ = strings.Cut(link, "?")
+	return link
 }
 
 func (s *subdl) Search(ctx context.Context, q Query) ([]Candidate, error) {
@@ -397,8 +446,7 @@ func (s *subdl) Search(ctx context.Context, q Query) ([]Candidate, error) {
 	v := url.Values{}
 	v.Set("api_key", s.c.cfg.Key)
 	v.Set("languages", strings.Join(codes, ","))
-	v.Set("subs_per_page", "30")
-	v.Set("hi", "1")
+	v.Set("subs_per_page", strconv.Itoa(sdPerPage))
 	switch q.Kind {
 	case "episode":
 		if q.Season <= 0 || q.Episode <= 0 {
@@ -425,38 +473,65 @@ func (s *subdl) Search(ctx context.Context, q Query) ([]Candidate, error) {
 	default:
 		return nil, nil
 	}
-	body, err := s.c.get(ctx, "/subtitles?"+v.Encode(), "application/json", maxSearchBody, true)
-	if err != nil || body == nil {
-		return nil, err
-	}
-	var res struct {
-		Status  *bool  `json:"status"`
-		Error   string `json:"error"`
-		Results []struct {
-			Name string `json:"name"`
-			Year int    `json:"year"`
-		} `json:"results"`
-		Subtitles []sdSub `json:"subtitles"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, unreadable("search", err)
-	}
-	if res.Status != nil && !*res.Status {
-		msg := strings.ToLower(res.Error)
-		switch {
-		case strings.Contains(msg, "api") && (strings.Contains(msg, "key") || strings.Contains(msg, "invalid")):
-			return nil, &Error{Kind: KindLoginRefused, Msg: "the site refused the API key"}
-		case strings.Contains(msg, "limit"):
-			return nil, &Error{Kind: KindRateLimited, Msg: "the site asked HolyArrs to slow down"}
-		}
-		return nil, nil // the site reports nothing found this way
-	}
+	// subdl gives at most 30 subtitles a page, both kinds mixed. A full first
+	// page gets one more, so a popular title still shows its later ones.
+	var subs []sdSub
 	title, year := q.Title, q.Year
-	if len(res.Results) > 0 {
-		title, year = res.Results[0].Name, res.Results[0].Year
+	for page := 1; page <= sdPages; page++ {
+		if page > 1 {
+			v.Set("page", strconv.Itoa(page))
+		}
+		body, err := s.c.get(ctx, "/subtitles?"+v.Encode(), "application/json", maxSearchBody, true)
+		if page > 1 && (err != nil || body == nil) && !sdMustStop(ctx, err) {
+			break // keep what the first page found
+		}
+		if err != nil || body == nil {
+			return nil, err
+		}
+		var res struct {
+			Status  *bool  `json:"status"`
+			Error   string `json:"error"`
+			Results []struct {
+				Name string `json:"name"`
+				Year int    `json:"year"`
+			} `json:"results"`
+			Subtitles []sdSub `json:"subtitles"`
+		}
+		if err := json.Unmarshal(body, &res); err != nil {
+			if page > 1 {
+				break
+			}
+			return nil, unreadable("search", err)
+		}
+		if res.Status != nil && !*res.Status {
+			msg := strings.ToLower(res.Error)
+			switch {
+			case strings.Contains(msg, "api") && (strings.Contains(msg, "key") || strings.Contains(msg, "invalid")):
+				return nil, &Error{Kind: KindLoginRefused, Msg: "the site refused the API key"}
+			case strings.Contains(msg, "limit"):
+				return nil, &Error{Kind: KindRateLimited, Msg: "the site asked HolyArrs to slow down"}
+			}
+			if page > 1 {
+				break
+			}
+			return nil, nil // the site reports nothing found this way
+		}
+		if page == 1 && len(res.Results) > 0 {
+			title, year = res.Results[0].Name, res.Results[0].Year
+		}
+		subs = append(subs, res.Subtitles...)
+		if len(res.Subtitles) < sdPerPage {
+			break
+		}
 	}
-	out := make([]Candidate, 0, len(res.Subtitles))
-	for _, x := range res.Subtitles {
+	out := make([]Candidate, 0, len(subs))
+	seen := map[string]bool{}
+	for _, x := range subs {
+		x.URL = sdLink(x.URL)
+		if seen[x.URL] {
+			continue
+		}
+		seen[x.URL] = true
 		if !strings.HasPrefix(x.URL, "/") || strings.HasPrefix(x.URL, "//") || len(x.URL) > 300 || x.FullSeason {
 			continue
 		}
@@ -484,16 +559,18 @@ func (s *subdl) Search(ctx context.Context, q Query) ([]Candidate, error) {
 }
 
 func (s *subdl) Download(ctx context.Context, c Candidate) ([]byte, error) {
-	if !strings.HasPrefix(c.Link, "/") || strings.HasPrefix(c.Link, "//") {
+	link := sdLink(c.Link)
+	if !strings.HasPrefix(link, "/") || strings.HasPrefix(link, "//") {
 		return nil, &Error{Kind: KindUnreadable, Msg: "the site sent a link HolyArrs cannot follow"}
 	}
+	account := url.Values{"api_key": {s.c.cfg.Key}}.Encode()
 	if strings.EqualFold(s.c.base.Host, "api.subdl.com") {
-		return s.c.fetch(ctx, subdlDownloadHost+c.Link, maxDownloadBody)
+		return s.c.fetch(ctx, subdlDownloadHost+link+"?"+account, maxDownloadBody)
 	}
 	// On our own server, as in tests and the lab, the zip sits on the same host
 	// beside the API path.
 	u := *s.c.base
-	u.Path, u.RawQuery = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/api/v1")+c.Link, ""
+	u.Path, u.RawQuery = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/api/v1")+link, account
 	return s.c.do(ctx, http.MethodGet, u.String(), nil, nil, "", maxDownloadBody, false)
 }
 

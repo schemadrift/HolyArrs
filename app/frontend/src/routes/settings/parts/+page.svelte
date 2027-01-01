@@ -20,6 +20,7 @@
 	import { plainMessage as message } from '#lib/core/settings.ts';
 	import { ago } from '#lib/core/format.ts';
 	import { live } from '#lib/core/live.svelte.ts';
+	import { pollVisible } from '#lib/core/loader.ts';
 	import { session } from '#lib/core/session.svelte.ts';
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import type { EventRecord } from '#lib/core/types.ts';
@@ -55,10 +56,10 @@
 	onMount(() => {
 		if (!allowed) return;
 		void load();
-		const timer = setInterval(load, 15000);
+		const stop = pollVisible(load, 15000);
 		const offs = [live.on('health', load)];
 		return () => {
-			clearInterval(timer);
+			stop();
 			offs.forEach((off) => off());
 		};
 	});
@@ -140,9 +141,9 @@
 	});
 </script>
 
-<svelte:head><title>{t('settings.parts.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.parts.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.parts.title')} />
+<PageHeader title={t('core.settings.parts.label')} />
 
 {#if !allowed}
 	<p class="notice warn">{t('settings.parts.ownerOnly')}</p>

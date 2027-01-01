@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +106,36 @@ func (h *handler) languageProfiles(w http.ResponseWriter, _ *http.Request) {
 	english := map[string]any{"id": 1, "name": "English"}
 	writeJSON(w, http.StatusOK, []map[string]any{{"id": 1, "name": "English", "upgradeAllowed": false, "cutoff": english,
 		"languages": []map[string]any{{"language": english, "allowed": true}}}})
+}
+
+// languages lists the side's languages by id, as the old apps' language
+// list does. Recyclarr reads it before it syncs profiles.
+func (h *handler) languages(w http.ResponseWriter, _ *http.Request) {
+	ids := make([]int64, 0, len(sideLanguages[h.side]))
+	for id := range sideLanguages[h.side] {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		n := sideLanguages[h.side][id]
+		out = append(out, map[string]any{"id": id, "name": n, "nameLower": strings.ToLower(n)})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// oneLanguage answers one language of the side by its id, in the same
+// form the list has. A client that holds a language id from a file or a
+// profile asks for its name this way.
+func (h *handler) oneLanguage(w http.ResponseWriter, r *http.Request) {
+	// Not pathID: Unknown is 0, and Any and Original are below zero.
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	n, found := sideLanguages[h.side][id]
+	if err != nil || !found {
+		notFound(w)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "name": n, "nameLower": strings.ToLower(n)})
 }
 
 type tag struct {

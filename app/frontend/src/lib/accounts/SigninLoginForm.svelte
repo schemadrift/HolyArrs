@@ -9,7 +9,7 @@
 
 	type Props = {
 		mode: 'setup' | 'code' | 'login';
-		via: 'choose' | 'password' | 'jellyfin' | 'emby';
+		via: 'choose' | 'password' | 'jellyfin' | 'emby' | 'silo';
 		name: string;
 		// First run only: the owner's display name, filled from the name until edited.
 		display?: string;
@@ -30,9 +30,9 @@
 		tileWay: boolean;
 		failN: number;
 		minLength: number;
-		wayWord: Record<'jellyfin' | 'emby', string>;
+		wayWord: Record<'jellyfin' | 'emby' | 'silo', string>;
 		submit: (e: SubmitEvent) => void;
-		pick: (w: 'choose' | 'password' | 'jellyfin' | 'emby') => void;
+		pick: (w: 'choose' | 'password' | 'jellyfin' | 'emby' | 'silo') => void;
 	};
 	let { mode, via, name = $bindable(), display = $bindable(''), avatar = $bindable(null), edit = false, setupLook = false, currentPic = null, avatarGone = $bindable(false), pw = $bindable(), pwAgain = $bindable(), showPw = $bindable(), error, waiting, busy, tileWay, failN, minLength, wayWord, submit, pick }: Props = $props();
 	// A kept display name that differs from the username (after a reload) counts as edited.
@@ -47,8 +47,8 @@
 	let picError = $state('');
 	// The picked file while the crop shows.
 	let cropping = $state<File | null>(null);
-	// The circle's size, the same while cropping (180 px on the desktop card, 150 px otherwise).
-	const picSize = typeof matchMedia === 'function' && matchMedia('(min-width: 1100px)').matches ? 164 : 150;
+	// The crop circle's size: the avatar's own (164 px on the desktop card, 150 px otherwise), or 120 px on a short desktop window, where the 84 px avatar is too small to crop in. Read when the crop opens.
+	const picSize = () => (!matchMedia('(min-width: 1100px)').matches ? 150 : matchMedia('(max-height: 890px)').matches ? 120 : 164);
 	const initials = $derived(
 		(display.trim() || name.trim())
 			.split(/\s+/)
@@ -108,9 +108,9 @@
 	{#if mode === 'setup'}
 		<div class="acct-grid">
 			<div class="pic">
-				<!-- A picked photo is cropped right here: the circle shows it, the controls take the hint's fixed space, so nothing else moves. -->
+				<!-- A picked photo is cropped right here: the circle shows it, the controls take the hint's fixed space, so nothing else moves (on a short desktop window the crop is a little taller). -->
 				{#if cropping}
-					<AvatarCrop file={cropping} size={picSize} oncancel={() => { cropping = null; refocus(); }} onfail={() => { cropping = null; picError = t('welcome.account.picType'); refocus(); }} ondone={cropped} />
+					<AvatarCrop file={cropping} size={picSize()} oncancel={() => { cropping = null; refocus(); }} onfail={() => { cropping = null; picError = t('welcome.account.picType'); refocus(); }} ondone={cropped} />
 				{:else}
 					<button bind:this={avatarBtn} type="button" class="avatar" aria-label={t('welcome.account.picture')} onclick={() => picker?.click()} data-testid="setup-avatar">
 						{#if preview}<img src={preview} alt="" />{:else}<span class="pic-empty">{#if initials}<span class="pic-ini" aria-hidden="true">{initials}</span>{:else}<Icon name="user" size={40} />{/if}</span>{/if}<span class="pic-hover" aria-hidden="true"><Icon name="image" size={28} /></span>
@@ -132,7 +132,7 @@
 					<label for="password">{t('accounts.signin.passwordLabel')}</label>
 					<div class="pw">
 						<input id="password" class="input" type={showPw ? 'text' : 'password'} bind:value={pw} autocomplete="new-password" placeholder={edit ? t('welcome.account.keepPasswordHint') : t('accounts.signin.atLeast', { n: minLength })} required={!edit} />
-						<IconButton tabindex={-1} icon={showPw ? 'eyeOff' : 'eye'} label={t('accounts.signin.showPasswordLabel')} aria-pressed={showPw} onclick={() => (showPw = !showPw)} />
+						<IconButton tabindex={-1} icon={showPw ? 'eyeOff' : 'eye'} tipSide="below-end" label={t('accounts.signin.showPasswordLabel')} aria-pressed={showPw} onclick={() => (showPw = !showPw)} />
 					</div>
 				</div>
 				<div class="field">
@@ -151,7 +151,7 @@
 		<label for="password">{t('accounts.signin.passwordLabel')}</label>
 		<div class="pw">
 			<input id="password" class="input" type={showPw ? 'text' : 'password'} bind:value={pw} autocomplete="current-password" required />
-			<IconButton tabindex={-1} icon={showPw ? 'eyeOff' : 'eye'} label={t('accounts.signin.showPasswordLabel')} aria-pressed={showPw} onclick={() => (showPw = !showPw)} />
+			<IconButton tabindex={-1} icon={showPw ? 'eyeOff' : 'eye'} tipSide="below-end" label={t('accounts.signin.showPasswordLabel')} aria-pressed={showPw} onclick={() => (showPw = !showPw)} />
 		</div>
 	</div>
 	</div>
@@ -161,10 +161,10 @@
 	{/if}
 	<div class="submit" use:pixelTrail={{ selector: '.ui-btn', busy: busy && !tileWay, fail: tileWay ? 0 : failN }}>
 		<Button variant="primary" size="lg" full type="submit" disabled={waiting > 0} {busy}>
-			{mode === 'setup' ? (edit ? t('welcome.account.saveContinue') : t('welcome.account.createContinue')) : via === 'jellyfin' || via === 'emby' ? t('accounts.signin.signInWith', { way: wayWord[via] }) : setupLook ? t('welcome.account.signInContinue') : t('accounts.signin.signIn')}
+			{mode === 'setup' ? (edit ? t('welcome.account.saveContinue') : t('welcome.account.createContinue')) : via === 'jellyfin' || via === 'emby' || via === 'silo' ? t('accounts.signin.signInWith', { way: wayWord[via] }) : setupLook ? t('welcome.account.signInContinue') : t('accounts.signin.signIn')}
 		</Button>
 	</div>
-	{#if mode === 'login' && (via === 'jellyfin' || via === 'emby')}
+	{#if mode === 'login' && (via === 'jellyfin' || via === 'emby' || via === 'silo')}
 		<button class="link" type="button" onclick={() => pick('choose')}>{t('accounts.signin.other')}</button>
 	{/if}
 </form>
@@ -224,6 +224,14 @@
 		.acct-in.acct-in .fields :global(.input) { height: 56px; min-height: 56px; font-size: 17px; }
 			.acct-in .submit { margin-top: 36px; }
 		}
+	/* Short desktop windows (the full-size step with an error showing needs 890 px): a smaller picture and closer rows, so nothing has to scroll. */
+	@media (min-width: 1100px) and (max-height: 890px) {
+		.acct .avatar { width: 84px; height: 84px; font-size: 28px; }
+		.acct .pic { padding-top: 0; }
+		.acct .fields { gap: 12px 24px; }
+		.acct.acct.acct .fields :global(.input.input) { height: 44px; min-height: 44px; }
+		.acct .form-error { margin-block: 8px 0; }
+	}
 	@media (max-width: 600px) {
 		.acct-grid { grid-template-columns: 1fr; gap: var(--gap-field, 16px); }
 		.acct-in .fields { grid-template-columns: 1fr; }
@@ -247,7 +255,7 @@
 	.form-error {
 		margin-top: var(--gap, 20px);
 		padding: 10px 14px;
-		border-radius: 12px;
+		border-radius: var(--r-card);
 		background: rgb(255 69 58 / 0.12);
 		border: 1px solid rgb(255 69 58 / 0.26);
 		color: #ffb3ad;

@@ -18,19 +18,31 @@ type VersionView struct {
 	PickRulesName   string   `json:"pick_rules_name"`
 	LibraryFolderID int64    `json:"library_folder_id"`
 	FolderPath      string   `json:"folder_path"`
+	DownloaderID    *int64   `json:"downloader_id,omitempty"`
+	Category        string   `json:"category,omitempty"`
 	KeepUpToDate    bool     `json:"keep_up_to_date"`
 	Edition         string   `json:"edition"`
 	AudioLanguages  []string `json:"audio_languages"`
 	// LookOnly: the Version's Library folder is look-only, so HolyArrs never
 	// changes or deletes its files.
 	LookOnly bool `json:"look_only"`
+	// NewEpisodes is what the Version does with episodes listed later:
+	// follow, want or skip.
+	NewEpisodes string `json:"new_episodes"`
+	// HandsMainTo is the Version that becomes main when this one, the main
+	// one, is removed. Left out while main can't go, and in lists.
+	HandsMainTo int64 `json:"hands_main_to,omitempty"`
 }
 
 func VersionViewOf(ctx context.Context, db database.Querier, v mediafiles.Version) VersionView {
 	out := VersionView{ID: v.ID, Label: v.Label, Main: v.IsMain, PickRulesID: v.PickRulesID, LibraryFolderID: v.LibraryFolderID,
-		KeepUpToDate: v.KeepUpToDate, Edition: v.Edition, AudioLanguages: v.AudioLanguages}
+		KeepUpToDate: v.KeepUpToDate, Edition: v.Edition, AudioLanguages: v.AudioLanguages, DownloaderID: v.DownloaderID, Category: v.Category}
 	if out.AudioLanguages == nil {
 		out.AudioLanguages = []string{}
+	}
+	out.NewEpisodes = "follow"
+	if v.NewEpisodes != nil {
+		out.NewEpisodes = *v.NewEpisodes
 	}
 	m, _ := ctx.Value(lookupMemoKey{}).(*lookupMemo)
 	if path, ok := m.folder(ctx, db, v.LibraryFolderID); ok {
@@ -87,8 +99,20 @@ func (m *lookupMemo) folder(ctx context.Context, db database.Querier, id int64) 
 	}
 	return memoRead(seen, id, func() (string, bool) {
 		var lf mediafiles.LibraryFolder
-		err := database.Get(ctx, db, "library_folders", id, &lf)
-		return lf.Path, err == nil
+		if err := database.Get(ctx, db, "library_folders", id, &lf); err != nil {
+			if m != nil {
+				m.looks[id] = nil
+			}
+			return "", false
+		}
+		if m != nil {
+			flag := ""
+			if lf.LookOnly {
+				flag = "1"
+			}
+			m.looks[id] = &flag
+		}
+		return lf.Path, true
 	})
 }
 

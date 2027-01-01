@@ -3,6 +3,7 @@ package requests
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"log"
 	"slices"
@@ -33,6 +34,9 @@ var (
 // takes the new albums too); an artist already in the Library is asked only
 // for the albums it does not keep up to date yet.
 func (s *Service) AskArtist(ctx context.Context, p Person, id string, albums []string) (Result, error) {
+	if err := partHidden(p, "artist"); err != nil {
+		return Result{}, err
+	}
 	if p.MaxRating != "" {
 		return Result{}, overLimit(p, "artist", "")
 	}
@@ -47,6 +51,9 @@ func (s *Service) AskArtist(ctx context.Context, p Person, id string, albums []s
 // (a MusicBrainz release id) per album where the person picked one; the
 // approval chooses that edition for the album.
 func (s *Service) AskArtistEditions(ctx context.Context, p Person, id string, albums []string, editions map[string]string) (Result, error) {
+	if err := partHidden(p, "artist"); err != nil {
+		return Result{}, err
+	}
 	if p.MaxRating != "" {
 		return Result{}, overLimit(p, "artist", "")
 	}
@@ -138,7 +145,7 @@ func (s *Service) askArtist(ctx context.Context, p Person, mbid string, albums [
 		if err := s.checkLimit(ctx, tx, p, KindMusic); err != nil {
 			return err
 		}
-		if _, err := database.Insert(tx, "asks", viaPlugin(ctx, &a), p.actor()); err != nil {
+		if _, err := database.Insert(tx, "asks", viaPlugin(ctx, withFolder(ctx, &a)), p.actor()); err != nil {
 			return err
 		}
 		_, err = tx.Exec(askArtistSQL, a.ID, p.UserID, database.FormatTime(now))
@@ -152,14 +159,14 @@ func (s *Service) askArtist(ctx context.Context, p Person, mbid string, albums [
 	}
 	s.event(ctx, &domain.Event{Actor: p.actor(), Kind: domain.EventAskMade, Summary: p.Name + " asked for " + label(a),
 		Data: map[string]any{"ask_id": a.ID, "artist": a.Ref, "albums": albumWords(a.Albums), "asked_by": p.Name, "asked_by_ids": []int64{p.UserID}}, GroupKey: groupKey(a.ID)})
-	if s.autoApproves(ctx, p, false) {
+	if s.autoApproves(ctx, p, false, false) {
 		if got, _, err := s.decide(ctx, a.ID, p, ApproveOptions{}, true); err == nil {
 			return Result{Ask: got}, nil
 		} else {
 			log.Printf("asks: auto-approve %s: %v", a.Name, err)
 		}
 	}
-	s.tellStaff(ctx, a, p)
+	s.tellStaff(ctx, a, p, "")
 	s.changed(ctx, a.ID)
 	return Result{Ask: a}, nil
 }
@@ -319,17 +326,39 @@ func musicReady(ctx context.Context, db querier, titleID int64, albums []string,
 	if err != nil || len(parts) == 0 || (len(albums) > 0 && len(parts) < len(albums)) {
 		return false, err
 	}
-	for _, p := range parts {
+	partIDs := make([]int64, len(parts))
+	for i, p := range parts {
+		partIDs[i] = p.ID
+	}
+	rawParts, err := json.Marshal(partIDs)
+	if err != nil {
+		return false, err
+	}
+	var mainVersionID int64
+	if err := db.QueryRowContext(ctx, musicReadyMainVersionSQL, titleID).Scan(&mainVersionID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	rows, err := db.QueryContext(ctx, musicReadyPartsSQL, mainVersionID, string(rawParts))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	readyParts := 0
+	for rows.Next() {
+		var partID int64
 		var tracks, ready int
-		err := db.QueryRowContext(ctx, musicReadySQL, p.ID).Scan(&tracks, &ready)
-		if err != nil {
+		if err := rows.Scan(&partID, &tracks, &ready); err != nil {
 			return false, err
 		}
 		if tracks == 0 || ready < tracks {
 			return false, nil
 		}
+		readyParts++
 	}
-	return true, nil
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return readyParts == len(parts), nil
 }
 
 // addArtistForAsk adds the asked-for artist (or finds it in the Library)
@@ -451,7 +480,7 @@ func (s *Service) addArtistForAsk(ctx context.Context, a domain.Ask, set Setting
 		if ed := askedEdition(p.SourceIDs["musicbrainz"], a.Albums); ed != "" {
 			// The edition picked on the album page; an edition the source no
 			// longer lists leaves the usual choice.
-			if _, err := s.Library.ChooseEdition(ctx, p.ID, ed, by.actor()); err != nil {
+			if _, err := s.Library.ChooseEditionKeepingFiles(ctx, p.ID, ed, by.actor()); err != nil {
 				log.Printf("asks: edition %s of %s: %v", ed, p.Name, err)
 			}
 		}
@@ -469,7 +498,7 @@ func (s *Service) addArtistForAsk(ctx context.Context, a domain.Ask, set Setting
 // readyArtists finds approved artist asks whose asked-for albums are all
 // in the Library (every track has a file).
 func (s *Service) readyArtists(ctx context.Context) ([]domain.Ask, error) {
-	as, err := database.Select[domain.Ask](ctx, s.Store.Read(), "asks", "kind = 'artist' AND state = 'approved' AND title_id IS NOT NULL ORDER BY id")
+	as, err := database.Select[domain.Ask](ctx, s.Store.Read(), "asks", readyArtistsSQL)
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,7 @@ import (
 type seriesIn struct {
 	ID               int64   `json:"id"`
 	TvdbID           int64   `json:"tvdbId"`
+	TmdbID           looseID `json:"tmdbId"`
 	Title            string  `json:"title"`
 	QualityProfileID looseID `json:"qualityProfileId"`
 	Seasons          []struct {
@@ -30,6 +31,9 @@ type seriesIn struct {
 	MonitorNewItems string `json:"monitorNewItems"`
 	RootFolderPath  string `json:"rootFolderPath"`
 	SeriesType      string `json:"seriesType"`
+	// SeasonFolder sets the show's own season folder choice when it
+	// differs from what the show has now (on add: the naming setting).
+	SeasonFolder *bool `json:"seasonFolder"`
 	// Tags are tag ids, as numbers or number text.
 	Tags       []looseID `json:"tags"`
 	AddOptions struct {
@@ -76,18 +80,22 @@ func (h *handler) addSeries(w http.ResponseWriter, r *http.Request) {
 // addOneSeries adds one show. A refusal the app can show comes back as a
 // failure; anything else as an error.
 func (h *handler) addOneSeries(ctx context.Context, in seriesIn, by domain.Actor) (int64, *failure, error) {
-	if in.TvdbID <= 0 {
-		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: "send the show's TVDB id", AttemptedValue: in.TvdbID}, nil
+	idKey, prop, idVal, label := "tvdb", "TvdbId", in.TvdbID, "TVDB"
+	if idVal <= 0 && in.TmdbID > 0 {
+		idKey, prop, idVal, label = "tmdb", "TmdbId", int64(in.TmdbID), "TMDB"
+	}
+	if idVal <= 0 {
+		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: "send the show's TVDB or TMDB id", AttemptedValue: in.TvdbID}, nil
 	}
 	if in.QualityProfileID < 0 {
 		return 0, &failure{PropertyName: "QualityProfileId", ErrorMessage: "send the Pick rules id as a number"}, nil
 	}
-	if id, err := library.ShowByIDs(ctx, h.Store.Read(), map[string]string{"tvdb": itoa(in.TvdbID)}); err != nil {
+	if id, err := library.ShowByIDs(ctx, h.Store.Read(), map[string]string{idKey: itoa(idVal)}); err != nil {
 		return 0, nil, err
 	} else if id != 0 {
-		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: showAlreadyAdded, AttemptedValue: in.TvdbID, ErrorCode: "AlreadyInLibrary"}, nil
+		return 0, &failure{PropertyName: prop, ErrorMessage: showAlreadyAdded, AttemptedValue: idVal, ErrorCode: "AlreadyInLibrary"}, nil
 	}
-	folder, ok := h.folderByPath(ctx, in.RootFolderPath)
+	folder, ok := h.folderByPath(ctx, in.RootFolderPath, int64(in.QualityProfileID))
 	if !ok {
 		return 0, &failure{PropertyName: "RootFolderPath", ErrorMessage: "no TV show Library folder has this path", AttemptedValue: in.RootFolderPath}, nil
 	}
@@ -97,6 +105,16 @@ func (h *handler) addOneSeries(ctx context.Context, in seriesIn, by domain.Actor
 		NewSeasons: "all", EpisodeOrder: episodeOrder(in.SeriesType), SearchOnAdd: in.AddOptions.SearchForMissingEpisodes}
 	if strings.EqualFold(in.MonitorNewItems, "none") {
 		opt.NewSeasons = "none"
+	}
+	if in.SeasonFolder != nil {
+		// The naming setting's own value is no choice: the show follows it.
+		ns, err := mediafiles.ReadNaming(ctx, h.Store.Read())
+		if err != nil {
+			return 0, nil, err
+		}
+		if *in.SeasonFolder != ns.SeasonFolders {
+			opt.SeasonFolders = seasonFolderChoice(*in.SeasonFolder)
+		}
 	}
 	if given, noSearch := seasonPlan(in.AddOptions.Monitor, h.now(), &opt); given {
 		opt.SearchOnAdd = opt.SearchOnAdd && !noSearch
@@ -110,15 +128,15 @@ func (h *handler) addOneSeries(ctx context.Context, in seriesIn, by domain.Actor
 			}
 		}
 	}
-	id, _, err := shows.New(h.Library).AddShow(ctx, "tvdb:"+itoa(in.TvdbID), opt, by)
+	id, _, err := shows.New(h.Library).AddShow(ctx, idKey+":"+itoa(idVal), opt, by)
 	var dup *shows.ShowAlreadyAddedError
 	switch {
 	case errors.As(err, &dup):
-		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: showAlreadyAdded, AttemptedValue: in.TvdbID, ErrorCode: "AlreadyInLibrary"}, nil
+		return 0, &failure{PropertyName: prop, ErrorMessage: showAlreadyAdded, AttemptedValue: idVal, ErrorCode: "AlreadyInLibrary"}, nil
 	case errors.Is(err, shows.ErrShowNeverAdd):
-		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: "this show is on HolyArrs' Never-add list", AttemptedValue: in.TvdbID}, nil
+		return 0, &failure{PropertyName: prop, ErrorMessage: "this show is on HolyArrs' Never-add list", AttemptedValue: idVal}, nil
 	case errors.Is(err, metadata.ErrShowNotFound), errors.Is(err, metadata.ErrNoTVDBKey):
-		return 0, &failure{PropertyName: "TvdbId", ErrorMessage: "no show with this TVDB id was found", AttemptedValue: in.TvdbID}, nil
+		return 0, &failure{PropertyName: prop, ErrorMessage: "no show with this " + label + " id was found", AttemptedValue: idVal}, nil
 	case err != nil:
 		if f, ok := addFailure(err, int64(in.QualityProfileID), in.RootFolderPath); ok {
 			return 0, &f, nil
@@ -147,9 +165,9 @@ func addFailure(err error, profile int64, folder string) (failure, bool) {
 
 // putSeries changes a show already in the Library. The id comes from the
 // path, or from the body as Seerr sends it. Only the show and season
-// switches, the new-season choice and the quality profile are taken.
+// switches, the new-season choice, tags and the quality profile are taken.
 // Switching a season switches all its episodes, as in the old apps. The
-// folder, show type and tags in the body are ignored.
+// folder and show type in the body are ignored.
 func (h *handler) putSeries(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var in seriesIn
@@ -179,6 +197,14 @@ func (h *handler) putSeries(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, s)
 }
 
+// seasonFolderChoice is a show's season folder choice for the old apps' switch.
+func seasonFolderChoice(on bool) string {
+	if on {
+		return mediafiles.SeasonFoldersOn
+	}
+	return mediafiles.SeasonFoldersOff
+}
+
 // putSeriesOne applies the changes in to one show. A refusal the app can show
 // comes back as a failure.
 func (h *handler) putSeriesOne(ctx context.Context, t mediafiles.Title, in seriesIn, by domain.Actor) (*failure, error) {
@@ -188,6 +214,17 @@ func (h *handler) putSeriesOne(ctx context.Context, t mediafiles.Title, in serie
 	}
 	if p := strings.ToLower(in.MonitorNewItems); (p == "all" || p == "none") && p != t.NewPartsPolicy {
 		c.NewSeasons = &p
+	}
+	if in.SeasonFolder != nil {
+		// A client sends back what it read: only a different value is a choice.
+		ns, err := mediafiles.ReadNaming(ctx, h.Store.Read())
+		if err != nil {
+			return nil, err
+		}
+		if *in.SeasonFolder != ns.ForShow(t).SeasonFolders {
+			v := seasonFolderChoice(*in.SeasonFolder)
+			c.SeasonFolders = &v
+		}
 	}
 	mains, err := h.mainVersions(ctx, []int64{t.ID})
 	if err != nil {
@@ -215,6 +252,11 @@ func (h *handler) putSeriesOne(ctx context.Context, t mediafiles.Title, in serie
 					return nil, err
 				}
 			}
+		}
+	}
+	if in.Tags != nil {
+		if err := applyTags(ctx, h.Store, []int64{t.ID}, tagIDs(in.Tags), "replace"); err != nil {
+			return nil, err
 		}
 	}
 	return nil, nil

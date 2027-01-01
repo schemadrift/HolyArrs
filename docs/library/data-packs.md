@@ -1,17 +1,17 @@
 ---
 title: Data packs
-description: Copy Pick rules, naming patterns and release-name checks between installs with a JSON pack through the API.
+description: Copy Quality Rules, naming patterns and release-name checks between installs with a JSON pack through the API.
 level: Expert
 ---
 
-Copy your Pick rules, naming patterns or release-name checks from one install to another.
+Copy your Quality Rules, naming patterns or release-name checks from one install to another.
 
 A data pack is a JSON file with data only. It cannot run code, fetch an address, add a title, change a user, touch media files or carry secrets.
 
 ## Before you start
 
 - You are the owner.
-- You have an API key with the `admin` scope. Keys with `health_read`, `read` or `write` are refused.
+- You have an API key with the `admin` scope (**Everything you may do** when you make it). Keys with `health_read`, `read` or `write` are refused.
 - You have the pack JSON. Use the pack you were given, or write one from the shape under **For experts**.
 
 ## Move a pack
@@ -46,7 +46,7 @@ A naming set replaces your current naming patterns. Existing files are not renam
 
 ## What applying changes
 
-- Each chosen Pick rule is created new. It is not assigned to any title.
+- Each chosen Quality Rules set is created new. It is not assigned to any title.
 - A chosen naming set replaces only these settings:
   - Movie file and folder patterns.
   - Show folder, season folder, specials folder, episode, daily and anime patterns.
@@ -58,7 +58,7 @@ A naming set replaces your current naming patterns. Existing files are not renam
 ## If it does not work
 
 **Symptom:** Apply says the preview is stale.
-**Cause:** The pack, a Pick rule name that would collide, or a naming setting it would replace changed after the preview. Nothing was applied.
+**Cause:** The pack, a Quality Rules name that would collide, or a naming setting it would replace changed after the preview. Nothing was applied.
 **Fix:** Preview again and send the new hash.
 
 **Symptom:** Import says the pack already exists.
@@ -78,7 +78,7 @@ A naming set replaces your current naming patterns. Existing files are not renam
 | `format` | `holyarrs-data-pack` |
 | `version` | `1` |
 | Size of a pack or an export | 256 KiB |
-| Pick rules | 32 |
+| Quality Rules | 32 |
 | Naming sets | 8 |
 | Release-name checks | 256 |
 | Ids | 1 to 64 characters: lowercase letters, digits, dots, dashes, underscores. Start and end with a letter or digit |

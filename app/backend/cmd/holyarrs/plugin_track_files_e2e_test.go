@@ -65,15 +65,17 @@ func TestPluginTrackFilesOverHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	realRoot, _ := filepath.EvalSymlinks(root)
-	e.api.s.PluginFolderOf = func(plugin, file string) (string, string, bool) {
+	e.api.s.PluginFoldersOf = func(plugin string) func(string) (string, string, bool) {
 		if plugin != "checks" {
-			return "", "", false
+			return nil
 		}
-		r, err := filepath.Rel(realRoot, file)
-		if err != nil || !filepath.IsLocal(r) {
-			return "", "", false
+		return func(file string) (string, string, bool) {
+			r, err := filepath.Rel(realRoot, file)
+			if err != nil || !filepath.IsLocal(r) {
+				return "", "", false
+			}
+			return "MUSIC", filepath.ToSlash(r), true
 		}
-		return "MUSIC", filepath.ToSlash(r), true
 	}
 	type slotOut struct {
 		FileID *int64 `json:"file_id"`
@@ -185,5 +187,18 @@ func TestPluginTrackFilesOverHTTP(t *testing.T) {
 	}
 	if st, b := e.call(e.owner, "GET", fmt.Sprintf("/api/v1/titles/%d/episodes?files=1", show), ""); st != 200 || strings.Contains(string(b), "plugin_file") {
 		t.Fatalf("owner episodes: %d %s", st, b)
+	}
+	// #2018: a subtitle file beside the episode shows in its details, with where it comes from.
+	if err := e.store.Write(ctx, func(tx *sql.Tx) error {
+		ts := database.FormatTime(time.Now().UTC())
+		_, err := tx.Exec(`INSERT INTO subtitles (created_at, created_by, updated_at, updated_by, file_id, language, place, origin, state, relative_path)
+			VALUES (?, '{}', ?, '{}', ?, 'de', 'beside', 'found', 'present', 'Show/Season 01/x.de.srt')`, ts, ts, efid)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st, b := e.call(e.owner, "GET", fmt.Sprintf("/api/v1/titles/%d/episodes?files=1", show), ""); st != 200 ||
+		!strings.Contains(string(b), `"subtitle_languages":["de"]`) || !strings.Contains(string(b), `"place":"beside"`) {
+		t.Fatalf("episode subtitles: %d %s", st, b)
 	}
 }

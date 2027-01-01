@@ -29,7 +29,7 @@
 	import { plainMessage as message } from '#lib/core/settings.ts';
 	import { toasts } from '#lib/core/toasts.svelte.ts';
 	import { kidLabel } from './kid.ts';
-	import { checkLines, covers, gatewayLike, lines, type LineFix } from './local-lines.ts';
+	import { checkLines, covers, lines, type LineFix } from './local-lines.ts';
 
 	let { settings, isOwner, strongNote, onsaved }: { settings: LocalSkip; isOwner: boolean; strongNote: (e: unknown) => string; onsaved: (r: LocalSkip) => void } = $props();
 
@@ -76,14 +76,16 @@
 	const ownerId = $derived(people?.find((p) => p.role === 'owner')?.id ?? -1);
 	const pickedId = $derived(person === 0 ? ownerId : person);
 
-	const gateways = $derived(settings.gateway_networks ?? []);
+	const seen = $derived(settings.seen_address ?? '');
+	// Docker's bridge (or another address many devices share): the server
+	// covers it only when that one address is listed.
+	const onBridge = $derived(seen !== '' && settings.seen_gateway === true);
+	const seenLines = $derived([seen, seen + '/32', seen + '/128']);
+	const bridgeListed = $derived(onBridge && (settings.local_networks ?? []).some((n) => seenLines.includes(n)));
+	const gateways = $derived([...(settings.gateway_networks ?? []), ...(onBridge ? seenLines : [])]);
 	const netProblems = $derived(checkLines(nets, 'net', gateways));
 	const proxyProblems = $derived(checkLines(proxies, 'proxy'));
 	const problems = $derived(netProblems.length + proxyProblems.length);
-	const seen = $derived(settings.seen_address ?? '');
-	// Docker's bridge (or the container's own gateway): every visitor arrives
-	// as this one address, so it never counts as home.
-	const onBridge = $derived(seen !== '' && (gatewayLike(seen) || settings.seen_gateway === true));
 	const covered = $derived(seen ? covers(seen, lines(nets)) : null);
 	const cgnat = $derived(settings.cgnat_range ?? '100.64.0.0/10');
 	const hasCgnat = $derived(lines(nets).includes(cgnat));
@@ -109,15 +111,21 @@
 	}
 
 	let savingSkip = $state(false);
-	async function setSkip(v: boolean) {
+	async function setSkip(box: HTMLInputElement) {
 		if (savingSkip) return;
+		const v = box.checked;
+		if (v && netProblems.length) {
+			box.checked = false;
+			toasts.push(t('settings.signIn.couldntSave'), 'fail', { body: t(netProblems.length === 1 ? 'settings.signIn.linesFixOne' : 'settings.signIn.linesFixOther', { n: netProblems.length }) });
+			return;
+		}
 		const before = skip;
 		skip = v;
 		savingSkip = true;
 		try {
 			// Turning it on saves the networks and person picked below with it.
 			onsaved(await api.put<LocalSkip>('/auth/settings', v ? { skip_login_local_network: true, local_networks: lines(nets), local_person: person } : { skip_login_local_network: false }));
-			toasts.push(v ? t('settings.signIn.skips') : t('settings.signIn.neededEverywhere'), 'ok');
+			toasts.push(t(!v ? 'settings.signIn.neededEverywhere' : onBridge && !bridgeListed ? 'settings.signIn.localSaved' : 'settings.signIn.skips'), 'ok');
 		} catch (e) {
 			skip = before;
 			toasts.push(t('settings.signIn.couldntSave'), 'fail', { body: strongNote(e) });
@@ -162,7 +170,7 @@
 
 <SettingsCard id="local-card" title={t('settings.signIn.local')}>
 	<label class="switch" style="margin-top: var(--s-3)">
-		<input type="checkbox" checked={skip} disabled={!isOwner || savingSkip} aria-busy={savingSkip} onchange={(e) => setSkip(e.currentTarget.checked)} />
+		<input type="checkbox" checked={skip} disabled={!isOwner || savingSkip} aria-busy={savingSkip} onchange={(e) => setSkip(e.currentTarget)} />
 		<span class="sw" aria-hidden="true"></span>
 		<span>{t('settings.signIn.skipLocal')}</span>
 	</label>
@@ -179,7 +187,7 @@
 			<Icon name="info" size={18} />
 			<div>
 				<p class="strong">{t('settings.signIn.bridgeTitle', { ip: seen })}</p>
-				<p>{t('settings.signIn.bridgeBody')}</p>
+				<p>{t(bridgeListed ? 'settings.signIn.fixBridge' : 'settings.signIn.bridgeBody')}</p>
 				<details class="how"><summary>{t('settings.signIn.howToFix')}</summary><p>{t('settings.signIn.howToFixBody')}</p></details>
 			</div>
 		</div>
@@ -264,7 +272,7 @@
 	.tile.on { border-color: var(--ha-red); background: color-mix(in srgb, var(--ha-red) 14%, var(--surface-2)); }
 	/* The red tint drops grey text under 4.5:1; pull it toward the main text colour. */
 	.tile.on .muted { color: color-mix(in srgb, var(--text-muted) 70%, var(--text)); }
-	.tile:has(input:focus-visible) { outline: 2px solid var(--focus, var(--ha-red)); outline-offset: 2px; }
+	.tile:has(input:focus-visible) { outline: 2px solid color-mix(in srgb, var(--text, #fff) 35%, transparent); outline-offset: 2px; }
 	.who { display: grid; min-width: 0; flex: 1; }
 	.who > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.name { font-weight: var(--weight-semibold); }

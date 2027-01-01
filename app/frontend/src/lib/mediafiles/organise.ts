@@ -1,5 +1,6 @@
 // Types and helpers for naming, adopting and removing files in the Library.
 import { appLocale, t } from '../core/i18n/i18n.svelte.ts';
+import { serverWords } from '../core/i18n/server-words.ts';
 
 /** A counted noun in the person's language, like "3 files". */
 export function unit(name: 'track' | 'album' | 'file' | 'episode' | 'download' | 'day', n: number): string {
@@ -22,7 +23,12 @@ export interface RenameStep {
 	to?: string;
 	skip?: string;
 	album_id?: number;
-	subtitles?: { from: string; to?: string; skip?: string }[];
+	subtitles?: { from: string; to?: string; skip?: string; sound?: boolean }[];
+	// Why a movie folder keeps its old name while its file is renamed (#1502).
+	folder_kept?: string;
+	// The show folder this file's show moves from and to (show folders on).
+	folder_from?: string;
+	folder_to?: string;
 }
 
 // A background job as the server reports it.
@@ -43,6 +49,8 @@ export interface AdoptMatch {
 	year: number;
 	score: number;
 	poster?: string;
+	/** The Library title this one is, when the scan is not sure of it. */
+	title_id?: number;
 	/** MusicBrainz's note that tells same-name artists apart. */
 	disambiguation?: string;
 }
@@ -135,8 +143,8 @@ export interface TidyMove extends TidyFile {
 	year: number;
 	files: TidyFile[];
 	problem?: string;
-	/** exists, two or has_movie, and the file or folder it is about. */
-	why?: 'exists' | 'two' | 'has_movie';
+	/** exists, two, has_movie or no_movie (an extra whose movie is not a loose file there), and the file or folder it is about. */
+	why?: 'exists' | 'two' | 'has_movie' | 'no_movie';
 	path?: string;
 }
 export interface TidyPlan {
@@ -152,17 +160,27 @@ export interface TidyResult {
 	failed: { from: string; why: string }[];
 }
 
+/** The files a tidy or an undo left where they are, together under each reason: a movie and its subtitles share one. */
+export function tidyReasons(failed: TidyResult['failed']): { why: string; files: string[] }[] {
+	const by = new Map<string, string[]>();
+	for (const f of failed) by.set(f.why, [...(by.get(f.why) ?? []), f.from]);
+	return [...by].map(([why, files]) => ({ why, files }));
+}
+
 export interface AdoptResult {
 	folder: string;
 	title_id?: number;
 	file?: string;
 	error?: string;
+	/** The folder's videos were recorded as extra copies of a title already in the Library. */
+	extra_copies?: boolean;
 	episodes?: number;
 	unknown?: string[];
 }
 
 export interface RemoveFile {
 	file_id: number;
+	deleted?: boolean;
 	origin: string;
 	path: string;
 	to?: string;
@@ -184,6 +202,7 @@ export interface RemovePlan {
 	held: RemoveFile[];
 	kept: RemoveFile[];
 	holding_days: number;
+	delete_at_once?: boolean;
 	active_downloads: number;
 }
 
@@ -199,6 +218,8 @@ export interface NamingSettings {
 	group_by_letter?: boolean;
 	/** Show folders go in a folder of their first letter: O/The Office (2005)/ (off by default). */
 	show_group_by_letter?: boolean;
+	/** Letter folders use the name as written (T/The Matrix), not the sort title (M/The Matrix). */
+	letter_keep_articles?: boolean;
 	// Shows and music keep their own rename, colon and character rules.
 	show_rename_on_import?: boolean;
 	show_colon?: string;
@@ -257,10 +278,15 @@ export interface NamingView {
 
 export interface FileRules {
 	holding_days: number;
+	delete_at_once?: boolean;
 	min_free_mb: number;
 	skip_free_space_check: boolean;
 	unkeep_deleted_movies: boolean;
 	unkeep_deleted_episodes: boolean;
+	look_again_deleted_movies: boolean;
+	look_again_deleted_episodes: boolean;
+	unkeep_deleted_tracks: boolean;
+	look_again_deleted_tracks: boolean;
 	/** Which ID files each show and movie folder gets, so a media server matches it by id. */
 	id_files: 'off' | 'plex' | 'nfo' | 'both';
 }
@@ -273,7 +299,7 @@ export interface DeleteScope {
 	label?: string;
 }
 
-export const musicWords = ['artist', 'artist_sort', 'album', 'album_type', 'disc', 'track', 'track_title', 'track_artist', 'format'];
+export const musicWords = ['artist', 'artist_sort', 'album', 'album_type', 'disc', 'track', 'track_title', 'track_artist', 'format', 'medium_format'];
 
 export const showWords = ['season', 'season_padded', 'episode', 'episode_title', 'air_date', 'absolute'];
 
@@ -302,6 +328,25 @@ export const illegalChoices: [string, string][] = [
 	pair('replace', 'mediafiles.naming.illegalReplace'),
 	pair('remove', 'mediafiles.naming.illegalRemove')
 ];
+
+/** What a rescan does with a movie, an episode or a track whose file is gone from disk. */
+export type DeletedChoice = 'leave' | 'stop' | 'look_again';
+
+export const deletedChoices: [string, string][] = [
+	pair('leave', 'settings.naming.deletedLeave'),
+	pair('stop', 'settings.naming.deletedStop'),
+	pair('look_again', 'settings.naming.deletedLookAgain')
+];
+
+// The server keeps the choice as two switches per kind, never both on.
+export function deletedChoice(fr: FileRules, kind: 'movies' | 'episodes' | 'tracks'): DeletedChoice {
+	if (fr[`unkeep_deleted_${kind}`]) return 'stop';
+	return fr[`look_again_deleted_${kind}`] ? 'look_again' : 'leave';
+}
+
+export function withDeletedChoice(fr: FileRules, kind: 'movies' | 'episodes' | 'tracks', choice: DeletedChoice): FileRules {
+	return { ...fr, [`unkeep_deleted_${kind}`]: choice === 'stop', [`look_again_deleted_${kind}`]: choice === 'look_again' };
+}
 
 // Display order of adopt groups: the status, its label and a line explaining it ({word} is the shelf kind).
 const groupOrder: [AdoptStatus, string, string][] = [
@@ -342,7 +387,7 @@ export function albumFolderLine(a: AdoptAlbum): string {
 	const n = a.cut ? a.matched + a.unknown : a.files.length;
 	if (!a.match) return t('mediafiles.organise.noAlbumFits', { files: unit('file', n) });
 	const name = `${a.match.name}${a.match.year ? ` (${a.match.year})` : ''} · ${score(a.match.score)}`;
-	if (!a.pressing) return `${name} · ${a.why}`;
+	if (!a.pressing) return `${name} · ${serverWords(a.why)}`;
 	return `${name} · ${t('mediafiles.organise.holdTrack', { matched: a.matched, files: unit('file', n), pressing: a.pressing })}`;
 }
 
@@ -353,7 +398,7 @@ export function cutFilesLine(a: AdoptAlbum): string {
 }
 
 export function trackFileLine(f: AdoptTrackFile): string {
-	return f.track ? f.track : t('mediafiles.organise.leftAlone', { why: f.why ?? t('mediafiles.organise.noTrack') });
+	return f.track ? f.track : t('mediafiles.organise.leftAlone', { why: serverWords(f.why) ?? t('mediafiles.organise.noTrack') });
 }
 
 export function episodeExampleRows(ex: EpisodeExamples | undefined): [string, string][] {
@@ -448,7 +493,7 @@ export function showIdOf(s: { source: string; ids: Record<string, string> }): st
 }
 
 export function episodeFileLine(f: AdoptEpisodeFile): string {
-	return f.episodes.length ? f.episodes.join(', ') : t('mediafiles.organise.leftAlone', { why: f.why ?? t('mediafiles.organise.noEpisode') });
+	return f.episodes.length ? f.episodes.join(', ') : t('mediafiles.organise.leftAlone', { why: serverWords(f.why) ?? t('mediafiles.organise.noEpisode') });
 }
 
 export function showFolderLine(c: Pick<AdoptCandidate, 'episodes' | 'unknown' | 'files'>): string {
@@ -470,6 +515,13 @@ export function score(s: number): string {
 	return `${Math.round(Math.max(0, Math.min(1, s)) * 100)}%`;
 }
 
+// What happened to the files a delete took.
+export function deletedFilesNote(p: RemovePlan): string {
+	if (!p.held.length) return t('mediafiles.delete.stay');
+	if (p.delete_at_once) return t('mediafiles.delete.goneForGood');
+	return p.holding_days ? t('mediafiles.delete.keptDays', { n: p.holding_days }) : t('mediafiles.delete.keptFolder');
+}
+
 // Lists, in plain words, what a delete will do.
 export function deleteSummary(p: RemovePlan, kind: 'movie' | 'show' | 'artist' = 'movie'): string[] {
 	const out: string[] = [];
@@ -484,7 +536,7 @@ export function deleteSummary(p: RemovePlan, kind: 'movie' | 'show' | 'artist' =
 	}
 	if (p.held.length) {
 		const n = p.held.length;
-		out.push(p.holding_days > 0 ? t('mediafiles.delete.heldDays', { files: unit('file', n), days: unit('day', p.holding_days) }) : t('mediafiles.delete.held', { files: unit('file', n) }));
+		out.push(p.delete_at_once ? t('mediafiles.delete.forGood', { files: unit('file', n) }) : p.holding_days > 0 ? t('mediafiles.delete.heldDays', { files: unit('file', n), days: unit('day', p.holding_days) }) : t('mediafiles.delete.held', { files: unit('file', n) }));
 	}
 	if (p.kept.length) out.push(t(p.kept.length === 1 ? 'mediafiles.delete.keptOne' : 'mediafiles.delete.keptOther', { n: p.kept.length }));
 	if (!p.held.length && !p.kept.length) out.push(t('mediafiles.delete.noFiles'));

@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
+	import { watchWidth } from './watch-width';
 	// Wide poster card with cover art, hover grow preview and badges.
 	import type { Snippet } from 'svelte';
 	import ArtPlaceholder from './ArtPlaceholder.svelte';
@@ -122,25 +123,27 @@
 	// Closes any open preview and timers when the card goes away.
 	$effect(() => () => shut());
 	$effect(() => {
-		if (root && preview) return watchTrailer(root, preview.kind, preview.tmdb);
+		if (root) return watchWidth(root, (w) => (cw = w));
 	});
 	$effect(() => {
-		if (root) cw = root.clientWidth;
+		if (root && preview) return watchTrailer(root, preview.kind, preview.tmdb);
 	});
 	// A dialog that opens takes focus, so an open preview shuts with it.
 	$effect(() => {
 		if (!open) return;
-		const off = () => modalOpen() && shut();
+		const off = () => blocked() && shut();
 		window.addEventListener('focusin', off, true);
 		return () => window.removeEventListener('focusin', off, true);
 	});
 
+	// Only the grow preview can sit inside a dialog; the small preview would end up under it.
+	const blocked = () => modalOpen(cover ? root : null);
 	// A drag on the row must not open previews under the pointer.
 	const dragging = () => !!root?.closest('.dragging');
 	// svelte-ignore state_referenced_locally
 	const hoverWait = previewDelay(cover ? GROW_DELAY : HOVER_DELAY);
 	const opener = dwell(hoverWait ?? 0, () => {
-		if (dragging() || scrollHold() || modalOpen()) return;
+		if (dragging() || scrollHold() || blocked()) return;
 		leaving = false;
 		open = true;
 	});
@@ -148,7 +151,7 @@
 	const closer = dwell(cover ? 60 : 140, () => (cover ? (leaving = true) : (open = false)));
 	const near = shelfNear();
 	function enter() {
-		if (!preview || !finePointer() || dragging() || scrollHold() || modalOpen()) return;
+		if (!preview || !finePointer() || dragging() || scrollHold() || blocked()) return;
 		closer.cancel();
 		if (open && leaving) leaving = false;
 		if (!open) {
@@ -200,6 +203,8 @@
 	<svelte:element this={href ? 'a' : 'div'} class="hit" href={href} role={href ? undefined : 'group'} bind:this={hit} use:press={'card'} aria-label={cover ? [title, typedWord, sub, stripWords].filter(Boolean).join(', ') : undefined} title={cover ? title : undefined}>
 		<span class="art" class:low={badgesAt === 'bottom' && (badges.length || status)} use:viewTransitionName={vtName} bind:this={artEl}>
 			{#if !src || failed || !loaded}<ArtPlaceholder name={title} shape="wide" loading={!!src && !failed && near() && !loaded} />{/if}
+			<!-- A tall poster with no wide picture is shown whole over a blurred copy, never cut (#1174). -->
+			{#if tall && loaded && src && !failed}<img class="fill in" src={art} alt="" aria-hidden="true" decoding="async" />{/if}
 			{#if src && !failed && near()}{#key art}<img src={art} class:in={loaded} class:tall alt="" loading="lazy" decoding="async" use:whenLoaded={(e) => { tall = !!e && e.naturalHeight > e.naturalWidth; loaded = true; }} onerror={artError} />{/key}{/if}
 			<!-- Only a logo goes on the art: the name is already written under the card, so a plain-word title there would say it twice. -->
 			{#if tpl && coverLogo && (tpl.variant !== 'titled' || !loaded)}
@@ -250,14 +255,17 @@
 	.hit:focus-visible { outline: none; }
 	.hit:focus-visible .art { box-shadow: var(--focus-ring); }
 	.art { position: relative; display: block; container: art / inline-size; aspect-ratio: var(--wide-ratio); margin-bottom: 8px; border-radius: var(--r-card); overflow: hidden; background: var(--surface-2); box-shadow: var(--shadow-card); transition: transform var(--dur) var(--ease-out), box-shadow var(--dur) var(--ease-out); }
-	img.tall { object-position: center 30%; }
+	.art img.tall:not(.logo) { object-fit: contain; }
+	.art img.fill:not(.logo) { filter: blur(20px) brightness(0.5); transform: scale(1.2); }
 	img:not(.logo) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; opacity: 0; transition: opacity var(--dur) var(--ease-out), transform var(--dur-slow) var(--ease-out); }
 	img.in:not(.logo) { opacity: 1; }
 	@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
 		a.hit:hover .art { transform: translateY(var(--lift)); box-shadow: var(--shadow-lift); }
 		a.hit:hover img { transform: scale(1.03); }
+		a.hit:hover img.fill { transform: scale(1.2); }
 		/* Minimal: the still does not zoom. */
 		:global(html[data-look='minimal']) a.hit:hover img { transform: none; }
+		:global(html[data-look='minimal']) a.hit:hover img.fill { transform: scale(1.2); }
 	}
 	.over { position: absolute; left: 8px; top: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 4px; }
 	.over.bottom { top: auto; bottom: 8px; }
@@ -275,7 +283,7 @@
 	.act { position: absolute; right: 8px; top: 8px; }
 	.act.below { top: 42px; }
 	.cover .art { margin-bottom: 0; }
-	.art img.inset { position: absolute; left: 8%; top: 50%; translate: 0 -50%; right: auto; bottom: auto; width: 34%; height: auto; aspect-ratio: 1; object-fit: cover; opacity: 1; border-radius: 6px; box-shadow: 0 6px 18px rgb(0 0 0 / .45); z-index: 1; }
+	.art img.inset { position: absolute; left: 8%; top: 50%; translate: 0 -50%; right: auto; bottom: auto; width: 34%; height: auto; aspect-ratio: 1; object-fit: cover; opacity: 1; border-radius: var(--r-sm); box-shadow: 0 6px 18px color-mix(in srgb, var(--shade, #000) 45%, transparent); z-index: 1; }
 	.big .art { border-radius: var(--r-panel); }
 	/* The grow preview replaces the art, so the original hides under it. */
 	.cover.grown .art { visibility: hidden; }

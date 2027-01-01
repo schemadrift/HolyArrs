@@ -30,10 +30,21 @@ import (
 type toolSpec struct {
 	name, title, about string
 	action             bool
+	long               bool // a list tool: its answer may hold listPage items
 	schema             map[string]any
 	off                func(h *Handlers, who webserver.Caller) string
 	run                func(h *Handlers, r *http.Request, who webserver.Caller, args map[string]any) (any, error)
+	// keep names answer fields this tool keeps through Tidy (a trailer
+	// link is the answer, not bulk).
+	keep []string
+	// outside marks the answer text written outside HolyArrs.
+	outside outside
 }
+
+// overLimit is a tool's answer when the key is at its actions an hour.
+type overLimit struct{ wait time.Duration }
+
+func (overLimit) Error() string { return "over the actions limit" }
 
 // failure is a tool error said to the AI in plain words.
 type failure struct{ msg string }
@@ -65,6 +76,18 @@ func mediaOff(h *Handlers, _ webserver.Caller) string {
 	return "Movies, TV shows and Music are off"
 }
 
+// trailersOff hides trailers where the route would refuse every call:
+// Movies and TV shows both off (Music has none), or a Kid account.
+func trailersOff(h *Handlers, who webserver.Caller) string {
+	if !h.partOn(parts.Movies) && !h.partOn(parts.Shows) {
+		return "Movies and TV shows are off"
+	}
+	if who.MaxRating != "" {
+		return "trailers do not play for Kid accounts"
+	}
+	return ""
+}
+
 func asksOff(h *Handlers, who webserver.Caller) string {
 	if !h.partOn(parts.Wishlist) {
 		return "Requests is off"
@@ -88,25 +111,54 @@ func always(*Handlers, webserver.Caller) string { return "" }
 
 // tools lists the tools in a fixed order.
 func (h *Handlers) tools() []toolSpec {
-	return []toolSpec{
+	return append([]toolSpec{
 		{name: "search_titles", title: "Search titles", about: "Find movies and shows in plain words, like \"funny 90s movies\" or \"space movie from 2014\". Returns Library titles and titles that could be asked for.",
 			schema: object(map[string]any{"query": strProp("What to look for, in plain words.")}, "query"), off: mediaOff, run: toolSearch},
 		{name: "library_lookup", title: "Look in the Library", about: "Check whether a movie, show or artist is in the Library, by name.",
 			schema: object(map[string]any{"name": strProp("The name to look for."), "kind": map[string]any{"type": "string", "enum": []string{"all", "movie", "show", "music"}}}, "name"),
 			off:    mediaOff, run: toolLibrary},
-		{name: "calendar", title: "Calendar", about: "What comes out in the next days: movies and episodes of shows in the Library.",
-			schema: object(map[string]any{"days": intProp("How many days ahead, 1 to 60 (default 14).")}), off: mediaOff, run: toolCalendar},
+		{name: "trailers", title: "Trailers", about: "Playable trailer links for movies and shows, by TMDB id. Links expire; ask again for fresh ones.",
+			schema: object(map[string]any{"titles": map[string]any{
+				"type": "array", "description": "The titles to look up, 1 to 40, answered in this order.", "minItems": 1, "maxItems": 40,
+				"items": object(map[string]any{
+					"kind":    map[string]any{"type": "string", "enum": []string{"movie", "show"}},
+					"tmdb_id": strProp("The TMDB id, like 693134."),
+				}, "kind", "tmdb_id"),
+			}}, "titles"), off: trailersOff, run: toolTrailers, keep: []string{"trailers", "url", "mp4_url", "proxy_url"}},
+		{name: "calendar", title: "Calendar", about: "What comes out from today through the last day asked for: movies, episodes and albums of the Library, and shows people follow. day is the day it comes out where HolyArrs runs; date is in UTC.",
+			schema: object(map[string]any{"days": intProp("How many days ahead, 1 to 60 (default 14). 1 is today and tomorrow."), "page": pageProp}), off: mediaOff, run: toolCalendar, long: true},
 		{name: "downloads", title: "Downloads", about: "What is downloading now and how far along it is. Read only.",
-			schema: object(map[string]any{}), off: always, run: toolDownloads},
+			schema: object(map[string]any{}), off: always, run: toolDownloads, outside: downloadsOutside},
+		{name: "download_detail", title: "Download detail", about: "Why one download is where it is: its state, last error, the Downloader's numbers and its log lines. The id comes from downloads. Read only.",
+			schema: object(map[string]any{"id": intProp("The download's id.")}, "id"), off: needPerm(webserver.PermManageLibrary, always), run: toolDownloadDetail, outside: detailOutside},
+		{name: "needs_decision", title: "Needs a decision", about: "Movies, episodes and tracks waiting for a person to decide, and why. Read only.",
+			schema: object(map[string]any{}), off: needPerm(webserver.PermManageLibrary, always), run: toolNeedsDecision, outside: decisionOutside},
 		{name: "my_asks", title: "My requests", about: "The person's own requests and their state, and how many more they may ask for.",
 			schema: object(map[string]any{}), off: asksOff, run: toolMyAsks},
 		{name: "health", title: "Health", about: "Whether HolyArrs and the apps it uses are working.",
-			schema: object(map[string]any{}), off: needPerm(webserver.PermManageLibrary, always), run: toolHealth},
+			schema: object(map[string]any{"detail": map[string]any{"type": "boolean", "description": "Also list each check with its message, each Downloader (reachable, speed, free space) and Library disk space."}}),
+			off:    needPerm(webserver.PermManageLibrary, always), run: toolHealth, outside: healthOutside, long: true},
+		{name: "list_sources", title: "Sources", about: "Each Source's health, its calls in the last day and its recent failures. Read only.",
+			schema: object(map[string]any{}), off: needPerm(webserver.PermManageLibrary, always), run: toolListSources, long: true},
+		{name: "library_folders", title: "Library folders", about: "The Library folders movies, shows and music can be added to, with their ids, for ask_for_title's library_folder_id. Read only.",
+			schema: object(map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"movie", "show", "music"}, "description": "Only folders of this kind."}}),
+			off:    needPerm(webserver.PermManageLibrary, asksOff), run: toolLibraryFolders},
 		{name: "ask_for_title", title: "Ask for a title", action: true,
-			about:  "Ask for a movie or show by its TMDB id. The first call returns a summary and a confirm_token; call again with the token after the person approves it at the approve_at link.",
-			schema: object(map[string]any{"tmdb_id": strProp("The TMDB id, like 693134."), "kind": map[string]any{"type": "string", "enum": []string{"movie", "show"}}, "confirm_token": tokProp}, "tmdb_id"),
-			off:    needPerm(webserver.PermAsk, asksOff), run: toolAsk},
-	}
+			about: "Ask for a movie or show by its TMDB id. For a show you may choose seasons and episodes; with neither it is the whole show. People who manage the Library may choose the Library folder it lands in (library_folder_id from library_folders); without one it goes to the usual folder. The first call returns a summary and a confirm_token; call again with the token after the person approves it at the approve_at link.",
+			schema: object(map[string]any{"tmdb_id": strProp("The TMDB id, like 693134."), "kind": map[string]any{"type": "string", "enum": []string{"movie", "show"}},
+				"seasons":           map[string]any{"type": "array", "items": map[string]any{"type": "integer", "minimum": 0}, "maxItems": askPartsMax, "description": "Shows only: whole seasons to ask for, like [1, 2]. 0 is the specials."},
+				"episodes":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": askPartsMax, "description": "Shows only: single episodes to ask for, like [\"S01E01\"]."},
+				"library_folder_id": map[string]any{"type": "integer", "minimum": 1, "description": "Optional: the Library folder it lands in, an id from library_folders of the same kind. Leave out for the usual folder."},
+				"confirm_token":     tokProp}, "tmdb_id"),
+			off: needPerm(webserver.PermAsk, asksOff), run: toolAsk},
+		{name: "decide", title: "Decide", action: true,
+			about: "Decide what happens to a slot from needs_decision: search again, turn the release down and search again, import the finished file, or stop looking. Stopping, and an import that replaces the file the title has, ask the person to approve first (two calls, like ask_for_title).",
+			schema: object(map[string]any{"slot_id": intProp("The slot_id from needs_decision."), "action": map[string]any{"type": "string", "enum": []string{"search", "turn_down", "stop", "import"}},
+				"pack":          map[string]any{"type": "boolean", "description": "For an episode in a pack: do it for every episode of the same download."},
+				"replace":       map[string]any{"type": "boolean", "description": "Import only: put the file in place of the one the title already has, deleting the old one. Asks the person first."},
+				"confirm_token": tokProp}, "slot_id", "action"),
+			off: needPerm(webserver.PermManageLibrary, always), run: toolDecide},
+	}, listTools()...)
 }
 
 // callTool runs one tool; wait is set when the key is over its action limit.
@@ -134,6 +186,10 @@ func (h *Handlers) callTool(r *http.Request, who webserver.Caller, name string, 
 		}
 	}
 	out, err := t.run(h, r, who, args)
+	var over overLimit
+	if errors.As(err, &over) {
+		return nil, over.wait
+	}
 	if err != nil {
 		var f failure
 		if errors.As(err, &f) {
@@ -141,17 +197,35 @@ func (h *Handlers) callTool(r *http.Request, who webserver.Caller, name string, 
 		}
 		return toolError("something went wrong; see the HolyArrs log"), 0
 	}
-	data := Tidy(out, 0)
+	most := listMax
+	if t.long {
+		most = listPage
+	}
+	t.outside.redact(out)
+	data := tidyKeep(out, 0, most, keepSet(t.keep), false)
 	m, ok := data.(map[string]any)
 	if !ok {
 		m = map[string]any{"items": data}
 	}
+	t.outside.mark(m)
 	return structured(m), 0
 }
 
 func structured(m map[string]any) map[string]any {
 	text, _ := json.Marshal(m)
 	return map[string]any{"content": []any{map[string]any{"type": "text", "text": string(text)}}, "structuredContent": m, "isError": false}
+}
+
+// keepSet is a tool's keep list as a lookup (lowercase key names).
+func keepSet(keep []string) map[string]bool {
+	if len(keep) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(keep))
+	for _, k := range keep {
+		set[strings.ToLower(k)] = true
+	}
+	return set
 }
 
 // callPluginTool runs one plugin tool. A tool that may change things (it
@@ -256,7 +330,7 @@ func refused(who webserver.Caller, method, path string) string {
 	if !ok {
 		return "This key can't do that."
 	}
-	return "This key can't " + g.Label() + ". The owner can turn it on in Settings → Keys."
+	return "This key can't " + g.Label() + ". The owner can turn it on in Settings → AI Apps."
 }
 
 // call runs one app route as who with only scope, the way the app would,
@@ -318,6 +392,14 @@ func str(args map[string]any, k string) string {
 func num(args map[string]any, k string) int64 {
 	n, _ := strconv.ParseInt(str(args, k), 10, 64)
 	return n
+}
+
+// flagArg is a boolean argument as 1 or "", for a token's binding key.
+func flagArg(args map[string]any, k string) string {
+	if b, ok := args[k].(bool); ok && b {
+		return "1"
+	}
+	return ""
 }
 
 // toolSearch is the plain-words search. A plain name is looked up outside
@@ -383,18 +465,8 @@ func toolLibrary(h *Handlers, r *http.Request, who webserver.Caller, args map[st
 	return h.read(r, who, "/api/v1/library/search?q="+url.QueryEscape(clean(n, 200))+"&kind="+url.QueryEscape(kind))
 }
 
-func toolCalendar(h *Handlers, r *http.Request, who webserver.Caller, args map[string]any) (any, error) {
-	days := num(args, "days")
-	if days < 1 || days > 60 {
-		days = 14
-	}
-	from := h.clock().UTC()
-	to := from.AddDate(0, 0, int(days))
-	return h.read(r, who, "/api/v1/calendar?from="+from.Format("2006-01-02")+"&to="+to.Format("2006-01-02"))
-}
-
-func toolDownloads(h *Handlers, r *http.Request, who webserver.Caller, _ map[string]any) (any, error) {
-	return h.read(r, who, "/api/v1/downloads/view")
+func toolNeedsDecision(h *Handlers, r *http.Request, who webserver.Caller, _ map[string]any) (any, error) {
+	return h.read(r, who, "/api/v1/needs-decision")
 }
 
 // toolMyAsks is the person's own requests only: other people's requests
@@ -416,25 +488,18 @@ func toolMyAsks(h *Handlers, r *http.Request, who webserver.Caller, _ map[string
 	return out, nil
 }
 
-// toolHealth is the parts' states, with the metadata server's.
-func toolHealth(h *Handlers, r *http.Request, who webserver.Caller, _ map[string]any) (any, error) {
-	v, err := h.read(r, who, "/api/v1/health/states")
-	out, ok := v.(map[string]any)
-	if err != nil || !ok {
-		return v, err
-	}
-	if m, err := h.read(r, who, "/api/v1/metadata/health"); err == nil {
-		out["metadata_server"] = m
-	}
-	return out, nil
-}
-
 // confirmStep is the first or second call of an action. The first returns
 // a token and a link; the person opens the link while signed in to
 // HolyArrs and approves. Only then does a second call with the token go
 // ahead: the AI app holding the token cannot approve its own action.
 func (h *Handlers) confirmStep(r *http.Request, who webserver.Caller, tool string, args map[string]any, summary map[string]any) (map[string]any, bool, error) {
-	key := tool + "|" + str(args, "tmdb_id") + "|" + str(args, "kind") + "|" + str(args, "ask_id") + "|" + str(args, "note")
+	// The key binds the token to the exact call: a decide token fits that
+	// slot, choice and flags only. Older tools leave the last four empty.
+	key := strings.Join([]string{
+		tool, str(args, "tmdb_id"), str(args, "kind"), str(args, "ask_id"), str(args, "note"),
+		str(args, "slot_id"), str(args, "action"), flagArg(args, "pack"), flagArg(args, "replace"),
+		str(args, "choice"), str(args, "library_folder_id"),
+	}, "|")
 	if strings.HasPrefix(tool, "plugin.") {
 		// A plugin tool's arguments are its own: the token binds all of
 		// them (encoding/json sorts the keys).
@@ -507,7 +572,27 @@ func toolAsk(h *Handlers, r *http.Request, who webserver.Caller, args map[string
 	if p, _ := parts.ForTitleKind(kind); !h.partOn(p) {
 		return nil, failure{p.Label() + " is off"}
 	}
+	seasons, episodes, err := askParts(args)
+	if err != nil {
+		return nil, err
+	}
+	choice := partCodes(seasons, episodes)
+	if kind == "movie" && choice != "" {
+		return nil, failure{"a movie has no seasons or episodes; send kind show"}
+	}
+	// Always set here, never taken from the app: the token binds it.
+	delete(args, "choice")
 	summary := map[string]any{"tmdb_id": id, "kind": kind}
+	if choice != "" {
+		args["choice"], summary["choice"] = choice, choice
+	}
+	folder, folderName, err := h.askFolderPick(r, who, args, kind)
+	if err != nil {
+		return nil, err
+	}
+	if folder != 0 {
+		summary["library_folder_id"], summary["library_folder"] = folder, folderName
+	}
 	if str(args, "confirm_token") == "" {
 		// The details page first, then the lookup the add screens use.
 		lookup := map[string]string{"movie": "/api/v1/titles/lookup?term=tmdb:", "show": "/api/v1/shows/lookup?term=tmdb:"}[kind]
@@ -521,6 +606,11 @@ func toolAsk(h *Handlers, r *http.Request, who webserver.Caller, args map[string
 				}
 			}
 			if m, ok := v.(map[string]any); ok && err == nil && m["name"] != nil {
+				if known, ok := m["seasons"].([]any); ok && len(known) > 0 {
+					if err := partsExist(seasons, episodes, known); err != nil {
+						return nil, err
+					}
+				}
 				for _, k := range []string{"name", "year", "overview"} {
 					if m[k] != nil {
 						summary[k] = m[k]
@@ -532,14 +622,109 @@ func toolAsk(h *Handlers, r *http.Request, who webserver.Caller, args map[string
 		if summary["name"] == nil {
 			summary["note"] = "The name could not be looked up; check the TMDB id with the person."
 		}
-		summary["will_do"] = "Ask for this " + kind + " as " + who.Name + "."
+		what := "this " + kind
+		if choice != "" {
+			what = choice + " of this show"
+		}
+		summary["will_do"] = "Ask for " + what + " as " + who.Name + "."
+		if folder != 0 {
+			summary["will_do"] = "Ask for " + what + " as " + who.Name + ", into the Library folder " + folderName + "."
+		}
 	}
 	out, goAhead, err := h.confirmStep(r, who, "ask_for_title", args, summary)
 	if err != nil || !goAhead {
 		return out, err
 	}
-	code, v := h.call(r, who, webserver.ScopeWrite, http.MethodPost, "/api/v1/asks", map[string]any{"id": "tmdb:" + id, "kind": kind})
+	body := map[string]any{"id": "tmdb:" + id, "kind": kind}
+	if len(seasons) > 0 {
+		body["seasons"] = seasons
+	}
+	if len(episodes) > 0 {
+		body["episodes"] = episodes
+	}
+	if folder != 0 {
+		body["library_folder_id"] = folder
+	}
+	code, v := h.call(r, who, webserver.ScopeWrite, http.MethodPost, "/api/v1/asks", body)
 	return h.acted(r, who, "ask_for_title", args, "ai_ask_made", "asked for", code, v)
+}
+
+var decideActions = []string{"search", "turn_down", "stop", "import"}
+
+// decideNeedsOK says a choice waits for the person: stopping, and an
+// import that replaces the file the title already has (the old file is
+// deleted).
+func decideNeedsOK(args map[string]any) bool {
+	a := str(args, "action")
+	return a == "stop" || (a == "import" && args["replace"] == true)
+}
+
+// toolDecide runs a choice for a slot from needs_decision. Stopping asks
+// the person first, the same two calls as ask_for_title; the other choices
+// run straight away, behind the key's Control box.
+func toolDecide(h *Handlers, r *http.Request, who webserver.Caller, args map[string]any) (any, error) {
+	id := num(args, "slot_id")
+	if id <= 0 {
+		return nil, failure{"send slot_id, the number of a slot from needs_decision"}
+	}
+	action := str(args, "action")
+	if !slices.Contains(decideActions, action) {
+		return nil, failure{"action is search, turn_down, stop or import"}
+	}
+	needOK := decideNeedsOK(args)
+	if tok := str(args, "confirm_token"); tok != "" && !needOK {
+		return nil, failure{"only stopping, or an import that replaces a file, waits for the person's OK; call again without the token"}
+	}
+	// The slot first, so the approve page and History name the title.
+	v, err := h.read(r, who, "/api/v1/needs-decision")
+	if err != nil {
+		return nil, err
+	}
+	slot := decisionSlot(v, id)
+	if slot == nil {
+		return nil, failure{"that slot does not need a decision"}
+	}
+	title, _ := slot["title"].(string)
+	if title == "" {
+		title = "a title"
+	}
+	args["title"] = title
+	if needOK {
+		will := "Stop looking for " + title + "."
+		if action == "import" {
+			will = "Import the finished file for " + title + " and delete the file it has now."
+		}
+		summary := map[string]any{"slot_id": id, "action": action, "title": title, "why": slot["why"], "will_do": will}
+		out, goAhead, err := h.confirmStep(r, who, "decide", args, summary)
+		if err != nil || !goAhead {
+			return out, err
+		}
+	}
+	if !needOK {
+		// A choice that runs straight away counts toward the key's actions
+		// an hour, the same as an approved one (that one counted on its
+		// approved call). Taken here, once the input is good, in one step.
+		if ok, wait := h.Allow(&h.Acts, who.KeyID, ActsPerHour, time.Hour); !ok {
+			return nil, overLimit{wait}
+		}
+	}
+	code, v := h.call(r, who, webserver.ScopeWrite, http.MethodPost,
+		fmt.Sprintf("/api/v1/needs-decision/%d/decide", id),
+		map[string]any{"action": action, "pack": args["pack"] == true, "replace": action == "import" && args["replace"] == true})
+	return h.acted(r, who, "decide", args, "ai_decide_made", "decided on", code, v)
+}
+
+// decisionSlot finds one slot of the needs-decision list by its id.
+func decisionSlot(v any, id int64) map[string]any {
+	m, _ := v.(map[string]any)
+	items, _ := m["items"].([]any)
+	for _, it := range items {
+		s, _ := it.(map[string]any)
+		if sid, _ := s["slot_id"].(float64); int64(sid) == id {
+			return s
+		}
+	}
+	return nil
 }
 
 // acted writes the action to History and answers it.
@@ -558,6 +743,12 @@ func (h *Handlers) acted(r *http.Request, who webserver.Caller, tool string, arg
 				t := int64(f)
 				titleID = &t
 			}
+		}
+	}
+	if name == "" {
+		// A decision names its title in the arguments, so History reads it out.
+		if s, ok := args["title"].(string); ok && s != "" {
+			name = s
 		}
 	}
 	if name == "" {

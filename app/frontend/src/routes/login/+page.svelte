@@ -3,7 +3,7 @@
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import Confirm from '#lib/ui/Confirm.svelte';
-	import { SigninBrand, SigninTheme, liftAboveKeyboard, SigninCode, SigninHelp, SigninForgot, SigninLoginForm, SigninPerson, SigninRecent, SigninServerForm, SigninTiles, SigninWait, signInNext, takeHandoff, staggerParts, focusFirstField, focusStepIn, SigninBackdrop, SigninPortals, SIGNIN_GL_EVENT, createSigninWays, providerTiles, type Way, forgetPerson, keepPersonPic, recentPeople, rememberPerson, type RecentPerson, type RecentWay, pixelIn, blockDissolve, siteCell, theme } from '#lib/accounts/index.ts';
+	import { SigninBrand, SigninTheme, liftAboveKeyboard, SigninCode, SigninHelp, SigninForgot, SigninLoginForm, SigninPerson, SigninRecent, SigninServerForm, SigninTiles, SigninWait, signInNext, takeHandoff, staggerParts, focusFirstField, focusStepIn, SigninBackdrop, SigninPortals, SIGNIN_GL_EVENT, createSigninWays, providerTiles, type Way, forgetPerson, keepPersonPic, recentPeople, rememberPerson, type RecentPerson, type RecentWay, wayName, pixelIn, blockDissolve, siteCell, theme } from '#lib/accounts/index.ts';
 	import { SetupBar, phasesFor, PickLanguage, createSetupSignin, setupSaved, forgetSetup, passwordProblem, uploadAvatar, saveAccount, SetupIntro } from '#lib/setup/index.ts';
 	import { onMount, tick, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
@@ -13,6 +13,7 @@
 	import { loaderReady, playHandoff, playSignIn, SIGNIN_HOLD_MS, VEIL_MS } from '#lib/core/loader.ts';
 	import { ApiError, api, message } from '#lib/core/api.ts';
 	import { session, type SignInResult } from '#lib/core/session.svelte.ts';
+	import './discreet.css';
 
 	const MIN_LENGTH = $derived(session.s.minPassword);
 	let name = $state('');
@@ -21,8 +22,6 @@
 	// Which account view: 'auto' (one person: their step; more: the list), the list, another account (the usual form), or one person by index.
 	let acct = $state<'auto' | 'list' | 'new' | number>('auto');
 	let editing = $state(false);
-	// The way's name for people: Password, Plex, Jellyfin, Emby, Single sign-on.
-	const wayName = (w: RecentWay) => (w === 'oidc' ? t('accounts.tiles.sso') : w === 'password' ? t('accounts.signin.passwordLabel') : w.slice(0, 1).toUpperCase() + w.slice(1));
 	const focusStep = () => focusStepIn(() => panelEl);
 	function openPerson(i: number) {
 		editing = false;
@@ -62,7 +61,7 @@
 	let now = $state(Date.now());
 
 	// Which way: the list of buttons, the HolyArrs password, or a Jellyfin or Emby account. With only the password on, the form shows at once.
-	let chosen = $state<'choose' | 'password' | 'jellyfin' | 'emby'>('choose');
+	let chosen = $state<'choose' | 'password' | 'jellyfin' | 'emby' | 'silo'>('choose');
 	// Set once the first step passed and a two-factor code is needed.
 	let ticket = $state('');
 	let otp = $state('');
@@ -115,7 +114,7 @@
 	// How the owner was made, for remembering them on this device.
 	let firstRunWay: RecentWay | '' = '';
 	const waiting = $derived(Math.max(0, Math.ceil((waitUntil - now) / 1000)));
-	const wayWord = { jellyfin: 'Jellyfin', emby: 'Emby' } as const;
+	const wayWord = { jellyfin: 'Jellyfin', emby: 'Emby', silo: 'Silo' } as const;
 	const outside = $derived(session.s.ways.filter((w) => w !== 'password'));
 	const tiles = $derived(providerTiles(session.s.ways as Way[]));
 	const formOn = $derived(session.s.ways.includes('password'));
@@ -125,6 +124,7 @@
 	const shown = $derived(recent.filter((p) => session.s.ways.includes(p.way)));
 	// The owner exists but first-run setup is not finished: sign-in stays the setup's Sign in step (step bar, owner only, no account list) until it is.
 	const setupSignin = $derived(mode !== 'setup' && session.s.setupPending);
+	const discreet = $derived(session.s.discreetSignin && mode !== 'setup' && !setupSignin);
 	const setup = createSetupSignin({
 		welcomed: page.url.searchParams.get('out') === '1' || page.url.searchParams.get('setup') === 'account',
 		get mode() { return mode; },
@@ -155,7 +155,7 @@
 	// The owner's picture, picked on the account step; sent once the account exists.
 	let avatarFile = $state<File | null>(null);
 	const acctView = $derived(
-		mode !== 'login' || setupSignin || !shown.length || acct === 'new' ? 'none' : acct === 'list' || (acct === 'auto' && shown.length > 1) ? 'list' : 'person'
+		mode !== 'login' || setupSignin || discreet || !shown.length || acct === 'new' ? 'none' : acct === 'list' || (acct === 'auto' && shown.length > 1) ? 'list' : 'person'
 	);
 	const person = $derived(acctView === 'person' ? (shown[typeof acct === 'number' ? acct : 0] ?? shown[0]) : null);
 	// A chosen person fills the name and way the form signs in with.
@@ -164,7 +164,7 @@
 		if (!p) return;
 		untrack(() => {
 			name = p.login ?? p.name;
-			chosen = p.way === 'jellyfin' || p.way === 'emby' ? p.way : 'choose';
+			chosen = p.way === 'jellyfin' || p.way === 'emby' || p.way === 'silo' ? p.way : 'choose';
 			pw = '';
 			error = '';
 		});
@@ -177,7 +177,7 @@
 		if (editAcct) return setup.welcomed ? { label: t('welcome.back'), go: () => { setup.welcomed = false; focusStep(); } } : toLang;
 		if (mode === 'setup') return setup.welcomed ? { label: t('welcome.back'), go: () => { setup.welcomed = false; focusStep(); } } : toLang;
 		if (setupSignin && mode === 'login') return setup.ownerWays ? null : chosen !== 'choose' && outside.length ? { label: t('accounts.login.otherWays'), go: () => pick('choose') } : { label: t('welcome.back'), go: () => ((setup.ownerWays = true), focusStep()) };
-		if (mode !== 'login' || !shown.length) return null;
+		if (mode !== 'login' || discreet || !shown.length) return null;
 		if (acctView === 'list' && shown.length === 1) return { label: t('accounts.login.backTo', { name: shown[0].name }), go: () => openPerson(0) };
 		if ((acctView === 'person' && shown.length > 1) || acct === 'new') return { label: t('accounts.login.allAccounts'), go: showList };
 		return null;
@@ -191,27 +191,27 @@
 		if (session.s.state === 'unknown') return { duration: 0 };
 		if (!firstStep) firstStep = step;
 		// Setup steps swap at once: the press shows only on the button, never as a dissolve over the whole card.
-		return { duration: calm || step === firstStep || mode === 'setup' || setupSignin ? 0 : 300 };
+		return { duration: calm || discreet || step === firstStep || mode === 'setup' || setupSignin ? 0 : 300 };
 	});
 	let leaving = $state(false);
 	let importPaused = $state(false);
+	let wasOut = $state(false);
 	let panelEl = $state<HTMLDivElement>();
 	let coverEl = $state<HTMLDivElement>();
 	let left = false;
 
-	// The card is there on the first frame; its contents come in as a soft stagger (logo, tiles, "or", fields, button: 70 ms apart, done in about 1 s). Focus goes to the name field at once, so typing never waits.
-	// Back from the setup wizard lands here still signed in (?out=1): it signs out in place, with no entrance, so it reads as the same card going back one step.
+	// Back from setup (?out=1) signs out in place, with no entrance.
 	const fromSetup = page.url.searchParams.get('out') === '1' || page.url.searchParams.get('edit') === '1';
 	let outDone = $state(page.url.searchParams.get('out') !== '1');
 	let intro = $state(!fromSetup);
-	// The stagger waits (paused, at its first frame) while the wallpaper's wave shader compiles: on a first visit the GPU is busy with it for about 100 ms, and a fade caught in that would hitch. SigninBackdrop signals when it is ready.
+	// Wait for SigninBackdrop's shader before playing the entrance.
 	let glWait = $state(!fromSetup);
 	const GL_WAIT_CAP_MS = 450;
 	let staggered = false;
 	$effect(() => {
 		if (staggered || session.s.state === 'unknown' || !panelEl) return;
 		staggered = true;
-		if (fromSetup) return;
+		if (fromSetup || discreet) return;
 		staggerParts(panelEl);
 		// Later step changes use their own rise, not this entrance.
 		setTimeout(() => (intro = false), 1400);
@@ -228,7 +228,7 @@
 				history.replaceState(history.state, '', to('/login'));
 			});
 		const handed = takeHandoff();
-		[ticket, importPaused] = [handed.ticket || ticket, handed.importPaused];
+		[ticket, importPaused, wasOut] = [handed.ticket || ticket, handed.importPaused, handed.signedOut];
 		calm = reducedMotion();
 		recent = recentPeople();
 		const go = () => (glWait = false);
@@ -261,11 +261,11 @@
 			firstRunWay ||
 			(lastWay === 'plex' || lastWay === 'oidc'
 				? lastWay
-				: !tileWay && name.trim() && (via === 'password' || via === 'jellyfin' || via === 'emby')
+				: !tileWay && name.trim() && (via === 'password' || via === 'jellyfin' || via === 'emby' || via === 'silo')
 					? via
 					: '');
-		if (way) {
-			rememberPerson(session.s.name, way, way === 'jellyfin' || way === 'emby' ? name.trim() : undefined);
+		if (way && !discreet) {
+			rememberPerson(session.s.name, way, way === 'jellyfin' || way === 'emby' || way === 'silo' ? name.trim() : undefined);
 			void keepPersonPic(session.s.name, session.s.avatar);
 		}
 		// Success, one continuous move: the Orbit grows out of the Sign in button and glides to the centre while the panel and the art dissolve under a veil in the app colour; the app opens under the same Orbit, which then leaves as the page appears.
@@ -397,7 +397,7 @@
 		focusStep();
 	}
 
-	function pick(w: 'choose' | 'password' | 'jellyfin' | 'emby') {
+	function pick(w: 'choose' | 'password' | 'jellyfin' | 'emby' | 'silo') {
 		chosen = w;
 		error = '';
 		pw = '';
@@ -424,11 +424,11 @@
 	<title>{t('accounts.login.pageTitle', { what: mode === 'setup' || setupSignin ?t('accounts.login.setUp') : t('accounts.signin.signIn') })}</title>
 </svelte:head>
 
-<main class="wrap" class:leaving data-theme="dark">
-	<SigninBackdrop />
+<main class="wrap" class:leaving data-discreet-signin={discreet ? '' : undefined} data-theme={discreet ? theme.value : 'dark'}>
+	{#if !discreet}<SigninBackdrop />{/if}
 	<div class="cover" bind:this={coverEl} aria-hidden="true"></div>
-	<div class="panel" class:setup={mode === 'setup' || setupSignin} class:welcome-intro={mode === 'setup' && !setup.welcomed} class:intro class:gl-wait={glWait} class:light={theme.value === 'light'} data-theme={theme.value} bind:this={panelEl} data-signin-panel>
-		<SigninBrand />
+	<div class="panel" class:setup={mode === 'setup' || setupSignin} class:welcome-intro={mode === 'setup' && !setup.welcomed} class:intro={intro && !discreet} class:gl-wait={glWait && !discreet} class:light={theme.value === 'light'} data-theme={theme.value} bind:this={panelEl} data-signin-panel>
+		{#if !discreet}<SigninBrand />{/if}
 		{#if mode === 'setup' && session.s.state !== 'unknown'}<SetupBar current={setup.welcomed ? 'signin' : setup.langDone ? 'welcome' : 'language'} phases={phasesFor({ withServer: true })} />{/if}
 		{#if setupSignin && session.s.state !== 'unknown'}<SetupBar current="signin" phases={phasesFor({ withServer: true })} />{/if}
 		{#if backTo && session.s.state !== 'unknown' && !ways.ssoFinishing && !ways.plexWaiting}
@@ -436,8 +436,7 @@
 		{/if}
 
 		{#if session.s.state === 'unknown' || ways.ssoFinishing}
-			<!-- As tall as the usual sign-in form, so the card does not jump when the session answers. -->
-			<div class="sk" class:tall={recent.length > 1} style="border-radius: var(--r-card)"></div>
+			<div class="sk" class:tall={!discreet && recent.length > 1} style="border-radius: var(--r-card)"></div>
 			{#if ways.ssoFinishing}<p class="small muted" role="status">{t('accounts.login.finishing')}</p>{/if}
 		{:else}
 			{#if importPaused}<p class="form-error" role="status" data-testid="import-paused">{t('accounts.login.importPaused')}</p>{/if}
@@ -458,8 +457,11 @@
 					{:else if acctView !== 'none'}
 						<!-- One person: their face and name lead; the heading stays for screen readers. -->
 						<h1 class="title" class:sr-only={acctView === 'person'}>{acctView === 'list' ? t('accounts.login.who') : t('accounts.signin.signIn')}</h1>
+						{#if wasOut && mode === 'login'}<p class="lead" role="status">{t('accounts.login.signedOutNote')}</p>{/if}
 						{#if acctView === 'list'}
 							<SigninRecent {shown} {editing} {wayName} {dropPerson} {openPerson} {another} />
+							<!-- Single sign-on sent the browser back here (?sso=failed or elsewhere): say so on the list too. -->
+							{#if error}<p class="form-error" role="alert">{error}</p>{/if}
 							<button class="link" type="button" aria-pressed={editing} onclick={() => (editing = !editing)}>{editing ? t('accounts.login.done') : t('accounts.login.editList')}</button>
 						{:else if person}
 							<SigninPerson {person} {name} bind:pw bind:showPw {error} {waiting} {busy} {lastWay} {tileWay} {failN} {wayName} press={ways.press} {submit} />
@@ -467,7 +469,8 @@
 						{/if}
 						{#if formOn}<SigninHelp {calm} onforgot={openForgot} />{/if}
 					{:else}
-						<h1 class="title">{mode === 'setup' ? (setup.setupWay === 'choose' ? t('welcome.pickServer') : setup.setupWay === 'password' ? t('welcome.account.title') : t('accounts.signin.signInWith', { way: setup.setupName(setup.setupWay) })) : mode === 'code' ? t('accounts.login.twoStep') : via === 'jellyfin' || via === 'emby' ? t('accounts.signin.signInWith', { way: wayWord[via] }) : setupSignin ? t('welcome.account.title') : t('accounts.signin.signIn')}</h1>
+						<h1 class="title">{mode === 'setup' ? (setup.setupWay === 'choose' ? t('welcome.pickServer') : setup.setupWay === 'password' ? t('welcome.account.title') : t('accounts.signin.signInWith', { way: setup.setupName(setup.setupWay) })) : mode === 'code' ? t('accounts.login.twoStep') : via === 'jellyfin' || via === 'emby' || via === 'silo' ? t('accounts.signin.signInWith', { way: wayWord[via] }) : setupSignin ? t('welcome.account.title') : t('accounts.signin.signIn')}</h1>
+						{#if wasOut && mode === 'login'}<p class="lead" role="status">{t('accounts.login.signedOutNote')}</p>{/if}
 						{#if mode === 'setup'}
 							<p class="lead">{setup.setupWay === 'choose' ? t('welcome.pickServerLead') : setup.setupWay === 'plex' ? t('welcome.plexLead') : setup.setupServer ? t('accounts.login.useAdmin', { way: wayWord[setup.setupServer] }) : t('welcome.account.lead')}</p>
 							{#if session.s.configUnmapped}
@@ -475,7 +478,7 @@
 							{/if}
 						{:else if mode === 'code'}
 							<p class="lead">{useBackup ? t('accounts.login.enterBackup') : t('accounts.login.enterSix')}</p>
-						{:else if via === 'jellyfin' || via === 'emby'}
+						{:else if via === 'jellyfin' || via === 'emby' || via === 'silo'}
 							<p class="lead">{t('accounts.login.useYour', { way: wayWord[via] })}</p>
 						{:else if setupSignin}
 							<p class="lead">{t('welcome.ownerSignIn')}</p>
@@ -515,7 +518,7 @@
 			{/key}
 		{/if}
 	</div>
-	<SigninPortals symbols={mode !== 'setup'} />
+	{#if !discreet}<SigninPortals symbols={mode !== 'setup'} />{/if}
 	<SigninTheme {panelEl} />
 </main>
 
@@ -555,7 +558,7 @@
 		zoom: var(--z);
 		width: min(calc(clamp(360px, 24vw, 440px) / var(--z)), calc(100% / var(--z)));
 		padding: 34px 34px 32px;
-		border-radius: 28px;
+		border-radius: calc(28px * var(--radius-scale, 1));
 		/* Glass: a light tint over a deep blur, so the wallpaper's colour comes through; the darkening brightness() keeps white text above AA on bright art. */
 		background: rgb(14 14 18 / 0.46);
 		-webkit-backdrop-filter: blur(40px) saturate(1.7) brightness(0.72);
@@ -565,6 +568,8 @@
 	}
 	/* First-run setup: wider, so the six-step bar and the way tiles get room; welcome uses the same 672px content width, so steps never jump. */
 	.panel.setup { width: min(calc(740px / var(--z)), calc(100% / var(--z))); }
+	/* The wizard's glass (welcome page): darker, because the setup card has small grey words on it too. */
+	.panel.setup:not(.light) { -webkit-backdrop-filter: blur(40px) saturate(1.7) brightness(0.45); backdrop-filter: blur(40px) saturate(1.7) brightness(0.45); }
 	/* Setup header matches the wizard's: the 28px logo alone, the step bar right under it. */
 	.panel.setup :global(.brand) { margin-bottom: 0; min-height: 28px; }
 	.panel.setup :global(.brand span) { display: none; }
@@ -612,15 +617,9 @@
 	.light :global(.input) { background: rgb(255 255 255 / 0.6); border-color: rgb(255 255 255 / 0.75); color: #111; }
 	/* The resting light field above outranks app.css's hover, focus and error borders, so give them back. */
 	.light :global(.input:hover) { border-color: rgb(0 0 0 / 0.16); }
-	.light :global(.input:focus-visible) { border-color: var(--accent); box-shadow: 0 0 0 3px rgb(229 53 43 / 0.22); }
+	.light :global(.input:focus-visible) { border-color: color-mix(in srgb, var(--text, #fff) 35%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--text, #fff) 14%, transparent); }
 	.light :global(.input[aria-invalid='true']) { border-color: var(--fail); }
-	.light .link {
-		color: #1d1d1f;
-		font-weight: 600;
-		text-decoration: underline;
-		text-underline-offset: 3px;
-		text-decoration-color: rgb(0 0 0 / 0.25);
-	}
+	.light .link { color: #1d1d1f; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: rgb(0 0 0 / 0.25); }
 	.light .form-error { background: rgb(255 241 240 / 0.88); border-color: rgb(215 0 21 / 0.35); color: #9b0010; }
 	.light .corner :global(.ui-ibtn.glass) {
 		color: #1d1d1f;
@@ -658,7 +657,7 @@
 	.form-error {
 		margin: var(--gap) 0;
 		padding: 10px 14px;
-		border-radius: 12px;
+		border-radius: var(--r-card);
 		background: rgb(255 69 58 / 0.12);
 		border: 1px solid rgb(255 69 58 / 0.26);
 		color: #ffb3ad;
@@ -701,7 +700,6 @@
 }
 	.link:active { background: rgb(255 255 255 / 0.14); }
 	.light .link:active { background: rgb(0 0 0 / 0.09); }
-	@keyframes orbit { to { transform: rotate(360deg); } }
 
 	@media (prefers-reduced-motion: reduce) {
 		.panel { transition: none; }
@@ -742,20 +740,20 @@
 		.panel.setup .lead { font-size: 17px; }
 		/* The ways: a 2x2 grid of large tiles, each with a plain line under its name. */
 		.panel.setup :global(.provs[data-testid='setup-ways']:not([data-n='1'])) { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-		.panel.setup :global(.provs .prov) { min-height: clamp(170px, 21vh, 220px); justify-content: center; gap: 12px; padding: 20px 24px; font: 600 20px/1.2 var(--font-ui); border-radius: 22px; }
+		.panel.setup :global(.provs .prov) { min-height: clamp(170px, 21vh, 220px); justify-content: center; gap: 12px; padding: 20px 24px; font: 600 20px/1.2 var(--font-ui); border-radius: calc(22px * var(--radius-scale, 1)); }
 		.panel.setup :global(.provs .prov svg) { width: 48px; height: 48px; }
 		.panel.setup :global(.provs .prov .desc) { font-size: 15px; }
 		.panel.setup :global(.provs[data-n='1'] .prov) { min-height: 64px; flex-direction: row; }
 		.panel.setup :global(.field label) { font-size: 15px; }
 		.panel.setup :global(.input) { min-height: 52px; height: 52px; font-size: 17px; }
 		.panel.setup :global(.submit .ui-btn) { min-height: 48px; height: 48px; font-size: 17px; } .panel.setup :global(.submit .ui-btn.primary) { border-radius: var(--r-card); }
-		/* Same frame as the wizard steps: the logo and step bar at one spot, the title at one spot, and the main button on the card's foot at the card's full width, so nothing moves between steps. */
+		/* Same frame as the wizard steps: the logo and step bar at one spot, the title at one spot, and the main button on the card's foot at the card's full width, so nothing moves between steps. The card's height is fixed, so a step that does not fit scrolls, with room so focus rings and the button's shadow are not cut. */
 		.panel.setup.welcome-intro :global(.brand) { font-size: inherit; gap: 10px; margin-bottom: 0; }
 		.panel.setup.welcome-intro :global(.brand img) { width: 28px; height: 28px; }
-		.panel.setup > .step, .panel.setup > .step.intro-step, .panel.setup > .step:not(.intro-step) { flex: 1 1 auto; min-height: 0; width: 100%; margin: clamp(24px, 4vh, 56px) 0 0; display: flex; flex-direction: column; justify-content: flex-start; }
-		.panel.setup > .step > :global(form) { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+		.panel.setup > .step, .panel.setup > .step.intro-step, .panel.setup > .step:not(.intro-step) { flex: 1 1 auto; min-height: 0; width: calc(100% + 12px); margin: calc(var(--setup-top) - 6px) -6px -18px; padding: 6px 6px 18px; box-sizing: border-box; display: flex; flex-direction: column; justify-content: flex-start; overflow-y: auto; overscroll-behavior: contain; scroll-padding-block: 6px 18px; }
+		.panel.setup > .step > :global(form) { flex: 1 0 auto; display: flex; flex-direction: column; }
 		.panel.setup > .step :global(.acct-grid), .panel.setup > .step :global(.tiles), .panel.setup > .step :global(.provs), .panel.setup > .step > :global(.form-error) { width: min(100%, 900px); margin-inline: auto; box-sizing: border-box; }
-		.panel.setup { padding-bottom: 34px; }
+		.panel.setup { padding-block: var(--setup-pad); } .panel.setup .corner { top: calc(var(--setup-pad) - 2px); }
 		.panel.setup > .step :global(.submit.submit) { margin-top: auto; margin-inline-start: 0; padding-top: var(--s-4); }
 		.panel.setup > .step :global(.input.input) { min-height: 52px; height: 52px; font-size: 17px; border-radius: var(--g-r, 12px); }
 	}
@@ -771,7 +769,7 @@
 			width: 100%;
 			max-width: 440px;
 			padding: 14px 16px 4px;
-			border-radius: 24px;
+			border-radius: calc(24px * var(--radius-scale, 1));
 			transform: translateY(calc(-1 * var(--kb, 0px)));
 			transition: transform var(--dur) var(--ease-out);
 		}

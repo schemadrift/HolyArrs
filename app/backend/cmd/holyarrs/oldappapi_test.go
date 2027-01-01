@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,7 @@ type oldAppFix struct {
 	base                  string // the URL base, "" for none
 	art                   *library.ArtworkCache
 	vault                 *secrets.Vault // keeps the keys of the Sources Prowlarr writes
+	lib                   *library.Service
 }
 
 func (f *oldAppFix) call(c *http.Client, csrf, method, path, body string, hdr ...string) (int, http.Header, string) {
@@ -126,7 +128,7 @@ func newOldAppFix(t *testing.T, base ...string) *oldAppFix {
 	}
 	h := buildHandlers(services{Store: s, Queue: q, Library: lib, Metadata: metadata.Lab(), Version: "test",
 		Auth: accounts.New(s, accounts.Options{}), Parts: pc, Secrets: vault}).Handler()
-	f := &oldAppFix{t: t, s: s, pc: pc, showDir: t.TempDir(), movieDir: t.TempDir(), art: art, vault: vault}
+	f := &oldAppFix{t: t, s: s, pc: pc, showDir: t.TempDir(), movieDir: t.TempDir(), art: art, vault: vault, lib: lib}
 	if len(base) > 0 {
 		h, f.base = webserver.UnderURLBase(base[0], h), base[0]
 	}
@@ -406,6 +408,29 @@ func TestOldAppPartOff(t *testing.T) {
 	f.arrOK(f.radarrKey, "GET", "/radarr/api/v3/movie", "", 200)
 }
 
+func TestOldAppLidarrHomepage(t *testing.T) {
+	t.Parallel()
+	f := newOldAppFix(t)
+	if err := f.pc.Set(context.Background(), parts.Music, true, domain.System); err != nil {
+		t.Fatal(err)
+	}
+	f.turnOn()
+	st, body := f.session("POST", "/api/v1/settings/old-app-api/keys/lidarr", "")
+	if st != http.StatusCreated {
+		t.Fatalf("Lidarr key: %d %s", st, body)
+	}
+	key := aiField(body, "key")
+	for _, endpoint := range []string{"artist", "wanted/missing", "queue/status"} {
+		path := "/lidarr/api/v1/" + endpoint
+		if st, header, body := f.arr(key, "GET", path, ""); st != http.StatusOK || header.Get("X-Application-Version") != arrapi.LidarrVersion {
+			t.Errorf("%s: %d %s", path, st, body)
+		}
+		if st, _, body := f.arr(f.sonarrKey, "GET", path, ""); st != http.StatusUnauthorized && st != http.StatusForbidden {
+			t.Errorf("%s with Sonarr key: %d %s", path, st, body)
+		}
+	}
+}
+
 // The calls of the server test, field by field, and paths in any case.
 func TestOldAppServerTestFields(t *testing.T) {
 	t.Parallel()
@@ -541,7 +566,11 @@ func TestOldAppSeerrFlow(t *testing.T) {
 	if num(lm["tvdbId"]) != 200 || len(lm["seasons"].([]any)) != 3 || lm["added"] != "0001-01-01T00:00:00Z" {
 		t.Fatalf("lookup: %v", lm)
 	}
-	arrList(t, "free text lookup", f.arrOK(son, "GET", s+"series/lookup?term=lab", "", 200), 1)
+	// The same show by its name answers the same, seasons and TVDB id too.
+	byName := arrList(t, "free text lookup", f.arrOK(son, "GET", s+"series/lookup?term=lab", "", 200), 1)[0]
+	if !reflect.DeepEqual(byName, look) {
+		t.Fatalf("by name: %v\nby id: %v", byName, look)
+	}
 	arrList(t, "bad tvdb lookup", f.arrOK(son, "GET", s+"series/lookup?term=tvdb:abc", "", 200), 0)
 	arrList(t, "unknown tvdb lookup", f.arrOK(son, "GET", s+"series/lookup?term=tvdb:999", "", 200), 0)
 	arrList(t, "series by tvdb, none", f.arrOK(son, "GET", s+"series?tvdbId=200", "", 200), 0)
@@ -667,6 +696,15 @@ func TestOldAppSeerrFlow(t *testing.T) {
 		t.Fatalf("movie lookup: %v", ml)
 	}
 	arrList(t, "movie by name", f.arrOK(rad, "GET", r+"movie/lookup?term=dune", "", 200), 1)
+	// By id, Radarr answers one movie, not a list, and 404 for no match (#1585).
+	byID := fields(t, "lookup by tmdb", f.arrOK(rad, "GET", r+"movie/lookup/tmdb?tmdbId=693134", "", 200), []string{"title", "tmdbId"}, "id")
+	if num(byID["tmdbId"]) != 693134 {
+		t.Fatalf("lookup by tmdb: %v", byID)
+	}
+	fields(t, "lookup by imdb", f.arrOK(rad, "GET", r+"movie/lookup/imdb?imdbId=tt15239678", "", 200), []string{"title", "tmdbId"}, "id")
+	for _, q := range []string{"tmdb?tmdbId=999999", "tmdb?tmdbId=abc", "tmdb", "imdb?imdbId=tt0000000", "imdb?imdbId=", "imdb", "imdb?imdbId=abc", "imdb?imdbId=%20"} {
+		f.arrOK(rad, "GET", r+"movie/lookup/"+q, "", 404)
+	}
 	addMovie := fmt.Sprintf(`{"title":"Dune: Part Two","qualityProfileId":%d,"profileId":%d,"titleSlug":"693134","minimumAvailability":"released",
 		"tmdbId":693134,"year":2024,"rootFolderPath":%q,"monitored":true,"tags":[],"addOptions":{"searchForMovie":true}}`, profile, profile, f.movieDir)
 	st, hd, b = f.arr(rad, "POST", r+"movie", addMovie)
@@ -687,6 +725,8 @@ func TestOldAppSeerrFlow(t *testing.T) {
 	// In the Library, a lookup gives the id but no hasFile, like Radarr.
 	ml = fields(t, "movie lookup in library", arrList(t, "movie lookup", f.arrOK(rad, "GET", r+"movie/lookup?term=tmdb:693134", "", 200), 1)[0],
 		[]string{"id", "monitored", "qualityProfileId", "tags", "path"}, "hasFile", "statistics")
+	fields(t, "lookup by tmdb in library", f.arrOK(rad, "GET", r+"Movie/Lookup/Tmdb?tmdbid=693134", "", 200), []string{"id", "path"}, "hasFile")
+	fields(t, "lookup by imdb in library", f.arrOK(rad, "GET", r+"movie/lookup/imdb?imdbId=tt15239678", "", 200), []string{"id", "path"}, "hasFile")
 	ml["monitored"] = false
 	put, _ = json.Marshal(ml)
 	if a := f.arrOK(rad, "PUT", r+"movie", string(put), 202).(map[string]any); a["monitored"] != false {

@@ -35,18 +35,34 @@ func (a *Auth) state(w http.ResponseWriter, r *http.Request) {
 	_, _, ok := a.owner(r.Context())
 	out := map[string]any{"needs_setup": !ok, "ways": a.ways(r.Context()), "safe_mode": a.safeMode,
 		"min_password_length": MinPasswordLength(r.Context(), a.s.Read())}
+	if a.discreetSignin != nil && a.discreetSignin(r.Context()) {
+		out["discreet_signin"] = true
+	}
 	if a.configUnmapped {
 		out["config_unmapped"] = true
+	}
+	// The sign-in, welcome and invite pages show the server's default theme.
+	def := a.defaultTheme(r)
+	out["theme"] = def
+	// An installed theme pack: its file rides along, so those pages paint it (built-ins ship with the app).
+	if _, built := BuiltInTheme(def.ID); !built {
+		if t, ok := a.packTheme(def.ID); ok {
+			out["theme_file"] = t.Theme
+		}
+	}
+	if a.customCSS(r.Context()) != "" {
+		out["custom_css"] = true
 	}
 	// Opened by a name saves are refused on: say so on arrival, not on the
 	// first save.
 	if !a.hostAllowed(r) {
 		out["host_refused"] = echoHost(r.Host)
 	}
-	if ok && (a.resetLinkOn(r.Context()) || a.envReset) {
+	reset := !onRequestsAddress(r.Context()) // the owner reset is off there
+	if ok && reset && (a.resetLinkOn(r.Context()) || a.envReset) {
 		out["owner_reset"] = true
 	}
-	if a.envReset {
+	if reset && a.envReset {
 		out["owner_reset_env"] = true
 	}
 	// The owner exists but has not finished first-run setup: sign-in stays the setup step.

@@ -264,12 +264,13 @@ func isVideo(al metadata.Album) bool {
 
 // songAlbum finds a top song's release in the discography by name, also
 // without an edition after a dash ("Born To Die – Paradise Edition" is
-// "Born To Die").
+// "Born To Die") or a colon ("The Great Divide: The Last of the Bugs" is
+// the expanded edition of "The Great Divide").
 func songAlbum[T any](byName map[string]T, album string) (T, bool) {
 	if al, ok := byName[metadata.SongKey(album)]; ok {
 		return al, true
 	}
-	for _, dash := range []string{" – ", " — ", " - "} {
+	for _, dash := range []string{" – ", " — ", " - ", ": "} {
 		if i := strings.Index(album, dash); i > 0 {
 			if al, ok := byName[metadata.SongKey(album[:i])]; ok {
 				return al, true
@@ -469,6 +470,8 @@ func pageState(al library.AlbumSummary, busy bool) string {
 		return "complete"
 	case "partial", "missing", "not_out_yet", "not_included":
 		return al.State
+	case "downloading", "failed": // wanted and not here yet
+		return "missing"
 	}
 	return "not_included"
 }

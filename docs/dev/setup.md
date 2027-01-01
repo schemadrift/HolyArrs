@@ -119,6 +119,9 @@ Then `seed -config ./config` adds the demo library and `seed -config ./config -r
 | `ai_apps` | AI app connections and keys |
 | `row_title_stats` | Explore row statistics for the owner |
 | `go_back` | Steps to go back to the previous version |
+| `process_files` | A plugin changes new files after import (`process` hook) |
+| `plugin_lists` | Outside lists read by a plugin ([Outside list hook](plugins.md#outside-list-hook)) |
+| `downloader_plugins` | A plugin serves a built-in Downloader kind (Transmission for now) |
 
 To add one, register its name with `startup.RegisterFeature` and check `startup.FeatureOn` before you register its routes. The names live in `app/backend/internal/core/startup` (`feature.go`).
 

@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { editForm, withoutEditing } from '#lib/ui/edit-in-place.ts';
+	import { rulesFolder } from '#lib/mediafiles/index.ts';
+	import { firstField, formOpenings } from '#lib/ui/sheet-form.ts';
 	import { ask } from '#lib/ui/ask.svelte.ts';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { SkSettings } from '#lib/ui/sk/index.ts';
@@ -7,12 +8,14 @@
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import PageHeader from '#lib/ui/PageHeader.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
+	import Sheet from '#lib/ui/Sheet.svelte';
 	import Words from '#lib/ui/Words.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import EmptyState from '#lib/ui/EmptyState.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
-	import { every, listKinds, listLink, listSeasons, titleKinds } from '#lib/requests/index.ts';
-	import type { NeverAddEntry, OutsideList } from '#lib/requests/index.ts';
+	import { every, listKindsWith, listLink, listSeasons, pluginListLabel, SimklKeyCard, titleKinds } from '#lib/requests/index.ts';
+	import type { NeverAddEntry, OutsideList, PluginList } from '#lib/requests/index.ts';
 	import { onDestroy, onMount } from 'svelte';
 	import { session } from '#lib/core/session.svelte.ts';
 	import { api, ApiError } from '#lib/core/api.ts';
@@ -26,6 +29,9 @@
 	let folders = $state<LibraryFolder[]>([]);
 	let rules = $state<PickRulesView[]>([]);
 	let never = $state<NeverAddEntry[]>([]);
+	// Lists running plugins offer, while lists from plugins are turned on.
+	const pluginListsOn = $derived(!session.held('plugin_lists'));
+	let pluginLists = $state<PluginList[]>([]);
 	let loaded = $state(false);
 	let hasData = $state(false);
 	let error = $state('');
@@ -33,6 +39,10 @@
 
 	// The list form, for a new list (editId null) or a change.
 	let formOpen = $state(false);
+	const forms = formOpenings(() => formOpen, () => [name, kind, titleKind, ref, folderId, rulesId, keep, searchOnAdd, makeRequests, fourK, fourKFolder, fourKRules, seasons, newSeasons, enabled, hours]);
+	// The form keeps its words while the sheet closes.
+	let shown = $state(false);
+	const savedName = $derived(lists.find((l) => l.id === editId)?.name ?? '');
 	let editId = $state<number | null>(null);
 	let name = $state('');
 	let kind = $state('tmdb_list');
@@ -42,6 +52,10 @@
 	let rulesId = $state(0);
 	let keep = $state(true);
 	let searchOnAdd = $state(false);
+	let makeRequests = $state(false);
+	let fourK = $state<'' | 'on' | 'off'>('');
+	let fourKFolder = $state(0);
+	let fourKRules = $state(0);
 	let seasons = $state('all');
 	let newSeasons = $state('all');
 	let enabled = $state(true);
@@ -78,6 +92,23 @@
 	const kindFolders = $derived(folders.filter((f) => f.kind === titleKind));
 	const kindRules = $derived(rules.filter((r) => !r.kinds.length || r.kinds.includes(titleKind)));
 	const hasTrakt = $derived(lists.some((l) => l.kind === 'trakt_list'));
+	const formKinds = $derived(listKindsWith(pluginListsOn, kind));
+	// A saved plugin list whose plugin offers nothing now still shows, by its ref.
+	const pluginChoices = $derived(ref && kind === 'plugin_list' && !pluginLists.some((p) => p.ref === ref) ? [...pluginLists, { plugin: '', plugin_name: '', ref, name: ref, title_kind: titleKind }] : pluginLists);
+
+	async function loadPluginLists() {
+		if (!pluginListsOn) return;
+		pluginLists = (await api.get<{ lists: PluginList[] }>('/outside-lists/plugin-lists').catch(() => ({ lists: [] }))).lists;
+	}
+
+	/** Picking a plugin's list takes its movies-or-shows kind too. */
+	function pickPluginList() {
+		const l = pluginLists.find((p) => p.ref === ref);
+		if (l && l.title_kind !== titleKind) {
+			titleKind = l.title_kind;
+			pickTitleKind();
+		}
+	}
 
 	async function loadLists() {
 		lists = (await api.get<{ outside_lists: OutsideList[] }>('/outside-lists')).outside_lists;
@@ -98,6 +129,7 @@
 			traktMasked = (await api.get<{ key: string }>('/settings/trakt-key').catch(() => ({ key: '' }))).key;
 			mdblistMasked = (await api.get<{ key: string }>('/settings/mdblist-key').catch(() => ({ key: '' }))).key;
 			trakt = await api.get<TraktStatus>('/settings/trakt-signin').catch(() => null);
+			void loadPluginLists(); // a slow plugin must not hold the page
 			hasData = true;
 			error = '';
 		} catch (e) {
@@ -114,6 +146,8 @@
 	});
 
 	function openForm(l?: OutsideList) {
+		forms.opened();
+		saving = false;
 		formError = '';
 		editId = l?.id ?? null;
 		name = l?.name ?? '';
@@ -124,23 +158,32 @@
 		rulesId = l?.pick_rules_id ?? 0;
 		keep = l?.keep_up_to_date ?? true;
 		searchOnAdd = l?.search_on_add ?? false;
+		makeRequests = l?.make_requests ?? false;
+		fourK = l?.four_k ?? '';
+		fourKFolder = l?.four_k_library_folder_id ?? 0;
+		fourKRules = l?.four_k_pick_rules_id ?? 0;
 		seasons = l?.seasons || 'all';
 		newSeasons = l?.new_seasons || 'all';
 		enabled = l?.enabled ?? true;
 		hours = l?.sync_every_hours ?? 12;
-		formOpen = true;
+		formOpen = shown = true;
 	}
 
 	/** Switches between a movie and a show list; folder and Pick rules start over. */
 	function pickTitleKind() {
 		folderId = folders.find((f) => f.kind === titleKind)?.id ?? 0;
 		rulesId = 0;
+		fourKFolder = 0;
+		fourKRules = 0;
 	}
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!formOpen) return;
 		formError = '';
 		saving = true;
+		const sent = forms.sent();
+		const id = editId;
 		const body = {
 			name: name.trim(),
 			kind,
@@ -150,6 +193,10 @@
 			pick_rules_id: rulesId,
 			keep_up_to_date: keep,
 			search_on_add: searchOnAdd,
+			make_requests: makeRequests,
+			four_k: fourK,
+			four_k_library_folder_id: fourKFolder,
+			four_k_pick_rules_id: fourKRules,
 			...(titleKind === 'show' ? { seasons, new_seasons: seasons === 'future' ? 'all' : newSeasons } : {}),
 			enabled,
 			sync_every_hours: Number(hours) || 12
@@ -157,13 +204,18 @@
 		try {
 			if (editId === null) await api.post<OutsideList>('/outside-lists', body);
 			else await api.put<OutsideList>(`/outside-lists/${editId}`, body);
-			formOpen = false;
+			if (sent.shown()) formOpen = false;
 			toasts.push(t('settings.outsideLists.saved'), 'ok', { body: enabled ? t('settings.outsideLists.readingNow') : t('settings.outsideLists.listOff') });
-			await loadLists();
+			// The list is saved by now, so a failed read of the lists is not a failed save.
+			await loadLists().catch((err) => (error = message(err)));
+			// The same one opened again before the answer: show what was saved, not what was there before.
+			const now = lists.find((l) => l.id === id);
+			if (now && !saving && editId === now.id && sent.reopened()) openForm(now);
 		} catch (err) {
-			formError = message(err);
+			if (sent.shown()) formError = message(err);
+			else toasts.push(t('ui.form.saveFailed', { name: body.name }), 'fail', { body: message(err) });
 		} finally {
-			saving = false;
+			if (sent.latest()) saving = false;
 		}
 	}
 
@@ -332,23 +384,24 @@
 	}
 </script>
 
-<svelte:head><title>{t('settings.outsideLists.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.outsideLists.label')} · HolyArrs</title></svelte:head>
 
-<PageHeader title={t('settings.outsideLists.title')}>
+<PageHeader title={t('core.settings.outsideLists.label')}>
 	{#snippet actions()}
-		{#if !formOpen && loaded && hasData && lists.length}<Button icon="plus" variant="primary" type="button" onclick={() => openForm()}>{t('settings.outsideLists.add')}</Button>{/if}
+		{#if loaded && hasData && lists.length}<Button icon="plus" variant="primary" type="button" onclick={() => openForm()}>{t('settings.outsideLists.add')}</Button>{/if}
 	{/snippet}
 </PageHeader>
 
-{#if formOpen}
-	<form class="sc-form" use:editForm={editId} onsubmit={save} aria-label={editId === null ? t('settings.outsideLists.add') : t('settings.outsideLists.change', { name })}>
-		<SettingsCard title={editId === null ? t('settings.outsideLists.add') : t('settings.outsideLists.change', { name })}>
+<Sheet bind:open={formOpen} keepTyped title={editId === null ? t('settings.outsideLists.add') : t('settings.outsideLists.change', { name: savedName })} placement="center" size="lg" onclose={() => (shown = false)}>
+{#if shown}
+	<form class="sc-form" use:firstField onsubmit={save} aria-label={editId === null ? t('settings.outsideLists.add') : t('settings.outsideLists.change', { name: savedName })}>
+		<SettingsCard title={editId === null ? t('settings.outsideLists.add') : t('settings.outsideLists.change', { name: savedName })}>
 			<Field id="ol-name" label={t('settings.outsideLists.name')}>
 				<input id="ol-name" class="input" bind:value={name} maxlength="80" required placeholder={t('settings.outsideLists.nameExample')} />
 			</Field>
 			<Field id="ol-kind" label={t('settings.outsideLists.kind')}>
-				<select id="ol-kind" class="input" bind:value={kind}>
-					{#each listKinds as [k, label] (k)}<option value={k}>{label}</option>{/each}
+				<select id="ol-kind" class="input" bind:value={kind} onchange={() => (ref = '')}>
+					{#each formKinds as [k, label] (k)}<option value={k}>{label}</option>{/each}
 				</select>
 			</Field>
 			<Field id="ol-holds" label={t('settings.outsideLists.adds')}>
@@ -357,9 +410,22 @@
 				</select>
 			</Field>
 			<Field id="ol-ref" label={t('settings.outsideLists.which')}>
-				<input id="ol-ref" class="input mono" bind:value={ref} required autocomplete="off" spellcheck="false" />
-				<span class="hint">{listKinds.find(([k]) => k === kind)?.[2]}</span>
+				{#if kind === 'plugin_list'}
+					<select id="ol-ref" class="input" bind:value={ref} required onchange={pickPluginList}>
+						<option value="" disabled>{t('settings.outsideLists.pickPluginList')}</option>
+						{#each pluginChoices as p (p.ref)}<option value={p.ref}>{p.plugin_name ? `${p.plugin_name}: ${p.name}` : p.name}</option>{/each}
+					</select>
+					{#if pluginLists.length === 0}<span class="hint">{t('settings.outsideLists.noPluginLists')}</span>{/if}
+				{:else}
+					<input id="ol-ref" class="input mono" bind:value={ref} required autocomplete="off" spellcheck="false" />
+				{/if}
+				<span class="hint">{formKinds.find(([k]) => k === kind)?.[2]}</span>
 			</Field>
+			<label class="checkline">
+				<input type="checkbox" bind:checked={makeRequests} />
+				<span><b>{t('settings.outsideLists.makeRequests')}</b><br /><span class="hint">{t('settings.outsideLists.makeRequestsHint')}</span></span>
+			</label>
+			{#if !makeRequests}
 			<Field id="ol-folder" label={t('settings.outsideLists.folder')}>
 				<select id="ol-folder" class="input" bind:value={folderId}>
 					{#each kindFolders as f (f.id)}<option value={f.id}>{f.label || f.path} ({f.path})</option>{/each}
@@ -367,11 +433,32 @@
 				{#if kindFolders.length === 0}<span class="hint">{titleKind === 'show' ? t('settings.outsideLists.needShowFolder') : t('settings.outsideLists.needMovieFolder')}</span>{/if}
 			</Field>
 			<Field id="ol-rules" label={t('settings.outsideLists.quality')}>
-				<select id="ol-rules" class="input" bind:value={rulesId}>
+				<select id="ol-rules" class="input" bind:value={rulesId} onchange={() => (folderId = rulesFolder(rules, rulesId ?? 0, folders.filter((f) => f.kind === titleKind), titleKind) || folderId)}>
 					<option value={0}>{t('settings.outsideLists.folderOwn')}</option>
 					{#each kindRules as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
 				</select>
 			</Field>
+			<Field id="ol-4k" label={t('settings.outsideLists.fourK')}>
+				<select id="ol-4k" class="input" bind:value={fourK}>
+					<option value="">{t('settings.outsideLists.fourKDefault')}</option>
+					<option value="on">{t('settings.outsideLists.fourKOn')}</option>
+					<option value="off">{t('settings.outsideLists.fourKOff')}</option>
+				</select>
+			</Field>
+			{#if fourK === 'on'}
+				<Field id="ol-4k-folder" label={t('settings.outsideLists.fourKFolder')}>
+					<select id="ol-4k-folder" class="input" bind:value={fourKFolder}>
+						<option value={0}>{t('settings.outsideLists.fourKSame')}</option>
+						{#each kindFolders as f (f.id)}<option value={f.id}>{f.label || f.path} ({f.path})</option>{/each}
+					</select>
+				</Field>
+				<Field id="ol-4k-rules" label={t('settings.outsideLists.fourKQuality')}>
+					<select id="ol-4k-rules" class="input" bind:value={fourKRules}>
+						<option value={0}>{t('settings.outsideLists.fourKSame')}</option>
+						{#each kindRules as r (r.id)}<option value={r.id}>{r.name}</option>{/each}
+					</select>
+				</Field>
+			{/if}
 			{#if titleKind === 'show'}
 				<Field id="ol-seasons" label={t('settings.outsideLists.seasons')}>
 					<select id="ol-seasons" class="input" bind:value={seasons} aria-describedby="ol-seasons-hint">
@@ -387,30 +474,31 @@
 					<span class="hint" id="ol-new-hint">{seasons === 'future' ? t('settings.outsideLists.futureHint') : t('settings.outsideLists.laterHint')}</span>
 				</Field>
 			{/if}
-			<Field id="ol-hours" label={t('settings.outsideLists.hours')} hint={t('settings.outsideLists.hoursHint')}>
+			{/if}
+			<Field id="ol-hours" label={t('settings.outsideLists.hours')} hint={t('settings.outsideLists.hoursHint')} unit={t('health.unit.hours')}>
 				<input id="ol-hours" class="input" type="number" min="6" max="168" bind:value={hours} />
 			</Field>
-			<label class="checkline">
-				<input type="checkbox" bind:checked={keep} />
-				<span><b>{t('settings.outsideLists.keep')}</b><br /><span class="hint">{titleKind === 'show' ? t('settings.outsideLists.keepShows') : t('settings.outsideLists.keepMovies')}</span></span>
-			</label>
-			<label class="checkline">
-				<input type="checkbox" bind:checked={searchOnAdd} />
-				<span><b>{t('settings.outsideLists.search')}</b><br /><span class="hint">{titleKind === 'show' ? t('settings.outsideLists.searchShows') : t('settings.outsideLists.searchMovies')}</span></span>
-			</label>
+			{#if !makeRequests}
+				<label class="checkline">
+					<input type="checkbox" bind:checked={keep} />
+					<span><b>{t('settings.outsideLists.keep')}</b><br /><span class="hint">{titleKind === 'show' ? t('settings.outsideLists.keepShows') : t('settings.outsideLists.keepMovies')}</span></span>
+				</label>
+				<label class="checkline">
+					<input type="checkbox" bind:checked={searchOnAdd} />
+					<span><b>{t('settings.outsideLists.search')}</b><br /><span class="hint">{titleKind === 'show' ? t('settings.outsideLists.searchShows') : t('settings.outsideLists.searchMovies')}</span></span>
+				</label>
+			{/if}
 			<label class="checkline">
 				<input type="checkbox" bind:checked={enabled} />
 				<span><b>{t('settings.outsideLists.readThis')}</b></span>
 			</label>
 			{#if kind === 'trakt_list' && !traktMasked}<p class="notice warn">{t('settings.outsideLists.needKey')}</p>{/if}
 			{#if formError}<p class="form-error" role="alert">{formError}</p>{/if}
-			<div class="row" style="margin-top: var(--s-5)">
-				<Button variant="primary" type="submit" disabled={saving || kindFolders.length === 0} aria-busy={saving}>{t('settings.outsideLists.save')}</Button>
-				<Button variant="plain" type="button" onclick={() => (formOpen = false)}>{t('settings.outsideLists.cancel')}</Button>
-			</div>
+			<FormActions save={t('settings.outsideLists.save')} disabled={kindFolders.length === 0} busy={saving} oncancel={() => (formOpen = false)} cancelLabel={t('settings.outsideLists.cancel')} />
 		</SettingsCard>
 	</form>
 {/if}
+</Sheet>
 
 {#if !loaded}
 	<SkSettings rows={2} />
@@ -418,22 +506,23 @@
 	<LoadError hasData={false} message={error} onretry={load} />
 {:else}
 	{#if error}<LoadError hasData={true} message={error} onretry={load} />{/if}
-	{#if lists.length === 0 && !formOpen}
+	{#if lists.length === 0}
 		<EmptyState icon="inbox" title={t('settings.outsideLists.none')} text={t('settings.outsideLists.noneText')} action={{ label: t('settings.outsideLists.add'), onclick: () => openForm(), icon: 'plus' }} />
 	{:else if lists.length}
-		<ul class="card rows lists-card" aria-label={t('settings.outsideLists.title')}>
-			{#each withoutEditing(lists, formOpen ? editId : null) as l (l.id)}
-				<li class="list" data-testid="outside-list" data-edit-row={l.id}>
+		<ul class="rows lists-card item-cards" aria-label={t('settings.outsideLists.title')}>
+			{#each lists as l (l.id)}
+				<li class="list item-card" data-testid="outside-list">
 					<div class="grow">
 						<div class="row" style="gap: var(--s-2)">
 							<b>{l.name}</b>
-							<span class="chip">{listKinds.find(([k]) => k === l.kind)?.[1]}</span>
+							<span class="chip">{listKindsWith(true).find(([k]) => k === l.kind)?.[1]}</span>
 							<span class="chip">{l.title_kind === 'show' ? t('settings.outsideLists.shows') : t('settings.outsideLists.movies')}</span>
+							{#if l.make_requests}<span class="chip">{t('frame.nav.requests')}</span>{/if}
 							{#if !l.enabled}<span class="chip">{t('settings.outsideLists.off')}</span>{/if}
 							{#if l.last_error}<span class="chip fail">{t('settings.outsideLists.problem')}</span>{/if}
 						</div>
 						<div class="xs muted">
-							{#if listLink(l.kind, l.ref, l.title_kind)}<a class="ul" href={listLink(l.kind, l.ref, l.title_kind)} target="_blank" rel="noreferrer noopener">{l.ref}</a>{:else}{l.ref}{/if}
+							{#if listLink(l.kind, l.ref, l.title_kind)}<a class="ul" href={listLink(l.kind, l.ref, l.title_kind)} target="_blank" rel="noreferrer noopener">{l.ref}</a>{:else if l.kind === 'plugin_list'}{pluginListLabel(l.ref, pluginLists)}{:else}{l.ref}{/if}
 							· {t('settings.outsideLists.readEvery', { every: every(l.sync_every_hours) })}
 						</div>
 						{#if l.last_synced_at}
@@ -443,9 +532,9 @@
 						{/if}
 						{#if l.last_error}<p class="small bad-text" role="status">{l.last_error}</p>{/if}
 					</div>
-					<div class="row acts">
+					<div class="row acts item-acts">
 						<Button icon="refresh" type="button" onclick={() => syncNow(l)} disabled={busyId === l.id || !l.enabled} aria-busy={busyId === l.id}>{t('settings.outsideLists.readNow')}</Button>
-						<Button type="button" data-edit-change onclick={() => openForm(l)}>{t('settings.outsideLists.changeButton')}</Button>
+						<Button type="button" onclick={() => openForm(l)}>{t('settings.outsideLists.changeButton')}</Button>
 						<Button type="button" onclick={() => remove(l)} disabled={busyId === l.id}>{t('settings.outsideLists.remove')}</Button>
 					</div>
 				</li>
@@ -453,7 +542,7 @@
 		</ul>
 	{/if}
 
-	<SettingsCard id="trakt-card" title={t('settings.outsideLists.traktKey')} description={traktMasked ? t('settings.outsideLists.keySaved') : t('settings.outsideLists.notSet')}>
+	<SettingsCard folds id="trakt-card" title={t('settings.outsideLists.traktKey')} description={traktMasked ? t('settings.outsideLists.keySaved') : t('settings.outsideLists.notSet')}>
 		<p class="small muted">
 			{t('settings.outsideLists.traktInfo')}{hasTrakt && !traktMasked ? ' ' + t('settings.outsideLists.traktCannotRead') : ''}
 		</p>
@@ -505,12 +594,15 @@
 						{/if}
 					{/if}
 					{#if traktSignError}<p class="form-error" role="alert">{traktSignError}</p>{/if}
+				{:else}
+					<p class="small muted" data-testid="trakt-owner-only"><Words key="settings.outsideLists.traktOwnerOnly" links={{ a: '/settings/account#trakt-me' }} /></p>
 				{/if}
 			</section>
 		{/if}
 	</SettingsCard>
 
-	<SettingsCard id="mdblist-card" title={t('settings.outsideLists.mdblistKey')} description={`${mdblistMasked ? t('settings.outsideLists.keySaved') : t('settings.outsideLists.notSet')}. ${t('settings.outsideLists.mdblistInfo')}`}>
+	<SettingsCard folds id="mdblist-card" title={t('settings.outsideLists.mdblistKey')} description={mdblistMasked ? t('settings.outsideLists.keySaved') : t('settings.outsideLists.notSet')}>
+		<p class="xs muted hint-block">{t('settings.outsideLists.mdblistInfo')}</p>
 		<form onsubmit={(e) => saveMDBList(e)}>
 			<Field id="mdblist" label={mdblistMasked ? t('settings.outsideLists.replaceMdblistKey') : t('settings.outsideLists.pasteMdblistKey')}>
 				<input id="mdblist" class="input mono" type="password" bind:value={mdblistKey} autocomplete="off" spellcheck="false" />
@@ -522,6 +614,8 @@
 			</div>
 		</form>
 	</SettingsCard>
+
+	<SimklKeyCard />
 
 	<SettingsCard id="never-card" title={t('settings.outsideLists.never')} description={t('settings.outsideLists.neverDesc')}>
 		<form class="never-form" onsubmit={addNever}>

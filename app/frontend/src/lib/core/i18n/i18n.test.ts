@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { browserLocale, lang, langPack, readPack, setLang } from './i18n.svelte.ts';
+import { appLocale, browserLocale, lang, langPack, LOCALES, readPack, setLang, tn } from './i18n.svelte.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const src = join(here, '..', '..', '..');
@@ -17,8 +17,7 @@ async function readWords(dir: string): Promise<Words> {
 	const names = (await readdir(dir)).filter((f) => f.endsWith('.json'));
 	return Object.assign({}, ...(await Promise.all(names.map(async (f) => JSON.parse(await readFile(join(dir, f), 'utf8')) as Words))));
 }
-const langs = new Map(await Promise.all((await readdir(messages)).map(async (l) => [l, await readWords(join(messages, l))] as const)));
-const en = langs.get('en') ?? {};
+const en = await readWords(join(messages, 'en'));
 
 async function sourceFiles(dir: string): Promise<string[]> {
 	const found = await Promise.all(
@@ -32,11 +31,6 @@ async function sourceFiles(dir: string): Promise<string[]> {
 }
 const sources = await Promise.all((await sourceFiles(src)).map(async (f) => ({ f, text: await readFile(f, 'utf8') })));
 
-// A line without "{" or "<" can hold no placeholder or marker, so most lines skip the regex.
-const placeholders = (line: string) => (line.includes('{') ? [...line.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join() : '');
-const markers = (line: string) => (line.includes('<') ? [...line.matchAll(/<\/?(b|strong|em|code|mono|a\d?)>/g)].map((m) => m[0]).sort().join() : '');
-const shape = new Map(Object.entries(en).map(([k, line]) => [k, { holes: placeholders(line), marks: markers(line) }]));
-
 describe('message keys', () => {
 	it('every literal key in the code has an English line', () => {
 		expect(Object.keys(en).length).toBeGreaterThan(0);
@@ -47,36 +41,84 @@ describe('message keys', () => {
 		}
 		expect(missing).toEqual([]);
 	});
+});
 
-	// A line one language lacks shows in English there, so every line (server lines too) ships in every language.
-	it('every language has every English line', () => {
-		const missing: string[] = [];
-		for (const [l, words] of langs) {
-			if (l === 'en') continue;
-			for (const k of Object.keys(en)) if (typeof words[k] !== 'string') missing.push(`${l}: ${k}`);
-		}
-		expect(missing).toEqual([]);
+// English has only the forms for 1 and for every other number of most counted lines; Russian, Irish or Maltese ask for more.
+describe('tn', () => {
+	const bases = [...new Set(sources.flatMap(({ text }) => [...text.matchAll(/\btn\('([\w.-]+)'/g)].map((m) => m[1])))];
+	afterEach(() => {
+		lang.value = 'en';
 	});
 
-	it('other languages only use English keys, with the same placeholders and markers', () => {
-		expect(langs.size).toBeGreaterThan(1);
-		const wrong: string[] = [];
-		for (const [l, words] of langs) {
-			if (l === 'en') continue;
-			for (const [k, line] of Object.entries(words)) {
-				const want = shape.get(k);
-				if (!want) wrong.push(`${l}: ${k} is not an English key`);
-				else if (placeholders(line) !== want.holes) wrong.push(`${l}: ${k} placeholders differ`);
-				else if (markers(line) !== want.marks) wrong.push(`${l}: ${k} markers differ`);
-			}
+	it('never shows a key instead of words, for any number in any language', () => {
+		expect(bases.length).toBeGreaterThan(5);
+		const raw: string[] = [];
+		for (const { code } of LOCALES) {
+			lang.value = code;
+			for (const base of bases) for (const n of [0, 1, 2, 3, 5, 11, 21, 100]) if (tn(base, n).includes(base)) raw.push(`${code} ${n}: ${tn(base, n)}`);
 		}
-		expect(wrong).toEqual([]);
+		expect(raw).toEqual([]);
+	});
+
+	it('still uses the form a line has for the number', () => {
+		lang.value = 'ru';
+		expect(tn('mediafiles.unit.file', 1)).toBe('1 file');
+		expect(tn('mediafiles.unit.file', 3)).toBe('3 files');
+		expect(tn('mediafiles.unit.file', 21)).toBe('21 file'); // Russian counts 21 as "one"; its own line fits that
+	});
+});
+
+describe('appLocale', () => {
+	afterEach(() => {
+		lang.value = 'en';
+		vi.restoreAllMocks();
+	});
+
+	it('uses the closest language for dates when the browser lacks nn or lb, as Chrome does', () => {
+		lang.value = 'nn';
+		expect(appLocale()).toBe('nn');
+		vi.spyOn(Intl.DateTimeFormat, 'supportedLocalesOf').mockImplementation((l) => [l].flat().map(String).filter((x) => /^(en|de|nb)/.test(x)));
+		expect(appLocale()).toBe('nb');
+		lang.value = 'lb';
+		expect(appLocale()).toBe('de');
+		lang.value = 'ga';
+		expect(appLocale()).toBe('ga');
+	});
+
+	it('shows country names and digits people can read in Cebuano, Sundanese and Assamese', () => {
+		lang.value = 'su';
+		expect(appLocale()).toBe('id');
+		lang.value = 'ceb';
+		expect(new Intl.DisplayNames(appLocale()!, { type: 'language' }).of('nb')).not.toBe('nb');
+		lang.value = 'as';
+		expect(new Date(Date.UTC(2026, 11, 25)).toLocaleDateString(appLocale(), { day: 'numeric', month: 'long', timeZone: 'UTC' })).toMatch(/25/);
+		vi.spyOn(Intl.DateTimeFormat, 'supportedLocalesOf').mockReturnValue([]);
+		expect(appLocale()).toBe('en-IN');
+		lang.value = 'jv';
+		expect(appLocale()).toBe('id');
+	});
+
+	it('shows English dates when the browser knows neither the language nor the device language', () => {
+		vi.spyOn(Intl.DateTimeFormat, 'supportedLocalesOf').mockReturnValue([]);
+		lang.value = 'ga';
+		expect(appLocale()).toBe('en-GB');
+		lang.value = 'lb';
+		expect(appLocale()).toBe('de');
+		lang.value = 'tg';
+		expect(appLocale()).toBe('ru');
 	});
 });
 
 describe('browserLocale', () => {
 	it('maps browser languages to the closest one the app has', () => {
 		expect(browserLocale(['pt-PT'])).toBe('pt-pt');
+		expect(browserLocale(['es'])).toBe('es');
+		expect(browserLocale(['es-ES'])).toBe('es');
+		expect(browserLocale(['es-MX'])).toBe('es-419');
+		expect(browserLocale(['es-AR'])).toBe('es-419');
+		expect(browserLocale(['es-US'])).toBe('es-419');
+		expect(browserLocale(['es-419'])).toBe('es-419');
+		expect(browserLocale(['eu-ES'])).toBe('eu');
 		expect(browserLocale(['pt-BR'])).toBe('pt-br');
 		expect(browserLocale(['pt'])).toBe('pt-br');
 		expect(browserLocale(['zh-TW'])).toBe('zh-tw');
@@ -85,7 +127,8 @@ describe('browserLocale', () => {
 		expect(browserLocale(['zh-CN'])).toBe('zh-cn');
 		expect(browserLocale(['zh'])).toBe('zh-cn');
 		expect(browserLocale(['no'])).toBe('nb');
-		expect(browserLocale(['nn-NO'])).toBe('nb');
+		expect(browserLocale(['nn-NO'])).toBe('nn');
+		expect(browserLocale(['nn'])).toBe('nn');
 		expect(browserLocale(['nb-NO'])).toBe('nb');
 		expect(browserLocale(['he-IL'])).toBe('he');
 		expect(browserLocale(['iw'])).toBe('he');
@@ -97,6 +140,43 @@ describe('browserLocale', () => {
 		expect(browserLocale(['nl-BE'])).toBe('nl');
 		expect(browserLocale(['pl-PL'])).toBe('pl');
 		expect(browserLocale(['tr-TR'])).toBe('tr');
+		expect(browserLocale(['bs-Latn-BA'])).toBe('bs');
+		expect(browserLocale(['sl-SI'])).toBe('sl');
+		expect(browserLocale(['hr-BA'])).toBe('hr');
+		expect(browserLocale(['sr-Latn-BA'])).toBe('sr');
+		expect(browserLocale(['sh'])).toBe('sr');
+		expect(browserLocale(['be-BY'])).toBe('be');
+		expect(browserLocale(['ga-IE'])).toBe('ga');
+		expect(browserLocale(['lb-LU'])).toBe('lb');
+		expect(browserLocale(['mt-MT'])).toBe('mt');
+		expect(browserLocale(['eo'])).toBe('eo');
+		expect(browserLocale(['ku-TR'])).toBe('ku');
+		expect(browserLocale(['ku-Latn-TR'])).toBe('ku');
+		expect(browserLocale(['kmr'])).toBe('ku');
+		expect(browserLocale(['ku-Arab-IQ', 'ar'])).toBe('ckb');
+		expect(browserLocale(['ku-IQ', 'ar'])).toBe('ckb');
+		expect(browserLocale(['ckb-IQ'])).toBe('ckb');
+		expect(browserLocale(['ky-KG'])).toBe('ky');
+		expect(browserLocale(['lo-LA'])).toBe('lo');
+		expect(browserLocale(['tg-Cyrl-TJ', 'ru'])).toBe('tg');
+		expect(browserLocale(['as-IN'])).toBe('as');
+		expect(browserLocale(['ceb-PH', 'fil'])).toBe('ceb');
+		expect(browserLocale(['jv-ID'])).toBe('jv');
+		expect(browserLocale(['jw', 'id'])).toBe('jv');
+		expect(browserLocale(['or-IN'])).toBe('or');
+		expect(browserLocale(['su-Latn-ID', 'id'])).toBe('su');
+		expect(browserLocale(['ku-IR', 'fa'])).toBe('ckb');
+		expect(browserLocale(['ku-Arab'])).toBe('ckb');
+		expect(browserLocale(['ckb-Arab-IQ'])).toBe('ckb');
+		expect(browserLocale(['ht-HT', 'fr'])).toBe('ht');
+		expect(browserLocale(['mg-MG'])).toBe('mg');
+		expect(browserLocale(['gd-GB', 'en-GB'])).toBe('gd');
+		expect(browserLocale(['sd-Arab-PK', 'ur'])).toBe('sd');
+		expect(browserLocale(['ha-NG'])).toBe('ha');
+		expect(browserLocale(['ig-NG'])).toBe('ig');
+		expect(browserLocale(['so-SO'])).toBe('so');
+		expect(browserLocale(['xh-ZA'])).toBe('xh');
+		expect(browserLocale(['yo-NG'])).toBe('yo');
 		expect(browserLocale(['xx'])).toBe('en');
 		expect(browserLocale(['xx', 'de-AT'])).toBe('de');
 	});

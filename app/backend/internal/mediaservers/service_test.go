@@ -35,7 +35,7 @@ type call struct {
 	body                       string
 }
 
-// fakeServer plays Plex (kind plex) or Jellyfin and Emby: it checks the
+// fakeServer plays Plex (kind plex), Jellyfin, Emby or Silo: it checks the
 // token header and records every call.
 func fakeServer(t *testing.T, kind string, libRoot string) (*httptest.Server, func() []call) {
 	var mu sync.Mutex
@@ -50,10 +50,16 @@ func fakeServer(t *testing.T, kind string, libRoot string) (*httptest.Server, fu
 			}
 		} else if kind == "emby" {
 			got = r.Header.Get("X-MediaBrowser-Token")
+		} else if kind == "silo" && r.Header.Get("Authorization") == "Bearer "+tok {
+			got = tok
 		}
 		mu.Lock()
 		calls = append(calls, call{r.Method, r.URL.Path, r.URL.RawQuery, got, string(b)})
 		mu.Unlock()
+		if kind == "silo" && r.URL.Path == "/api/v2/system/info" {
+			_, _ = io.WriteString(w, `{"server_version":"0.9.0","api_major":2}`) // public, as on Silo
+			return
+		}
 		if got != tok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -69,6 +75,21 @@ func fakeServer(t *testing.T, kind string, libRoot string) (*httptest.Server, fu
 			_, _ = io.WriteString(w, `{"ServerName":"Lab `+kind+`","Version":"10.9.0"}`)
 		case kind != "plex" && r.URL.Path == "/Library/Media/Updated" && r.Method == http.MethodPost:
 			w.WriteHeader(http.StatusNoContent)
+		case kind == "silo" && r.URL.Path == "/api/v2/scan/capabilities":
+			_, _ = io.WriteString(w, `{"state":"available"}`)
+		case kind == "silo" && r.URL.Path == "/api/v2/libraries":
+			_, _ = io.WriteString(w, `{"items":[{"id":"1","name":"Films","type":"movies","paths":["`+libRoot+`"],"enabled":true},`+
+				`{"id":"2","name":"Shows","type":"series","paths":["/tv","/tv2"],"enabled":true},`+
+				`{"id":"3","name":"Old","type":"movies","paths":["/old"],"enabled":false},`+
+				`{"id":"4","name":"Both","type":"mixed","paths":["/mixed"],"enabled":true},`+
+				`{"id":"5","name":"Books","type":"audiobooks","paths":["/books"],"enabled":true}]}`)
+		case kind == "silo" && r.URL.Path == "/api/v2/scan" && r.Method == http.MethodPost:
+			if strings.Contains(string(b), `"/elsewhere`) {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"status":"accepted"}`)
 		case kind == "jellyfin" && r.URL.Path == "/Library/Refresh" && r.Method == http.MethodPost:
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -141,7 +162,7 @@ func TestPlexPathScopedRefresh(t *testing.T) {
 	l.Watch(ctx)
 	w.emit(t, "import_done", nil)
 	w.emit(t, domain.EventRenamed, nil) // the same folder: one call
-	waitPending(t, l, w.folder(), Modified)
+	waitPending(t, l, w.folder(), importedToo)
 	l.Flush(ctx)
 	cs := calls()
 	if len(cs) != 2 || cs[0].path != "/library/sections" || cs[1].path != "/library/sections/1/refresh" || cs[1].token != tok {
@@ -171,9 +192,10 @@ func mustGet(t *testing.T, w *world, id int64) domain.MediaServer {
 	return m
 }
 
-// Jellyfin and Emby get one media-updated call with the folder and change,
-// mapped to the server's own path. Jellyfin 12.2 also needs one full refresh
-// for the whole coalesced batch before new folders reliably appear.
+// Emby gets one media-updated call with the folder and change, mapped to the
+// server's own path. Jellyfin gets no path report: it refreshes what changed,
+// and a server that does not list its libraries gets one full refresh for the
+// batch (the targeted refresh is in jellyfin_refresh_test.go).
 func TestJellyfinAndEmbyMediaUpdated(t *testing.T) {
 	for _, kind := range []string{"jellyfin", "emby"} {
 		t.Run(kind, func(t *testing.T) {
@@ -197,19 +219,18 @@ func TestJellyfinAndEmbyMediaUpdated(t *testing.T) {
 			cs := calls()
 			wantCalls := 1
 			if kind == "jellyfin" {
-				wantCalls = 2
-			}
-			if len(cs) != wantCalls || cs[0].method != "POST" || cs[0].path != "/Library/Media/Updated" || cs[0].token != tok {
+				wantCalls = 2 // the library list (none here), one full refresh
+				if len(cs) != wantCalls || cs[0].path != "/Library/VirtualFolders" || cs[1].method != "POST" || cs[1].path != "/Library/Refresh" || cs[1].body != "" || cs[1].token != tok {
+					t.Fatalf("Jellyfin calls %+v", cs)
+				}
+			} else if len(cs) != wantCalls || cs[0].method != "POST" || cs[0].path != "/Library/Media/Updated" || cs[0].token != tok {
 				t.Fatalf("calls %+v", cs)
-			}
-			if kind == "jellyfin" && (cs[1].method != "POST" || cs[1].path != "/Library/Refresh" || cs[1].body != "") {
-				t.Fatalf("Jellyfin batch refresh %+v", cs[1])
 			}
 			var body struct {
 				Updates []struct{ Path, UpdateType string }
 			}
 			_ = json.Unmarshal([]byte(cs[0].body), &body)
-			if len(body.Updates) != 1 || body.Updates[0].Path != "/data/movies/Arrival (2016)" || body.Updates[0].UpdateType != Created {
+			if kind == "emby" && (len(body.Updates) != 1 || body.Updates[0].Path != "/data/movies/Arrival (2016)" || body.Updates[0].UpdateType != Created) {
 				t.Fatalf("body %s", cs[0].body)
 			}
 			// A delete that kept the files tells nobody; one that deleted them does.
@@ -221,7 +242,7 @@ func TestJellyfinAndEmbyMediaUpdated(t *testing.T) {
 			w.emit(t, domain.EventTitleRemoved, map[string]any{"delete_files": true})
 			waitPending(t, l, w.folder(), Deleted)
 			l.Flush(ctx)
-			if cs := calls(); len(cs) != 2*wantCalls || !strings.Contains(cs[wantCalls].body, `"Deleted"`) {
+			if cs := calls(); len(cs) != 2*wantCalls || (kind == "emby" && !strings.Contains(cs[wantCalls].body, `"Deleted"`)) {
 				t.Fatalf("delete calls %+v", cs)
 			}
 			// Switched off for imports: nothing.
@@ -268,6 +289,10 @@ func TestTestButtonAndTokenNeverLogged(t *testing.T) {
 	var logs bytes.Buffer
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	// The Plex server added below hears of the new folder too, which starts
+	// the label tries after a scan; keep them short so Wait does not sit
+	// through the 15 minutes they take in the app.
+	shortTries(t, 1)
 	w := newWorld(t)
 	ctx := context.Background()
 	l := &Linker{Store: w.s, Vault: w.v, Delay: 5 * time.Millisecond}

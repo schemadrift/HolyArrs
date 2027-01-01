@@ -25,7 +25,7 @@ type Handlers struct {
 	// PlexServerToken is the token of the owner's own Plex server at an
 	// address (accounts); nil turns the Plex sign-in shortcut off.
 	PlexServerToken func(ctx context.Context, url string) (string, error)
-	// MediaSignInKey is the API key the owner's first-run Jellyfin or Emby
+	// MediaSignInKey is the API key the owner's first-run Jellyfin, Emby or Silo
 	// sign-in made on that server.
 	MediaSignInKey func(ctx context.Context, kind, url string) (string, error)
 	// NameCase gives a server name the computer's own spelling (Windows
@@ -49,20 +49,30 @@ func (h *Handlers) Routes(m *http.ServeMux) {
 	m.HandleFunc("PUT /api/v1/media-servers/{id}", h.edit)
 	m.HandleFunc("DELETE /api/v1/media-servers/{id}", h.remove)
 	m.HandleFunc("POST /api/v1/media-servers/{id}/test", h.Test)
+	m.HandleFunc("GET /api/v1/media-servers/playback-sources", h.playbackSources)
+	m.HandleFunc("GET /api/v1/media-servers/{id}/playback", h.playback)
+	m.HandleFunc("GET /api/v1/media-servers/{id}/playback/{play}/poster", h.playbackPoster)
+	m.HandleFunc("PUT /api/v1/media-servers/{id}/playback", h.setPlaybackMonitoring)
+	m.HandleFunc("DELETE /api/v1/media-servers/{id}/playback", h.clearPlayback)
+	m.HandleFunc("POST /api/v1/media-servers/{id}/playback/tautulli", h.importPlayback)
 	m.HandleFunc("GET /api/v1/media-servers/{id}/libraries", h.libraries)
 	m.HandleFunc("PUT /api/v1/media-servers/{id}/libraries", h.pickLibraries)
 	m.HandleFunc("PUT /api/v1/media-servers/{id}/owned", h.pickOwned)
 	m.HandleFunc("GET /api/v1/settings/watch-history", h.getWatchHistory)
 	m.HandleFunc("PUT /api/v1/settings/watch-history", h.putWatchHistory)
 	m.HandleFunc("GET /api/v1/library/stats/watched", h.watched)
+	m.HandleFunc("GET /api/v1/library/stats/watched/{server}/{account}/picture", h.watchedPicture)
 	// Where a Library title opens on the Jellyfin and Emby servers.
 	m.HandleFunc("GET /api/v1/media-servers/watch-links", h.watchLinks)
+	m.HandleFunc("PUT /api/v1/titles/{id}/watched", h.putWatched)
 	m.HandleFunc("GET /api/v1/my/watched", h.myWatched)
 	m.HandleFunc("GET /api/v1/library/watched-by-anyone", h.watchedByAnyone)
 	m.HandleFunc("GET /api/v1/library/watched-cleanup", h.watchedCleanup)
 	m.HandleFunc("GET /api/v1/settings/plex-labels", h.getLabels)
 	m.HandleFunc("PUT /api/v1/settings/plex-labels", h.putLabels)
 	m.HandleFunc("POST /api/v1/settings/plex-labels/run", h.runLabels)
+	m.HandleFunc("GET /api/v1/settings/plex-artwork", h.getArtwork)
+	m.HandleFunc("PUT /api/v1/settings/plex-artwork", h.putArtwork)
 	m.HandleFunc("GET /api/v1/settings/default-tracks", h.getTracks)
 	m.HandleFunc("PUT /api/v1/settings/default-tracks", h.putTracks)
 	h.cleanupRoutes(m)
@@ -89,12 +99,18 @@ func (h *Handlers) add(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if in.MonitorPlayback != nil && *in.MonitorPlayback && !requirePlaybackOwner(w, r) {
+		return
+	}
 	h.plexSignInToken(r, &in, "")
 	m, err := Add(r.Context(), h.Store, h.Vault, in, actorOf(r))
 	if errors.Is(err, ErrNameUsed) {
 		// During first-run setup the link step may have saved this server
 		// already: saving it again updates that one.
 		if id, ok := setupTwin(r.Context(), h.Store, in); ok {
+			if !h.guardPlayback(w, r, id, &in) {
+				return
+			}
 			m, err = Change(r.Context(), h.Store, h.Vault, id, in, actorOf(r))
 			if err == nil {
 				webserver.WriteJSON(w, http.StatusOK, ViewOf(m))
@@ -122,6 +138,9 @@ func (h *Handlers) edit(w http.ResponseWriter, r *http.Request) {
 	}
 	in, ok := readInput(w, r)
 	if !ok {
+		return
+	}
+	if !h.guardPlayback(w, r, id, &in) {
 		return
 	}
 	keep := ""
@@ -205,19 +224,25 @@ func setupTwin(ctx context.Context, s *database.Store, in Input) (int64, bool) {
 	return id, err == nil
 }
 
-const inputHelp = `send name, kind (plex, jellyfin, emby or subsonic), url, token (for subsonic the password, with username), and optionally plain_password (subsonic, LDAP; https or local only), enabled, on_import, on_rename, on_delete, path_from and path_to, allow_local_network, web_url`
+const inputHelp = `send name, kind (plex, jellyfin, emby or subsonic), url, token (for subsonic the password, with username), and optionally plain_password (subsonic, LDAP; https or local only), enabled, monitor_playback (Plex, Jellyfin and Emby, owner only), on_import, on_rename, on_delete, path_from and path_to (omit both to keep the first pair), extra_path_mappings (additional path_from and path_to pairs, omit to keep them or send [] to clear them), allow_local_network, web_url`
 
 func readInput(w http.ResponseWriter, r *http.Request) (Input, bool) {
 	var in Input
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in)
+	var body json.RawMessage
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body)
 	if mb := (*http.MaxBytesError)(nil); errors.As(err, &mb) {
 		webserver.Fail(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return in, false
 	}
-	if err != nil {
+	var fields map[string]json.RawMessage
+	if err != nil || json.Unmarshal(body, &in) != nil || json.Unmarshal(body, &fields) != nil {
 		webserver.Fail(w, http.StatusBadRequest, inputHelp)
 		return in, false
 	}
+	// A blank line in a config file arrives as null, which reads as empty text.
+	_, from := fields["path_from"]
+	_, to := fields["path_to"]
+	in.pathPairSet = from || to
 	if in.Token == secrets.Masked {
 		in.Token = ""
 	}
@@ -276,7 +301,7 @@ func (h *Handlers) plexSignInToken(r *http.Request, in *Input, keepURL string) {
 	if u == "" {
 		u = keepURL
 	}
-	if (in.Kind == "jellyfin" || in.Kind == "emby") && h.MediaSignInKey != nil {
+	if (in.Kind == "jellyfin" || in.Kind == "emby" || in.Kind == "silo") && h.MediaSignInKey != nil {
 		if key, err := h.MediaSignInKey(r.Context(), in.Kind, u); err == nil {
 			in.Token = key
 		}

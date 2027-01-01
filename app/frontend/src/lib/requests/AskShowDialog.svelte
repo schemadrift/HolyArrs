@@ -8,6 +8,7 @@
 	import { api, message, ApiError } from '../core/api.ts';
 	import type { Ask } from '../core/types.ts';
 	import type { LookupShow } from '../core/types.ts';
+	import { askEach } from './ask-parts.ts';
 	import { askQualities } from './four-k-ready.ts';
 	import QualityPills from './QualityPills.svelte';
 	import { memberRow, pickedOnMain } from './quality-row.ts';
@@ -127,7 +128,7 @@
 		// The picked line, then each added line as its own ask; one that went through is not asked again on a retry.
 		const todo = [quality, ...(pickMany ? also : [])];
 		try {
-			for (const q of todo) {
+			await askEach(todo, async (q) => {
 				const r = await api.post<{ ask: Ask; joined: boolean; already: boolean }>('/asks', {
 					...(mode === 'future' ? { kind: 'show', id: idOf(show), future_only: true, follow } : { kind: 'show', id: idOf(show), seasons: mode === 'all' ? [] : chosen, ...(mode === 'choose' && pickedEps.length ? { episodes: pickedEps } : {}), follow }),
 					...(q ? { quality: q } : {})
@@ -135,7 +136,7 @@
 				sent.push(q);
 				also = also.filter((k) => k !== q);
 				onasked(show, r);
-			}
+			});
 			sheetOpen = false;
 		} catch (err) {
 			error = message(err);
@@ -181,7 +182,7 @@
 								{#if have}<span class="xs muted">{kept.includes(n) ? t('discover.titleLibrary.keptUpToDate') : t('requests.askArtist.inLibrary')}</span>{/if}
 								{#if epPicks[n]?.length}<span class="xs muted">{t('requests.askShow.picked', { n: epPicks[n].length })}</span>{/if}
 							</label>
-							<button type="button" class="more" aria-expanded={openSeason === n} aria-label={t('requests.askShow.episodesOf', { season: seasonName(n) })} disabled={whole || have} onclick={() => expand(n)}>{openSeason === n ? t('requests.askShow.hide') : t('requests.askShow.episodes')}</button>
+							{#if picked.ids.tmdb}<button type="button" class="more" aria-expanded={openSeason === n} aria-label={t('requests.askShow.episodesOf', { season: seasonName(n) })} disabled={whole || have} onclick={() => expand(n)}>{openSeason === n ? t('requests.askShow.hide') : t('requests.askShow.episodes')}</button>{/if}
 						</div>
 						{#if openSeason === n && !whole}
 							{#if list === 'error'}
@@ -250,8 +251,8 @@
 	.row.sub.on { background: var(--accent-soft); border-color: var(--line); }
 	p.sub { margin: 0 0 0 var(--s-4); }
 	.row.on {
-		border-color: var(--accent);
-		background: var(--accent-soft);
+		border-color: color-mix(in srgb, var(--text) 35%, transparent);
+		background: color-mix(in srgb, var(--text) 10%, transparent);
 	}
 	.pickrow {
 		flex: 1;

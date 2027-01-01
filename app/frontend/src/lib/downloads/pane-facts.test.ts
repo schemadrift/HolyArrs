@@ -1,8 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import type { DownloadRow } from '../core/types.ts';
-import { infoGroups, usenetGroups } from './pane-facts.ts';
+import { infoGroups, tabsOf, usenetGroups } from './pane-facts.ts';
 
 const row = { progress: 0.5, size: 1000, speed: 10, up_speed: 0, eta: 60, ratio: 0.2 } as unknown as DownloadRow;
+
+describe('tabsOf', () => {
+	it('shows Servers only for Usenet, and peers and trackers only for a torrent', () => {
+		const tabs = (protocol: string, downloader_kind = 'plugin') => tabsOf({ protocol, downloader_kind } as DownloadRow);
+		expect(tabs('torrent')).toEqual(['Info', 'Files', 'Peers', 'Trackers', 'Log']);
+		expect(tabs('usenet')).toEqual(['Info', 'Servers', 'Log']);
+		expect(tabs('', 'sabnzbd')).toEqual(['Info', 'Servers', 'Log']);
+		for (const p of ['soulseek', 'direct', 'constructor', '']) expect(tabs(p)).toEqual(['Info', 'Log']);
+	});
+});
 
 describe('infoGroups / usenetGroups', () => {
 	it('orders facts for downloading and seeding', () => {
@@ -31,6 +41,18 @@ describe('infoGroups / usenetGroups', () => {
 		const nzb = usenetGroups(failed, undefined, undefined).flatMap((x) => x.rows);
 		expect(nzb.find((f) => f.k === 'Status')?.v).toContain(why);
 		expect(infoGroups(row, undefined).flatMap((x) => x.rows).some((f) => f.k === 'Status')).toBe(false);
+	});
+	it('a failed download, replaced or not, shows no speed or time left: nothing is moving', () => {
+		for (const f of [{ phase: 'failed' }, { phase: 'failed', replaced: true }, { phase: 'vanished', replaced: true }]) {
+			const r = { ...row, ...f, speed: 2048, up_speed: 2048, eta: 90 } as unknown as DownloadRow;
+			for (const g of [infoGroups(r, undefined), usenetGroups(r, undefined, undefined)]) {
+				const keys = g.flatMap((x) => x.rows).map((x) => x.k);
+				expect(keys).not.toContain('Down');
+				expect(keys).not.toContain('Up');
+				expect(keys).not.toContain('Time left');
+				expect(keys).toContain('Status');
+			}
+		}
 	});
 	it('usenet Folder is where the import put the files, never one file', () => {
 		const im = (...t: string[]) => ({ ID: 1, DownloadID: 1, State: 'done', CreatedAt: '', Plan: t.map((x, i) => ({ source_file: `s${i}`, target_path: x })) });

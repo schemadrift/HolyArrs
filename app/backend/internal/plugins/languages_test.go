@@ -55,6 +55,16 @@ func newPackServer(t *testing.T) *packServer {
 	return ps
 }
 
+func (ps *packServer) fetches() int {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	n := 0
+	for _, h := range ps.hits {
+		n += h
+	}
+	return n
+}
+
 func (ps *packServer) set(name string, b []byte) {
 	ps.mu.Lock()
 	ps.files[name] = b
@@ -355,6 +365,14 @@ func TestLanguageHandlers(t *testing.T) {
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"lang":"de"`) || w.Header().Get("ETag") == "" {
 		t.Fatalf("pack: %d %q %s", w.Code, w.Header().Get("ETag"), w.Body)
 	}
+	// Picking it again answers without fetching anything.
+	before := ps.fetches()
+	if w := do("POST", "/api/v1/languages/de"); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"code":"de"`) {
+		t.Fatalf("install again: %d %s", w.Code, w.Body)
+	}
+	if n := ps.fetches() - before; n != 0 {
+		t.Fatalf("installing a pack that is there fetched %d files", n)
+	}
 	if w := do("POST", "/api/v1/languages/xx"); w.Code != http.StatusNotFound {
 		t.Fatalf("unknown language: %d", w.Code)
 	}
@@ -362,7 +380,7 @@ func TestLanguageHandlers(t *testing.T) {
 		Languages []plugins.LanguageRow `json:"languages"`
 	}
 	w = do("GET", "/api/v1/languages")
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Languages) != 44 {
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got.Languages) != 100 {
 		t.Fatalf("list: %v %d", err, len(got.Languages))
 	}
 	if w := do("DELETE", "/api/v1/languages/de"); w.Code != http.StatusOK {
@@ -450,6 +468,13 @@ func TestLanguagesListShowsSizeBeforeInstall(t *testing.T) {
 	l.LoadSizes(context.Background())
 	if r := l.List()[indexOf(l.List(), "fr")]; r.State != "available" || r.Size != 4321 {
 		t.Fatalf("fr row %+v", r)
+	}
+}
+
+func TestLanguagesListEnglishSize(t *testing.T) {
+	rows := newLanguages(t, newPackServer(t), "1.2.1").List()
+	if en := rows[indexOf(rows, "en")]; en.Size != 225*1024 {
+		t.Fatalf("en row %+v", en)
 	}
 }
 

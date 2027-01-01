@@ -5,12 +5,16 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
@@ -20,17 +24,71 @@ import (
 
 // Errors from changing Versions.
 var (
-	ErrVersionLabel    = errors.New("a Version needs a label of at most 40 characters that the title does not use yet")
-	ErrMainVersion     = errors.New("the main Version cannot be removed")
-	ErrVersionHasFiles = errors.New("this Version still has files; remove them first")
-	ErrTooManyVersions = errors.New("at most 5 more Versions at once")
-	ErrVersionBusy     = errors.New("this Version has a download or import under way; wait for it to finish or stop it first")
+	ErrVersionLabel      = errors.New("a Version needs a label of at most 40 characters that the title does not use yet")
+	ErrVersionDownloader = errors.New("choose an active Downloader, or leave download routing automatic")
+	ErrVersionCategory   = errors.New("a category is at most 100 characters and cannot be *")
+	ErrMainVersion       = errors.New("the main Version cannot be removed")
+	ErrVersionHasFiles   = errors.New("this Version still has files; remove them first")
+	ErrTooManyVersions   = errors.New("at most 5 more Versions at once")
+	ErrFileBack          = errors.New("this Version's file is on disk again; rescan the title first")
+	ErrFolderUnread      = errors.New("the Library folder of this Version cannot be read or is empty; check that its drive is connected")
+	ErrVersionBusy       = errors.New("this Version has a download or import under way; wait for it to finish or stop it first")
 	// ErrVersionFolder says the folder a Version would get is another
 	// title's folder in the same Library folder.
 	// ErrFourKTaken says the title already has its 4K copy.
 	ErrFourKTaken    = errors.New("this title already has a 4K Version")
 	ErrVersionFolder = errors.New("another title in that Library folder already uses the folder this Version would get; choose another label or Library folder")
+	// ErrNewEpisodes says new_episodes is not one of its three choices.
+	ErrNewEpisodes = errors.New("new_episodes is follow, want or skip")
 )
+
+// What a Version does with an episode the show lists later.
+const (
+	NewEpisodesFollow = "follow" // as the episode and its season say
+	NewEpisodesWant   = "want"   // wanted in this Version
+	NewEpisodesSkip   = "skip"   // left out of this Version
+)
+
+// newEpisodesChoice reads a Version's choice for episodes listed later:
+// follow (nil), want or skip.
+func newEpisodesChoice(c string) (*string, error) {
+	switch c {
+	case NewEpisodesFollow, "":
+		return nil, nil
+	case NewEpisodesWant, NewEpisodesSkip:
+		return &c, nil
+	}
+	return nil, ErrNewEpisodes
+}
+
+// checkedVersionDownloader keeps only a live Downloader selection. Zero
+// means automatic routing; a removed or unknown Downloader cannot be pinned.
+func checkedVersionDownloader(tx *sql.Tx, requested *int64) (*int64, error) {
+	if requested == nil || *requested == 0 {
+		return nil, nil
+	}
+	var removed bool
+	err := tx.QueryRow("SELECT removed FROM downloaders WHERE id = ?", *requested).Scan(&removed)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && removed {
+		return nil, ErrVersionDownloader
+	}
+	if err != nil {
+		return nil, err
+	}
+	id := *requested
+	return &id, nil
+}
+
+// versionCategory trims a Version's category. "*" stands for every item on a
+// Downloader, so it cannot name one.
+func versionCategory(c string) (string, error) {
+	c = strings.TrimSpace(c)
+	// qBittorrent takes at most 64 and reads a slash as a subcategory.
+	if c == "*" || utf8.RuneCountInString(c) > 64 || strings.ContainsAny(c, `/\`) || strings.ContainsFunc(c, unicode.IsControl) {
+		return "", ErrVersionCategory
+	}
+	return c, nil
+}
 
 // VersionInput is one more wanted copy of a title, such as "4K". Zero
 // values take the main Version's Pick rules and Library folder.
@@ -42,6 +100,15 @@ type VersionInput struct {
 	KeepUpToDate    *bool    `json:"keep_up_to_date"`
 	Edition         string   `json:"edition"`
 	AudioLanguages  []string `json:"audio_languages"`
+	// DownloaderID pins this Version to one active Downloader; 0 or empty
+	// keeps the usual automatic selection.
+	DownloaderID *int64 `json:"downloader_id"`
+	// Category is the Downloader category for this Version's downloads; empty
+	// uses the Downloader's own.
+	Category string `json:"category"`
+	// NewEpisodes is "follow" (or empty), "want" or "skip": see
+	// mediafiles.Version.
+	NewEpisodes string `json:"new_episodes"`
 	// FourK makes it the title's 4K copy. A copy labelled 4K or on Pick
 	// rules named 4K is the 4K copy too when the title has none yet.
 	FourK bool `json:"four_k"`
@@ -52,6 +119,16 @@ type VersionInput struct {
 	// as another app named it (a colon or a question mark included), as
 	// adopting a folder does. Only the move from other apps sets it.
 	ExistingFolder bool `json:"-"`
+	// SkipOwned is for a show's new Version in another Library folder
+	// (#1620): each episode a present file of another Version already holds
+	// is switched off for this Version, every other episode is wanted
+	// whatever its season's switch says, and the show is kept up to date.
+	// The new folder then gets only what is missing and what comes later.
+	SkipOwned bool `json:"skip_owned"`
+	// SharedWith is the Version of the same movie whose folder this one
+	// shares (#1790): two cuts in one folder. Both then own only their own
+	// file. Only a leftover made its own Version sets it.
+	SharedWith int64 `json:"-"`
 }
 
 // VersionChange is an edit of one Version.
@@ -61,6 +138,12 @@ type VersionChange struct {
 	KeepUpToDate   *bool     `json:"keep_up_to_date"`
 	Edition        *string   `json:"edition"`
 	AudioLanguages *[]string `json:"audio_languages"`
+	// DownloaderID changes the Version's pin; 0 clears it and resumes automatic selection.
+	DownloaderID *int64 `json:"downloader_id"`
+	// Category changes the Version's category; "" goes back to the Downloader's.
+	Category *string `json:"category"`
+	// NewEpisodes is "follow", "want" or "skip": see mediafiles.Version.
+	NewEpisodes *string `json:"new_episodes"`
 }
 
 // cleanLabel checks a Version label, which also names a folder ("<show>
@@ -147,6 +230,10 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 		return v, database.ErrNotFound
 	}
 	main := mains[0]
+	later, err := newEpisodesChoice(in.NewEpisodes)
+	if err != nil {
+		return v, err
+	}
 	edition, audio, err := copyChoices(t.Kind, in.Edition, in.AudioLanguages)
 	if err != nil {
 		return v, fmt.Errorf("%w: %v", ErrCopyChoice, err)
@@ -190,9 +277,20 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 			return v, ErrVersionFolder
 		}
 	}
+	share := false
+	if in.SharedWith != 0 {
+		with, err := versionOf(ctx, tx, t.ID, in.SharedWith)
+		if err != nil {
+			return v, err
+		}
+		if t.Kind != "movie" || with.FolderName == "" || with.LibraryFolderID != in.LibraryFolderID {
+			return v, ErrVersionFolder
+		}
+		folder, share = with.FolderName, true
+	}
 	// A flat Library folder keeps every copy as a file directly in it: no
 	// folder of its own, told apart by file name.
-	if flat && in.FolderName == "" {
+	if flat && in.FolderName == "" && !share {
 		folder = ""
 	}
 	// Every Version gets a separate folder within a Library folder.
@@ -204,8 +302,16 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 		// A removed title's Versions no longer hold their folders, as an undone
 		// import leaves them, so the folder can be used again.
 	} else if err := tx.QueryRow(`SELECT count(*) FROM versions WHERE library_folder_id = ? AND lower(folder_name) = lower(?)
-		AND title_id IN (SELECT id FROM titles WHERE state != 'removed')`, in.LibraryFolderID, folder).Scan(&clash); err != nil {
+		AND title_id IN (SELECT id FROM titles WHERE state != 'removed') AND (? = 0 OR title_id != ?)`, in.LibraryFolderID, folder, share, t.ID).Scan(&clash); err != nil {
 		return v, err
+	}
+	if share && clash == 0 {
+		// Every Version of this movie in the folder now owns only its file,
+		// so a rescan or a rename never takes the other cut for its own.
+		if _, err := tx.ExecContext(ctx, `UPDATE versions SET shared_folder = 1 WHERE title_id = ? AND library_folder_id = ? AND lower(folder_name) = lower(?)`,
+			t.ID, in.LibraryFolderID, folder); err != nil {
+			return v, err
+		}
 	}
 	if clash > 0 {
 		return v, ErrVersionFolder
@@ -218,11 +324,19 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 			return v, err
 		}
 	}
+	downloaderID, err := checkedVersionDownloader(tx, in.DownloaderID)
+	if err != nil {
+		return v, err
+	}
+	category, err := versionCategory(in.Category)
+	if err != nil {
+		return v, err
+	}
 	if mediafiles.FolderLookOnly(ctx, tx, in.LibraryFolderID) {
 		keep = false // look-only: never searched
 	}
 	v = mediafiles.Version{TitleID: t.ID, Label: label, PickRulesID: in.PickRulesID, LibraryFolderID: in.LibraryFolderID,
-		FolderName: folder, KeepUpToDate: keep, Edition: edition, AudioLanguages: audio, FourK: fourK, AskLine: in.AskLine}
+		FolderName: folder, KeepUpToDate: keep, Edition: edition, AudioLanguages: audio, FourK: fourK, AskLine: in.AskLine, NewEpisodes: later, SharedFolder: share, DownloaderID: downloaderID, Category: category}
 	if _, err := database.Insert(tx, "versions", &v, by); err != nil {
 		return v, err
 	}
@@ -253,7 +367,22 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 			}
 		}
 		sl := &mediafiles.Slot{ItemID: it.ID, VersionID: v.ID, State: state, LastReason: &reason}
+		if in.SkipOwned && t.Kind == "show" && it.Kind == "episode" {
+			var owned int
+			if err := tx.QueryRow(`SELECT count(*) FROM slots s JOIN files f ON f.id = s.file_id
+				WHERE s.item_id = ? AND s.version_id != ? AND f.state = 'present'`, it.ID, v.ID).Scan(&owned); err != nil {
+				return v, err
+			}
+			want := owned == 0
+			sl.KeepUpToDate = &want
+		}
 		if _, err := database.Insert(tx, "slots", sl, by); err != nil {
+			return v, err
+		}
+	}
+	if in.SkipOwned && t.Kind == "show" && keep {
+		// A show that is not kept up to date is never searched, whatever its Versions want.
+		if _, err := tx.Exec("UPDATE titles SET keep_up_to_date = 1 WHERE id = ?", t.ID); err != nil {
 			return v, err
 		}
 	}
@@ -261,11 +390,15 @@ func AddVersionTx(ctx context.Context, tx *sql.Tx, t mediafiles.Title, in Versio
 }
 
 // AddVersion adds one more wanted copy (for example 4K) to a title that is
-// already in the Library.
+// already in the Library. It takes the file lock: the folder name it picks
+// must not clash with one a running move or rename is about to use.
 func AddVersion(ctx context.Context, s *database.Store, titleID int64, in VersionInput, downloadPaths []string, now time.Time, by domain.Actor) (mediafiles.Version, error) {
-	unlock := s.LockFiles()
-	defer unlock()
 	var v mediafiles.Version
+	unlock, err := s.LockFilesCtx(ctx)
+	if err != nil {
+		return v, err
+	}
+	defer unlock()
 	if _, err := CleanLabel(in.Label); err != nil {
 		return v, err
 	}
@@ -280,7 +413,7 @@ func AddVersion(ctx context.Context, s *database.Store, titleID int64, in Versio
 			return v, err
 		}
 	}
-	err := s.Write(ctx, func(tx *sql.Tx) error {
+	err = s.Write(ctx, func(tx *sql.Tx) error {
 		var t mediafiles.Title
 		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
 			return err
@@ -309,9 +442,9 @@ func versionOf(ctx context.Context, q database.Querier, titleID, versionID int64
 
 // EditVersion changes one Version's label, Pick rules or Keep up to date.
 // Moving a Version to another Library folder is the move Job's work.
+// It changes no folder or file, so it does not wait for the file lock a
+// rescan holds.
 func EditVersion(ctx context.Context, s *database.Store, titleID, versionID int64, c VersionChange, by domain.Actor) (mediafiles.Version, error) {
-	unlock := s.LockFiles()
-	defer unlock()
 	var v mediafiles.Version
 	err := s.Write(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -344,7 +477,30 @@ func EditVersion(ctx context.Context, s *database.Store, titleID, versionID int6
 			v.PickRulesID = *c.PickRulesID
 		}
 		if c.KeepUpToDate != nil {
+			if v.KeepUpToDate && !*c.KeepUpToDate {
+				if err := dropKeptEpisodes(ctx, tx, v.ID, by); err != nil {
+					return err
+				}
+			}
 			v.KeepUpToDate = *c.KeepUpToDate
+		}
+		if c.DownloaderID != nil {
+			v.DownloaderID, err = checkedVersionDownloader(tx, c.DownloaderID)
+			if err != nil {
+				return err
+			}
+		}
+		if c.Category != nil {
+			if v.Category, err = versionCategory(*c.Category); err != nil {
+				return err
+			}
+		}
+		if c.NewEpisodes != nil {
+			later, err := newEpisodesChoice(*c.NewEpisodes)
+			if err != nil {
+				return err
+			}
+			v.NewEpisodes = later
 		}
 		if c.Edition != nil || c.AudioLanguages != nil {
 			edition, audio := v.Edition, v.AudioLanguages
@@ -374,40 +530,182 @@ func EditVersion(ctx context.Context, s *database.Store, titleID, versionID int6
 // waiting to be imported (also one waiting in Needs a decision); its Slots
 // go with it.
 func RemoveVersion(ctx context.Context, s *database.Store, titleID, versionID int64, by domain.Actor) error {
-	unlock := s.LockFiles()
+	return removeVersion(ctx, s, titleID, versionID, false, false, by)
+}
+
+// RemoveVersionByHand is RemoveVersion for a person who asked: files that
+// are really gone from a readable Library folder no longer hold the Version,
+// nor do extras a scan noted; those stay on disk.
+// A main Version goes too when MainHandover names the one that takes over.
+func RemoveVersionByHand(ctx context.Context, s *database.Store, titleID, versionID int64, by domain.Actor) error {
+	return removeVersion(ctx, s, titleID, versionID, true, false, by)
+}
+
+// RemoveVersionAsked is RemoveVersionByHand that first refuses with a
+// HeldFilesError while the Version's deleted files wait in a holding folder:
+// once it is gone, Recently deleted can no longer put them back. dropHeld
+// is the person's yes to that.
+func RemoveVersionAsked(ctx context.Context, s *database.Store, titleID, versionID int64, dropHeld bool, by domain.Actor) error {
+	return removeVersion(ctx, s, titleID, versionID, true, !dropHeld, by)
+}
+
+// HeldFilesError says how many of a Version's deleted files still wait in
+// Recently deleted.
+type HeldFilesError struct{ N int }
+
+func (e *HeldFilesError) Error() string {
+	return fmt.Sprintf("%d of this Version's files wait in Recently deleted; once it is removed they can no longer be put back", e.N)
+}
+
+// versionMayGo refuses a Version that cannot be removed (RemoveVersion), and
+// says which one becomes the main one when it can. Nothing changes.
+func versionMayGo(ctx context.Context, q Reader, titleID, versionID int64, byHand bool) (v mediafiles.Version, next int64, err error) {
+	if v, err = versionOf(ctx, q, titleID, versionID); err != nil {
+		return v, 0, err
+	}
+	holds, err := versionHolds(ctx, q, titleID)
+	if err != nil {
+		return v, 0, err
+	}
+	next = handover(holds)
+	if v.IsMain && (!byHand || len(holds) < 2) {
+		return v, 0, ErrMainVersion
+	}
+	if v.IsMain && next == 0 {
+		return v, 0, ErrVersionHasFiles
+	}
+	if err := versionIdle(ctx, q, v.ID); err != nil {
+		return v, 0, err
+	}
+	var n int
+	if err := q.QueryRowContext(ctx, "SELECT count(*) FROM files WHERE version_id = ? AND state IN ('present', 'missing') AND NOT ?", v.ID, byHand).Scan(&n); err != nil {
+		return v, 0, err
+	}
+	if n > 0 || byHand && slices.ContainsFunc(holds, func(h mediafiles.VersionHold) bool { return h.ID == v.ID && holdsFiles(h) }) {
+		return v, 0, ErrVersionHasFiles
+	}
+	return v, next, nil
+}
+
+func removeVersion(ctx context.Context, s *database.Store, titleID, versionID int64, byHand, guardHeld bool, by domain.Actor) error {
+	unlock, err := s.LockFilesCtx(ctx)
+	if err != nil {
+		return err
+	}
 	defer unlock()
+	if byHand {
+		// First everything that refuses: a refused Version changes nothing.
+		if _, _, err := versionMayGo(ctx, s.Read(), titleID, versionID, true); err != nil {
+			return err
+		}
+		// Its rows go with it, and with them the only trace of a copy set aside.
+		if _, err := (&Service{Store: s}).putBackAside(ctx, titleID, versionID, true, by); err != nil {
+			return err
+		}
+	}
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		v, err := versionOf(ctx, tx, titleID, versionID)
+		v, next, err := versionMayGo(ctx, tx, titleID, versionID, byHand)
 		if err != nil {
 			return err
 		}
-		if v.IsMain {
-			return ErrMainVersion
+		var gone []string
+		if byHand {
+			if gone, err = mediafiles.VersionAllMissingPaths(ctx, tx, v.ID); err != nil {
+				return err
+			}
 		}
-		var busy int
-		err = tx.QueryRow(`SELECT count(*) FROM slots sl WHERE sl.version_id = ? AND (sl.state IN ('chosen', 'downloading', 'stalled', 'importing')
-			OR EXISTS (SELECT 1 FROM downloads d, json_each(d.slot_ids) j WHERE j.value = sl.id
-				AND (d.state IN ('sent', 'queued', 'downloading', 'stalled', 'paused')
-					OR d.state IN ('finished', 'seeding') AND NOT EXISTS (SELECT 1 FROM imports im WHERE im.download_id = d.id AND im.state IN ('done', 'rejected')))))`, v.ID).Scan(&busy)
-		if err != nil {
-			return err
+		if guardHeld {
+			var n int
+			prefix := importer.HoldingDir + "/"
+			if err := tx.QueryRow("SELECT count(*) FROM files WHERE version_id = ? AND state IN ('gone', 'replaced') AND substr(relative_path, 1, ?) = ?", v.ID, len(prefix), prefix).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return &HeldFilesError{N: n}
+			}
 		}
-		if busy > 0 {
-			return ErrVersionBusy
-		}
-		var n int
-		if err := tx.QueryRow("SELECT count(*) FROM files WHERE version_id = ? AND state IN ('present', 'missing')", v.ID).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			return ErrVersionHasFiles
+		if len(gone) > 0 {
+			if err := reallyGone(ctx, tx, v.LibraryFolderID, gone); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec("DELETE FROM files WHERE version_id = ?", v.ID); err != nil {
 			return err
 		}
-		_, err = tx.Exec("DELETE FROM versions WHERE id = ?", v.ID)
+		if _, err = tx.Exec("DELETE FROM versions WHERE id = ?", v.ID); err != nil {
+			return err
+		}
+		if v.SharedFolder {
+			if err := unshareLast(ctx, tx, v); err != nil {
+				return err
+			}
+		}
+		if !v.IsMain {
+			return nil
+		}
+		_, err = tx.Exec("UPDATE versions SET is_main = 1 WHERE id = ?", next)
 		return err
 	})
+}
+
+// versionIdle refuses a Version with a download or import under way. A
+// finished download still counts while a Slot waits for a person, also when it
+// is searched again meanwhile, or an import of it began and did not end. Any
+// other does not: hands-off mode lets go of its download and records no import.
+func versionIdle(ctx context.Context, q database.Querier, versionID int64) error {
+	var busy int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM slots sl WHERE sl.version_id = ? AND (sl.state IN ('chosen', 'downloading', 'stalled', 'importing')
+		OR EXISTS (SELECT 1 FROM downloads d, json_each(d.slot_ids) j WHERE j.value = sl.id
+			AND (d.state IN ('sent', 'queued', 'downloading', 'stalled', 'paused')
+				OR d.state IN ('finished', 'seeding') AND (sl.state = 'needs_a_decision' OR sl.state = 'searching' AND sl.active_download_id = d.id OR EXISTS (SELECT 1 FROM imports im WHERE im.download_id = d.id))
+				AND NOT EXISTS (SELECT 1 FROM imports im WHERE im.download_id = d.id AND im.state IN ('done', 'rejected')))))`, versionID).Scan(&busy)
+	if err == nil && busy > 0 {
+		return ErrVersionBusy
+	}
+	return err
+}
+
+// dropKeptEpisodes ends each episode's own "keep" in a Version being turned
+// off, which would otherwise stay wanted in it. "Left out" choices stay.
+func dropKeptEpisodes(ctx context.Context, tx *sql.Tx, versionID int64, by domain.Actor) error {
+	_, err := tx.ExecContext(ctx, "UPDATE slots SET keep_up_to_date = NULL, updated_at = ?, updated_by = ? WHERE version_id = ? AND keep_up_to_date = 1",
+		database.FormatTime(time.Now()), ActorText(by), versionID)
+	return err
+}
+
+// reallyGone checks on disk that the files recorded as missing are not
+// there, in a Library folder that can be read and holds something: an empty
+// or unreadable one, or one on another drive, may be a drive not mounted.
+func reallyGone(ctx context.Context, q database.Querier, folderID int64, paths []string) error {
+	var lf mediafiles.LibraryFolder
+	if err := database.Get(ctx, q, "library_folders", folderID, &lf); err != nil {
+		return err
+	}
+	// One name is enough: a big folder is not listed while the database waits.
+	if !holdsSomething(lf.Path) || importer.FolderThere(ctx, q, lf) != nil {
+		return ErrFolderUnread
+	}
+	for _, p := range paths {
+		switch _, err := os.Stat(filepath.Join(lf.Path, filepath.FromSlash(p))); {
+		case err == nil:
+			return ErrFileBack
+		case !errors.Is(err, fs.ErrNotExist):
+			return ErrFolderUnread
+		}
+	}
+	return nil
+}
+
+// holdsSomething says whether the folder can be read and has an entry that is
+// not HolyArrs's marker file.
+func holdsSomething(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, _ := f.Readdirnames(8)
+	return slices.ContainsFunc(names, func(n string) bool { return !importer.IsMarker(n) })
 }
 
 // Clock is the service's time now.
@@ -461,7 +759,7 @@ func CheckAudioLanguages(kind string, audio []string) error {
 // VersionEvent records a change to a title's Versions in History.
 func (s *Service) VersionEvent(ctx context.Context, t mediafiles.Title, summary string, v mediafiles.Version, by domain.Actor) {
 	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventVersionChanged, TitleID: &t.ID, Summary: summary + " of " + t.Name,
-		Data:     map[string]any{"version_id": v.ID, "label": v.Label, "pick_rules_id": v.PickRulesID, "library_folder_id": v.LibraryFolderID},
+		Data:     map[string]any{"version_id": v.ID, "label": v.Label, "pick_rules_id": v.PickRulesID, "library_folder_id": v.LibraryFolderID, "downloader_id": v.DownloaderID, "category": v.Category},
 		GroupKey: GroupKey(t.ID)})
 }
 
@@ -496,51 +794,3 @@ const (
 	fourKTakenSQL      = "SELECT count(*) FROM versions WHERE title_id = ? AND four_k = 1"
 	fourKRulesNamedSQL = "SELECT count(*) FROM pick_rules WHERE id = ? AND name = ?"
 )
-
-// MainLabel is a new title's main copy label: 4K when it is the 4K copy.
-func MainLabel(fourK bool) string {
-	if fourK {
-		return mediafiles.FourKName
-	}
-	return "Main"
-}
-
-// MainLabelFor is the main copy's label: the label asked for when it is a
-// usable one, else MainLabel.
-func MainLabelFor(fourK bool, label string) string {
-	if !fourK {
-		if l, err := CleanLabel(label); err == nil && l != "" {
-			return l
-		}
-	}
-	return MainLabel(fourK)
-}
-
-// ExistingVersionFolderOK says a folder already on disk, named as another
-// app named it, can be kept as a Version's folder: the check adding a
-// Version with ExistingFolder makes, so the move's plan can make it first.
-func ExistingVersionFolderOK(folder string) bool {
-	return folder == strings.TrimSpace(folder) && (customFolderOK(folder) || validFolder(folder) && !strings.Contains(folder, "/"))
-}
-
-// NewVersionFolderOK says a folder not on disk yet can be a Version's
-// folder: a name every system can create, the check adding a Version
-// without ExistingFolder makes.
-func NewVersionFolderOK(folder string) bool {
-	return folder == strings.TrimSpace(folder) && customFolderOK(folder)
-}
-
-// customFolderOK says a Version's own folder name is safe: one folder, or
-// folders inside grouping folders written with forward slashes, each a
-// plain folder name.
-func customFolderOK(folder string) bool {
-	if len(folder) > 200 || !validFolder(folder) {
-		return false
-	}
-	for _, seg := range strings.Split(folder, "/") {
-		if !filepath.IsLocal(seg) || strings.ContainsAny(seg, `:*?"<>|`) || strings.HasSuffix(seg, ".") || reservedName(seg) || strings.IndexFunc(seg, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) >= 0 {
-			return false
-		}
-	}
-	return true
-}

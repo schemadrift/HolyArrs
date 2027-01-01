@@ -3,6 +3,23 @@ import { ApiError } from '../core/api.ts';
 import { detailPath, fourKOffer, fromMetadata, loadDetails, metaLine } from './title-details.ts';
 
 describe('title details', () => {
+	it('keeps the partial mark a plugin-filled page carries', () => {
+		expect(fromMetadata('movie', '1', { name: 'Dune', partial: true }).partial).toBe(true);
+		expect(fromMetadata('movie', '1', { name: 'Dune' }).partial).toBeUndefined();
+	});
+
+	it('keeps the age ratings by language', () => {
+		expect(fromMetadata('movie', '1', { rating: 'R', ratings: { es: '18' } }).ratings).toEqual({ es: '18' });
+		expect(fromMetadata('movie', '1', { rating: 'R' }).ratings).toBeUndefined();
+	});
+
+	it('keeps the tagline and counts regular seasons with episodes', () => {
+		const d = fromMetadata('show', '1', { name: 'S', tagline: ' Hi ', seasons: [{ number: 0, episode_count: 3 }, { number: 1, episode_count: 10 }, { number: 2, episode_count: 0 }, { number: 3, episode_count: 8 }] });
+		expect(d.tagline).toBe('Hi');
+		expect(d.seasonCount).toBe(2);
+		expect(fromMetadata('show', '1', { name: 'S' }).seasonCount).toBeUndefined();
+	});
+
 	it('builds the detail path', () => {
 		expect(detailPath('movie', '438631')).toBe('/title/movie/438631');
 	});
@@ -171,6 +188,9 @@ describe('owned on a media server', () => {
 		expect(fromMetadata('movie', '603', { title: 'The Matrix', owned_on: ['Debrid Plex', 7] }).ownedOn).toEqual(['Debrid Plex']);
 		expect(fromMetadata('movie', '603', { title: 'The Matrix', owned_on: [] }).ownedOn).toBeUndefined();
 		expect(fromMetadata('movie', '603', { title: 'The Matrix' }).ownedOn).toBeUndefined();
+		expect(fromMetadata('movie', '603', { title: 'The Matrix', server_copy: { quality: '720p · H264', upgrade: true } }).serverCopy).toEqual({ quality: '720p · H264', upgrade: true });
+		expect(fromMetadata('movie', '603', { title: 'The Matrix', server_copy: { quality: '', upgrade: true } }).serverCopy).toBeUndefined();
+		expect(fromMetadata('movie', '603', { title: 'The Matrix', server_copy: 'odd' }).serverCopy).toBeUndefined();
 	});
 
 	describe('the metadata server is down for a Library title', () => {

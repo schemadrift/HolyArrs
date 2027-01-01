@@ -1,6 +1,8 @@
 package requests
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net/http"
@@ -29,9 +31,19 @@ type AskHandlers struct {
 	PartOff func(w http.ResponseWriter, kind string) bool
 	// SeenArtists lets the picture route serve the artists of listed asks.
 	SeenArtists func(vs []View)
+	// Progress adds up the downloads of these ids: approvers see it on every ask,
+	// the person who asked on their own.
+	Progress func(ctx context.Context, downloadIDs []int64) (*domain.DownloadProgress, error)
 	// MusicError and ShowError answer the music and show refusals.
 	MusicError, ShowError func(w http.ResponseWriter, err error)
+
+	askBurstLimit webserver.MinuteLimit // each person's asks (asksPerMinute)
 }
+
+// asksPerMinute is how many asks one person may send in a minute. Requesting
+// everything on a page sends one ask per title, one after the other, so it is
+// far above what a page sends; it only slows a script gone wrong.
+const asksPerMinute = 120
 
 // Routes registers the ask routes.
 func (h *AskHandlers) Routes(m *http.ServeMux) {
@@ -83,8 +95,8 @@ func (h *AskHandlers) askError(w http.ResponseWriter, err error) {
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrNotYours), errors.Is(err, ErrAboveLimit):
 		webserver.Fail(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, ErrNoteLength), errors.Is(err, ErrPerWeek), errors.Is(err, ErrStreamingRegion), errors.Is(err, ErrStreamingServices), errors.Is(err, ErrNoMyServices), errors.Is(err, ErrEmail), errors.Is(err, ErrDiscordID),
-		errors.Is(err, ErrNoSuchSeason), errors.Is(err, ErrBadEpisode), errors.Is(err, ErrNotAlbumTrack), errors.Is(err, ErrNotAskedPart), errors.Is(err, ErrNoFourKRules):
+	case errors.Is(err, ErrNoteLength), errors.Is(err, ErrPerWeek), errors.Is(err, ErrAnimeFourK), errors.Is(err, ErrStreamingRegion), errors.Is(err, ErrStreamingServices), errors.Is(err, ErrNoMyServices), errors.Is(err, ErrEmail), errors.Is(err, ErrDiscordID), errors.Is(err, ErrPushoverKey),
+		errors.Is(err, ErrNoSuchSeason), errors.Is(err, ErrBadEpisode), errors.Is(err, ErrNotAlbumTrack), errors.Is(err, ErrNotAskedPart), errors.Is(err, ErrNoFourKRules), errors.Is(err, ErrAnimeNoFourK):
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ErrNoSuchAlbum), errors.Is(err, library.ErrCopyChoice):
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
@@ -101,7 +113,23 @@ func (h *AskHandlers) askError(w http.ResponseWriter, err error) {
 	}
 }
 
+// askViews reads asks as the person reading may see them.
 func (h *AskHandlers) askViews(r *http.Request, where string, args ...any) ([]View, error) {
+	vs, err := h.readAsks(r, where, args...)
+	if err == nil {
+		h.addDetail(r, vs)
+	}
+	return vs, err
+}
+
+// readAsks is askViews without addDetail, which must run on every ask sent:
+// it also hides from members who decided.
+func (h *AskHandlers) readAsks(r *http.Request, where string, args ...any) ([]View, error) {
+	// Asks of a Library part hidden from the person stay out (#1346).
+	if hide := (metadata.View{Hidden: h.Person(r).Hidden}).HiddenKinds(); len(hide) > 0 {
+		where = "(" + where + ") AND a.kind NOT IN (?" + strings.Repeat(",?", len(hide)-1) + ")"
+		args = append(append([]any{}, args...), hide...)
+	}
 	vs, err := h.Svc.Views(r.Context(), where, args...)
 	if err != nil {
 		return nil, err
@@ -116,6 +144,12 @@ func (h *AskHandlers) askViews(r *http.Request, where string, args ...any) ([]Vi
 			vs[i].Mine = vs[i].Mine || p.ID == me
 		}
 	}
+	return vs, nil
+}
+
+// addDetail fills what only the asks sent need, so a list reads it for its
+// page and not for every ask.
+func (h *AskHandlers) addDetail(r *http.Request, vs []View) {
 	// Where each approved ask is now: the search's own words for
 	// why one waits are for people who approve.
 	h.Svc.AddSteps(r.Context(), vs, mayApprove(r))
@@ -127,7 +161,6 @@ func (h *AskHandlers) askViews(r *http.Request, where string, args ...any) ([]Vi
 	} else {
 		HideDeciderNames(vs)
 	}
-	return vs, nil
 }
 
 // listAsks lists everyone's asks for people who approve and for plugins,
@@ -155,13 +188,13 @@ func (h *AskHandlers) listAsks(w http.ResponseWriter, r *http.Request) {
 		where = append(where, "a.state = ?")
 		args = append(args, st)
 	}
-	vs, err := h.askViews(r, strings.Join(where, " AND "), args...)
+	vs, err := h.readAsks(r, strings.Join(where, " AND "), args...)
 	if err != nil {
 		webserver.Internal(w, "api", err)
 		return
 	}
 	// The totals of everything the person may see, whatever the list cuts to.
-	counts := map[string]int{"pending": 0, "processing": 0, "done": 0, "failed": 0}
+	counts := map[string]int{"pending": 0, "processing": 0, "done": 0, "failed": 0, "turned_down": 0}
 	for _, v := range vs {
 		switch v.State {
 		case domain.AskAsked:
@@ -174,12 +207,19 @@ func (h *AskHandlers) listAsks(w http.ResponseWriter, r *http.Request) {
 		if v.Failed() {
 			counts["failed"]++
 		}
+		// Counted in done too; Home says it apart.
+		if v.State == domain.AskTurnedDown {
+			counts["turned_down"]++
+		}
 	}
 	total := len(vs)
 	// ?offset= reads on past the first page, so a long list loads as it scrolls.
 	off, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 	vs = vs[min(max(off, 0), len(vs)):]
 	vs = vs[:min(len(vs), askLimitParam(r, 200))]
+	h.addDetail(r, vs)
+	// Only the page sent: approvers see progress on every ask, others on their own.
+	h.addDownloads(r.Context(), vs, mayApprove(r))
 	webserver.WriteJSON(w, http.StatusOK, map[string]any{"asks": vs, "counts": counts, "total": total})
 }
 
@@ -204,7 +244,9 @@ func (h *AskHandlers) askByID(w http.ResponseWriter, r *http.Request) (View, boo
 
 func (h *AskHandlers) getAsk(w http.ResponseWriter, r *http.Request) {
 	if v, ok := h.askByID(w, r); ok {
-		webserver.WriteJSON(w, http.StatusOK, v)
+		vs := []View{v}
+		h.addDownloads(r.Context(), vs, mayApprove(r))
+		webserver.WriteJSON(w, http.StatusOK, vs[0])
 	}
 }
 
@@ -222,6 +264,12 @@ func (h *AskHandlers) answerAsk(w http.ResponseWriter, r *http.Request, code int
 }
 
 func (h *AskHandlers) makeAsk(w http.ResponseWriter, r *http.Request) {
+	// People who approve have no limit, as they have no weekly one.
+	if p := h.Person(r); !p.NoLimit && !h.askBurstLimit.Allow(strconv.FormatInt(p.UserID, 10), asksPerMinute, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		webserver.Fail(w, http.StatusTooManyRequests, "too many tries; wait a minute and try again")
+		return
+	}
 	var body struct {
 		ID      string `json:"id"`      // "tmdb:693134"; for a show also tvdb:, tvmaze:, imdb:; for an artist mbid:
 		Kind    string `json:"kind"`    // movie (default), show or artist
@@ -241,9 +289,23 @@ func (h *AskHandlers) makeAsk(w http.ResponseWriter, r *http.Request) {
 		// 4k; GET /asks/limit lists the ones the person may use). Empty:
 		// the 4K line with four_k, else the person's first line.
 		Quality string `json:"quality"`
+		// LibraryFolderID chooses the Library folder of its kind the title
+		// lands in when approved; people who manage the Library only.
+		LibraryFolderID int64 `json:"library_folder_id"`
 	}
 	if !webserver.Decode(w, r, &body, askHelp) {
 		return
+	}
+	if body.LibraryFolderID != 0 {
+		if who, ok := webserver.From(r.Context()); ok && !who.Has(webserver.PermManageLibrary) {
+			webserver.Fail(w, http.StatusForbidden, "choosing a Library folder needs the manage library permission; ask without library_folder_id")
+			return
+		}
+		if err := CheckAskFolder(r.Context(), h.Store.Read(), body.Kind, body.LibraryFolderID); err != nil {
+			webserver.Fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		r = r.WithContext(WithAskFolder(r.Context(), body.LibraryFolderID))
 	}
 	if (len(body.Editions) > 0 && body.Kind != "artist") || ((body.FourK || body.Quality != "") && body.Kind == "artist") ||
 		(body.FourK && body.Quality != "" && body.Quality != QualityFourK) || len(body.Quality) > 40 {
@@ -329,7 +391,7 @@ func (h *AskHandlers) makeAsk(w http.ResponseWriter, r *http.Request) {
 	h.answerAsk(w, r, code, res.Ask.ID, map[string]any{"joined": res.Joined, "already": res.Already})
 }
 
-const askHelp = `send {"id": "tmdb:<number>"} for a movie, {"kind": "show", "id": "tmdb:<n>" (or tvdb:, tvmaze:, imdb:), "seasons": [1, 2]} for a show (no seasons: the whole show; "episodes": [{"season": 2, "episodes": [1, 2, 5]}] adds single episodes of other seasons; "future_only": true instead of seasons: the future seasons only), or {"kind": "artist", "id": "mbid:<MusicBrainz artist id>", "albums": ["<MusicBrainz album id>"], "editions": {"<album id>": "<release id>"}} for music (no albums: the whole artist; editions optional); any ask may add "follow": false to leave the title off your calendar; a movie or show ask may add "four_k": true to ask for a 4K copy`
+const askHelp = `send {"id": "tmdb:<number>"} for a movie, {"kind": "show", "id": "tmdb:<n>" (or tvdb:, tvmaze:, imdb:), "seasons": [1, 2]} for a show (no seasons: the whole show; "episodes": [{"season": 2, "episodes": [1, 2, 5]}] adds single episodes of other seasons; "future_only": true instead of seasons: the future seasons only), or {"kind": "artist", "id": "mbid:<MusicBrainz artist id>", "albums": ["<MusicBrainz album id>"], "editions": {"<album id>": "<release id>"}} for music (no albums: the whole artist; editions optional); any ask may add "follow": false to leave the title off your calendar; a movie or show ask may add "four_k": true to ask for a 4K copy; people who manage the Library may add "library_folder_id" (a Library folder of the title's kind) for where it lands when approved`
 
 func (h *AskHandlers) askLimit(w http.ResponseWriter, r *http.Request) {
 	l, err := h.Svc.LimitOf(r.Context(), h.Person(r))
@@ -461,7 +523,7 @@ func (h *AskHandlers) approveAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var opt ApproveOptions
-	if r.ContentLength != 0 && !webserver.Decode(w, r, &opt, `send {} or any of library_folder_id, pick_rules_id, quality, audio_languages, seasons, episodes, albums, note`) {
+	if !webserver.DecodeOptional(w, r, &opt, `send {} or any of library_folder_id, pick_rules_id, quality, audio_languages, seasons, episodes, albums, also_copies, note`) {
 		return
 	}
 	_, said, err := h.Svc.ApproveSaying(r.Context(), v.ID, h.Person(r), opt)
@@ -485,7 +547,7 @@ func (h *AskHandlers) turnDownAsk(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Note string `json:"note"`
 	}
-	if r.ContentLength != 0 && !webserver.Decode(w, r, &body, `send {"note": "why"}`) {
+	if !webserver.DecodeOptional(w, r, &body, `send {"note": "why"}`) {
 		return
 	}
 	if _, err := h.Svc.TurnDown(r.Context(), v.ID, h.Person(r), body.Note); err != nil {
@@ -605,6 +667,20 @@ func (h *AskHandlers) putAskLimit(w http.ResponseWriter, r *http.Request) {
 		webserver.Fail(w, http.StatusNotFound, "no such user")
 		return
 	}
+	// An admin's own and another admin's or the owner's values are the
+	// owner's to change, as on the People page.
+	if who, ok := webserver.From(r.Context()); ok && who.Role != webserver.RoleOwner {
+		var role string
+		err := h.Store.Read().QueryRowContext(r.Context(), userRoleSQL, id).Scan(&role)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			webserver.Internal(w, "api", err)
+			return
+		}
+		if err == nil && role != webserver.RoleMember {
+			webserver.Fail(w, http.StatusForbidden, "only the owner can change an admin")
+			return
+		}
+	}
 	var body struct {
 		PersonLimit
 		PerWeek *int `json:"per_week"` // older form: the same limit for every kind
@@ -666,14 +742,6 @@ func (h *AskHandlers) listMessages(w http.ResponseWriter, r *http.Request) {
 	webserver.WriteJSON(w, http.StatusOK, out)
 }
 
-func (h *AskHandlers) readMessages(w http.ResponseWriter, r *http.Request) {
-	if err := MarkRead(r.Context(), h.Store, h.Person(r).UserID); err != nil {
-		webserver.Internal(w, "api", err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
 func (h *AskHandlers) getMyAlerts(w http.ResponseWriter, r *http.Request) {
 	t, err := ReadTargets(r.Context(), h.Store.Read(), h.Person(r).UserID)
 	if err != nil {
@@ -685,10 +753,10 @@ func (h *AskHandlers) getMyAlerts(w http.ResponseWriter, r *http.Request) {
 
 func (h *AskHandlers) putMyAlerts(w http.ResponseWriter, r *http.Request) {
 	var t Targets
-	if !webserver.Decode(w, r, &t, `send {"email": "...", "discord_id": "...", "new_episodes": true}`) {
+	if !webserver.Decode(w, r, &t, `send {"email": "...", "discord_id": "...", "pushover_key": "...", "new_episodes": true}`) {
 		return
 	}
-	t.Email, t.DiscordID = strings.TrimSpace(t.Email), strings.TrimSpace(t.DiscordID)
+	t.DiscordID = strings.TrimSpace(t.DiscordID)
 	if err := SaveTargets(r.Context(), h.Store, h.Person(r).UserID, t); err != nil {
 		h.askError(w, err)
 		return

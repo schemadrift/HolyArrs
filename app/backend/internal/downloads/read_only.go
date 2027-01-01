@@ -21,6 +21,7 @@ var optionalInterfaces = []reflect.Type{
 	reflect.TypeFor[Controller](),
 	reflect.TypeFor[TorrentController](),
 	reflect.TypeFor[TorrentInspector](),
+	reflect.TypeFor[TorrentReader](),
 	reflect.TypeFor[Retrier](),
 	reflect.TypeFor[AllLister](),
 	reflect.TypeFor[ActiveLister](),
@@ -38,6 +39,7 @@ var optionalInterfaces = []reflect.Type{
 	reflect.TypeFor[UsenetInspector](),
 	reflect.TypeFor[UsenetQueue](),
 	reflect.TypeFor[Sessioner](),
+	reflect.TypeFor[PieceOrderer](),
 }
 
 type readOnlyMarker interface{ readOnlyInner() Engine }
@@ -61,6 +63,7 @@ type roQbit struct {
 	roTrackerEditor
 	roMover
 	roMainSyncer
+	roPieceOrderer
 }
 
 type roSab struct {
@@ -81,10 +84,12 @@ type roRTorrent struct {
 	roActiveLister
 }
 
-// roTransmission is Transmission's shape: the engine plus the full list.
+// roTransmission is Transmission's shape: the engine, the full list and what
+// the detail tabs read.
 type roTransmission struct {
 	*roCore
 	roAllLister
+	roTorrentReader
 }
 
 // roAria2 is aria2's shape: the engine plus the row controls and its run id.
@@ -101,6 +106,8 @@ type roController struct{ c *roCore }
 type roTorrentController struct{ c *roCore }
 
 type roTorrentInspector struct{ c *roCore }
+
+type roTorrentReader struct{ c *roCore }
 
 type roRetrier struct{ c *roCore }
 
@@ -131,6 +138,8 @@ type roQueueReader struct{ c *roCore }
 type roUsenetInspector struct{ c *roCore }
 
 type roSessioner struct{ c *roCore }
+
+type roPieceOrderer struct{ c *roCore }
 
 // ReadOnlyByEnv reports whether the env var marks d as read only.
 func ReadOnlyByEnv(d domain.Downloader) bool {
@@ -197,8 +206,28 @@ func (r roTorrentInspector) TorrentFiles(ctx context.Context, id string) ([]Torr
 	return r.c.inner.(TorrentInspector).TorrentFiles(ctx, id)
 }
 
+func (r roTorrentReader) TorrentFiles(ctx context.Context, id string) ([]TorrentFile, error) {
+	return r.c.inner.(TorrentReader).TorrentFiles(ctx, id)
+}
+
+func (r roTorrentReader) Peers(ctx context.Context, id string) ([]Peer, error) {
+	return r.c.inner.(TorrentReader).Peers(ctx, id)
+}
+
+func (r roTorrentReader) Trackers(ctx context.Context, id string) ([]Tracker, error) {
+	return r.c.inner.(TorrentReader).Trackers(ctx, id)
+}
+
 func (roTorrentInspector) SetFilePriority(context.Context, string, []int, int) error {
 	return ErrReadOnly
+}
+
+func (r roPieceOrderer) PieceOrder(ctx context.Context, id string) (PieceOrder, error) {
+	return r.c.inner.(PieceOrderer).PieceOrder(ctx, id)
+}
+
+func (roPieceOrderer) SetPieceOrder(context.Context, string, *bool, *bool) (PieceOrder, error) {
+	return PieceOrder{}, ErrReadOnly
 }
 
 func (roRetrier) Retry(context.Context, string) (string, error) { return "", ErrReadOnly }
@@ -308,7 +337,7 @@ func readOnlyWrap(inner Engine, allowAdd bool) Engine {
 	switch shapeOf(inner) {
 	case shapeOf(&Qbittorrent{}):
 		return roQbit{c, roController{c}, roTorrentController{c}, roTorrentInspector{c}, roAllLister{c}, roTorrentAdder{c},
-			roTorrentFolders{c}, roTorrentBulk{c}, roShareLimiter{c}, roSlowModer{c}, roTrackerEditor{c}, roMover{c}, roMainSyncer{c}}
+			roTorrentFolders{c}, roTorrentBulk{c}, roShareLimiter{c}, roSlowModer{c}, roTrackerEditor{c}, roMover{c}, roMainSyncer{c}, roPieceOrderer{c}}
 	case shapeOf(&Sabnzbd{}):
 		return roSab{c, roController{c}, roRetrier{c}, roHistoryReader{c}, roQueueReader{c}, roUsenetInspector{c}, roUsenetQueue{c}}
 	case shapeOf(&RTorrent{}):
@@ -316,7 +345,7 @@ func readOnlyWrap(inner Engine, allowAdd bool) Engine {
 	case shapeOf(&Aria2{}):
 		return roAria2{c, roController{c}, roSessioner{c}}
 	case shapeOf(&Transmission{}):
-		return roTransmission{c, roAllLister{c}}
+		return roTransmission{c, roAllLister{c}, roTorrentReader{c}}
 	}
 	return c
 }

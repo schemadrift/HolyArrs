@@ -152,8 +152,10 @@
 
 	// A picture still not in after a while (a slow server): the title's name shows in its place, never an empty box; the picture still replaces it when it loads.
 	let artSlow = $state(false);
+	// Only another picture starts over: the same one in a fresh list would never load again, and the trailer waits for it.
+	const picture = $derived(pictures[0]);
 	$effect(() => {
-		void pictures[0];
+		void picture;
 		artLoaded = false;
 		artFailed = false;
 		artSlow = false;
@@ -231,7 +233,7 @@
 <style>
 	.ui-billboard {
 		--hero-ink: var(--on-art-ink, #0b0b0c);
-		--hero-r: 24px;
+		--hero-r: calc(24px * var(--radius-scale, 1));
 		position: relative; isolation: isolate; overflow: hidden;
 		margin: 8px 0 0;
 		border-radius: var(--hero-r);
@@ -264,7 +266,6 @@
 	.quiet .fold { grid-template-rows: minmax(0, 0fr); opacity: 0; pointer-events: none; }
 	.quiet.reveal:hover .fold, .quiet.reveal:focus-within .fold { grid-template-rows: minmax(0, 1fr); opacity: 1; pointer-events: auto; }
 	.content { --title-h: clamp(80px, 10vw, 140px); min-height: 0; }
-	.ui-billboard:has(> .top) .content { --title-h: clamp(64px, 8vw, 130px); }
 	.heading { transform-origin: left bottom; transition: transform var(--dur-hero) var(--ease-in-out); }
 	.quiet .heading { transform: scale(.8); }
 	.meta { transform-origin: left center; transition: transform var(--dur-hero) var(--ease-in-out); }
@@ -287,17 +288,24 @@
 	.ui-billboard :global(.ui-trailer + .shade) { z-index: 1; }
 	.ui-billboard :global(.ctl) { z-index: 4; }
 	@media (max-width: 767px) {
-		.ui-billboard { --hero-r: 16px; height: auto; min-height: min(560px, 120vw); }
+		.ui-billboard { --hero-r: calc(16px * var(--radius-scale, 1)); height: auto; min-height: min(560px, 120vw); }
 		.content { width: 100%; padding: 64px var(--gutter) 24px; }
 		.top { left: var(--gutter); }
-		.actions :global(.ui-act.primary) { flex: 1 1 100%; }
+		/* Phones: the main button shares one row with the round buttons, as the trailer already does. */
+		.actions :global(.ui-act.primary) { flex: 1 1 auto; min-width: min-content; }
 		/* The buttons after the menu share one row in long languages too: they split the room and cut their words if they must. */
-		.actions :global(.ui-act:not(.primary):not(.round)) { flex: 1 1 96px; min-width: 0; padding-inline: 12px; }
-		.actions :global(.ui-act:not(.primary):not(.round) .cap) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+		/* Full width first so a row wraps before a caption is cut ("Followi…"); only a single long word still shortens. */
+		.actions :global(.ui-act:not(.primary):not(.round)) { flex: 0 1 auto; min-width: 0; padding-inline: 12px; }
+		.actions :global(.ui-act:not(.primary):not(.round) .cap) { min-width: 0; overflow: clip visible; text-overflow: ellipsis; }
+	}
+	/* Short landscape windows (phones sideways): the hero never pushes its buttons below the fold. */
+	@media (max-height: 560px) and (orientation: landscape) {
+		.ui-billboard { min-height: min(70svh, 380px); }
+		.content { --title-h: clamp(48px, 14svh, 80px); padding-bottom: 16px; }
 	}
 	/* Minimal look: a compact flat card with a small poster instead of the big art. */
 	.ui-billboard.minimal { --hero-ink: #161618; min-height: 0; overflow: visible; flex-direction: row; align-items: center; justify-content: flex-start; gap: clamp(16px, 2vw, 28px); padding: clamp(16px, 2vw, 28px); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 8%); }
-	.thumb { position: relative; flex: none; width: clamp(96px, 9vw, 148px); aspect-ratio: 2 / 3; overflow: hidden; border-radius: 10px; background: rgb(255 255 255 / 6%); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%); }
+	.thumb { position: relative; flex: none; width: clamp(96px, 9vw, 148px); aspect-ratio: 2 / 3; overflow: hidden; border-radius: var(--r-btn); background: rgb(255 255 255 / 6%); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 10%); }
 	.thumb.sq { aspect-ratio: 1; }
 	.thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 	.minimal .content { --title-h: clamp(32px, 3.6vw, 56px); flex: 1 1 auto; width: auto; min-width: 0; max-width: 640px; padding: 0; }
@@ -309,9 +317,9 @@
 	/* A wide title logo may ask for most of the screen; keep it inside the text column. */
 	.minimal .heading :global(.bb-logo img) { max-width: min(100%, 420px) !important; min-height: 0; }
 	@media (max-width: 767px) {
-		.ui-billboard.minimal { --hero-r: 16px; min-height: 0; align-items: flex-start; gap: 14px; padding: 16px; }
+		.ui-billboard.minimal { --hero-r: calc(16px * var(--radius-scale, 1)); min-height: 0; align-items: flex-start; gap: 14px; padding: 16px; }
 		.ui-billboard.minimal { gap: 12px; }
-		.minimal .thumb { width: 64px; border-radius: 8px; }
+		.minimal .thumb { width: 64px; border-radius: calc(8px * var(--radius-scale, 1)); }
 		.minimal .actions { --hero-btn: 38px; gap: 6px; }
 		.minimal .actions :global(.ui-act:not(.primary):not(.round)) { padding: 0 14px 0 12px; }
 		.minimal .content { width: auto; padding: 0; }

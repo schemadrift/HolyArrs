@@ -22,7 +22,7 @@ import (
 // Library judges and names a file by it later. A pack keeps each file's own
 // name, because the pack's name does not say which episode a file holds.
 func (t ShowTarget) episodeName(source string, p releasename.Result) (string, releasename.Result) {
-	name := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
+	name := releaseStem(source)
 	if t.ReleaseName == "" {
 		return name, p
 	}
@@ -42,7 +42,7 @@ func (t ShowTarget) episodeName(source string, p releasename.Result) (string, re
 // name, as Radarr keeps the scene name. With more videos the file keeps its
 // own name: the release's may name a collection.
 func (t Target) movieName(source string, p releasename.Result) (string, releasename.Result) {
-	name := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
+	name := releaseStem(source)
 	if t.ReleaseName == "" {
 		return name, p
 	}
@@ -101,13 +101,38 @@ func withInspectedResolution(p releasename.Result, facts map[string]any) release
 	return p
 }
 
-// videoFiles counts the videos among cands that are not samples.
-func videoFiles(cands []Candidate) int {
+// videoFiles counts the videos among cands that are not samples; names are
+// those of the title they are for (see isSample).
+func videoFiles(cands []Candidate, names ...string) int {
 	n := 0
 	for _, c := range cands {
-		if videoExt[strings.ToLower(filepath.Ext(c.Path))] && !isSample(c.Path, releasename.Parse(filepath.Base(c.Path), releasename.Hints{Size: c.Size, Show: true})) {
+		if videoExt[candidateExt(c.Path)] && !isSample(c.Path, releasename.Parse(filepath.Base(c.Path), releasename.Hints{Size: c.Size, Show: true}), names...) {
 			n++
 		}
 	}
 	return n
+}
+
+func (t Target) fileName(p releasename.Result, source string) string {
+	ns := mediafiles.NamingDefaults()
+	if t.Naming != nil {
+		ns = *t.Naming
+	}
+	base, ext := libraryExt(source)
+	if !ns.RenameOnImport {
+		return EditionFileName(mediafiles.CleanWith(ns, base)+strings.ToLower(ext), mediafiles.CleanWith(ns, t.Edition))
+	}
+	release, p := t.movieName(source, p)
+	facts := mediafiles.FactsFrom(t.TitleName, t.Year, t.IDs, p, release, ext).WithTorrent(t.ReleaseName)
+	if facts.FrenchVersion == "" && mediafiles.UsesWord(ns.FilePattern, "french_version") {
+		facts.AddFrenchVersion(FrenchVersionOf(source))
+	}
+	if t.Edition != "" {
+		facts.Edition = t.Edition
+	}
+	if facts.NeedsMedia(ns.FilePattern) {
+		facts.AddMedia(InspectFacts(source, t.OriginalLanguage)) // as Rename files does later, so both agree
+	}
+	name := mediafiles.FileName(ns, facts)
+	return NameWithEdition(ns, name, t.Edition)
 }

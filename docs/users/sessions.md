@@ -1,21 +1,35 @@
 ---
 title: Sessions and passwords
-description: See where an account is signed in, sign out a lost device, and reset a forgotten owner password.
+description: See where an account is signed in, sign out a lost device, make your own API keys, and reset a forgotten owner password.
 level: Setup
 sidebar: { order: 4 }
 ---
 
 ## Sign out a device
 
-1. Open **My account > Signed-in devices**. Each row shows a device name such as "Firefox on Windows", when it signed in and when it was last used. Yours says **This device**.
+1. Open **My account > Devices**. Each row shows a device name such as "Firefox on Windows", when it signed in and when it was last used. Yours says **This device**.
 2. Select **Sign out** on a row. You should see the row disappear; that device's next click goes to sign-in.
 3. Or select **Sign out all other devices** to keep only this one.
 
-Both need a password sign-in, or an API key with the admin scope. The local network shortcut is not enough.
+Sign in through the browser to use **Sign out all other devices**. An API key with the admin scope (**Everything you may do**) can sign out one device at a time. The local network shortcut cannot sign out devices.
+
+## Your own API keys
+
+An API key lets another app, such as a request app or a home dashboard, act as you. Everyone can make their own.
+
+1. Open **My account**, find **API keys** and open **Advanced**.
+2. Give the key a name, such as `Phone app`, and pick what it may do: **Look and change**, **Look only** or **Everything you may do**. Only **Everything you may do** reaches admin routes such as people, keys and backups.
+3. Select **Make a key**. Copy it now. It is shown only once.
+
+A key never does more than you may: it follows your permissions and limits, and a Kid account's age limit. To reset a key, select **Revoke** and make a new one. Making or revoking a key asks you to confirm your password, or to sign in again with Plex, Jellyfin, Emby, Silo or single sign-on.
+
+Each person can make up to 50 keys by default. AI keys count toward the limit. App sign-ins on your devices and your calendar link do not. To change the limit for everyone, set [`HOLYARRS_API_KEY_LIMIT`](../reference/env-vars.md) to a positive whole number and restart HolyArrs. Existing keys keep working. If you hold as many keys as the limit or more, revoke enough to make room before making another.
+
+A key cannot make or revoke another key, except a key of the owner or an admin, for their scripts. AI keys are not in this list: see and change them in **Settings > AI Apps**. If you can no longer open that page, they show here so you can revoke them. The owner also sees everyone's keys in **Settings > API**, with each person's name, and everyone else's calendar link, to revoke one that leaked.
 
 ## Forgot your password
 
-**Members and admins:** ask the owner or an admin. They set a new password in **Settings > Users**.
+**Members and admins:** ask the owner or an admin. They set a new password in **Settings > People**.
 
 **The owner, from the sign-in page:** press **Forgot password?**, then **Make a code**. HolyArrs writes a one-time code to its log and to `reset-owner-code.txt` in your config folder. Open the log (`docker logs holyarrs`, or the Logs button in Docker Desktop, Unraid, TrueNAS, Synology or Portainer), paste the code, then pick the owner name and a new password. The code works once, for 15 minutes, and five wrong tries end it. No shell is needed. You can turn the link off in **Settings > Sign-in**.
 
@@ -53,14 +67,27 @@ The sign-in page shows the same command under **Can't sign in?**. `holyarrs help
 | 7 days without use | Device signed out |
 | 30 days after sign-in | Device signed out, used or not |
 | You change your password | Every other device signed out |
+| A phone or TV app is unused for 90 days | It is signed out |
 
 Last-used times for devices and API keys can lag by up to 1 hour.
 
 ### Other people's devices
 
-Open **Settings > Users and roles**, then **Devices** beside the person. Select **Sign out** on one device, or **Sign (name) out everywhere**. The owner can do this for anyone; an admin for members. Turning a person off also signs them out everywhere.
+Open **Settings > People**, then **Devices** beside the person. Select **Sign out** on one device, or **Sign (name) out everywhere**. The owner can do this for anyone; an admin for members. Turning a person off also signs them out everywhere.
 
 ## If it does not work
+
+**Symptom:** **API keys** in **My account** lists your keys without **Make a key** or **Revoke**, and says "Set a password in My account to make or revoke API keys."
+**Cause:** you have no password and came in a way that cannot confirm it's you, so there is nothing to confirm.
+**Fix:** set a password in **My account** and try again.
+
+**Symptom:** **API keys** in **My account** says to ask the owner for a password.
+**Cause:** you came in through a trusted proxy and have no password. A trusted proxy sign-in can't set one.
+**Fix:** ask the owner to give you a password in **Settings > People**, sign in with it once, and try again.
+
+**Symptom:** **API keys** in **My account** shows **Sign in with my password**.
+**Cause:** you came in through the local network shortcut, which skips sign-in.
+**Fix:** select **Sign in with my password**, sign in with your password, Plex, Jellyfin, Emby, Silo or single sign-on, and try again.
 
 **Symptom:** **Sign out all other devices** is refused.
 **Cause:** you are in by API key or the local network shortcut.
@@ -79,7 +106,7 @@ Open **Settings > Users and roles**, then **Devices** beside the person. Select 
 | `POST /api/v1/users/{id}/sessions/end-all` | Owner, admin | Sign one person out everywhere |
 | `DELETE /api/v1/users/{id}/sessions/{sid}` | Owner, admin | End one of their devices |
 
-The `id` is a random public value and cannot sign anyone in. API keys need the admin scope.
+The `id` is a random public value and cannot sign anyone in. The route to sign out all your other devices requires a browser session. For the other routes, API keys need the admin scope (**Everything you may do**).
 
 </details>
 

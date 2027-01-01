@@ -20,6 +20,14 @@ import (
 // Album search (stage 3.3): an album, a track's album or every album with a
 // track looking, by hand.
 
+// artistSearchAlbumsSQL lists albums with a track looking for a copy or missing from disk.
+// Unary + on s.state keeps SQLite driving from parts_album for the single artist.
+const artistSearchAlbumsSQL = `SELECT DISTINCT p.id, s.version_id, p.release_date FROM parts p JOIN items i ON i.part_id = p.id JOIN slots s ON s.item_id = i.id
+		JOIN titles t ON t.id = p.title_id JOIN versions v ON v.id = s.version_id
+		WHERE p.title_id = ? AND p.kind = 'album' AND t.keep_up_to_date = 1 AND v.keep_up_to_date = 1 AND p.keep_up_to_date = 1 AND p.included = 1
+		AND p.dropped_at IS NULL AND i.keep_up_to_date = 1 AND i.dropped_at IS NULL
+		AND (+s.state IN ('wanted', 'better_wanted', 'failed', 'rejected', 'stalled') OR ` + mediafiles.GoneSlotSQL + `) ORDER BY p.release_date, p.id, s.version_id`
+
 // SearchArtist queues the album searches a person asked for on an artist
 // page: one album (album_id), the album of a track (item_id) or of a track
 // Slot (slot_id) or, with none of them, every album with a track kept up to
@@ -114,11 +122,7 @@ func (h *Handlers) SearchArtist(w http.ResponseWriter, r *http.Request, t mediaf
 	// The whole artist: every album with a track kept up to date that is
 	// looking, in an artist and Version kept up to date (albums not out yet
 	// are left out).
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT p.id, s.version_id, p.release_date FROM parts p JOIN items i ON i.part_id = p.id JOIN slots s ON s.item_id = i.id
-		JOIN titles t ON t.id = p.title_id JOIN versions v ON v.id = s.version_id
-		WHERE p.title_id = ? AND p.kind = 'album' AND t.keep_up_to_date = 1 AND v.keep_up_to_date = 1 AND p.keep_up_to_date = 1 AND p.included = 1
-		AND p.dropped_at IS NULL AND i.keep_up_to_date = 1 AND i.dropped_at IS NULL
-		AND s.state IN ('wanted', 'better_wanted', 'failed', 'rejected', 'stalled') ORDER BY p.release_date, p.id, s.version_id`, t.ID)
+	rows, err := db.QueryContext(ctx, artistSearchAlbumsSQL, t.ID)
 	if err != nil {
 		webserver.Internal(w, "music", err)
 		return
@@ -158,11 +162,16 @@ func (h *Handlers) SearchArtist(w http.ResponseWriter, r *http.Request, t mediaf
 // AlbumLabels names the albums of track Slots ("Low Tide Atlas"); "" when
 // none is a track.
 func (h *Handlers) AlbumLabels(ctx context.Context, slotIDs []int64) string {
+	if len(slotIDs) == 0 {
+		return ""
+	}
+	bySlot, err := mediafiles.SlotAlbumNames(ctx, h.Store.Read(), slotIDs)
+	if err != nil {
+		return ""
+	}
 	var names []string
 	for _, id := range slotIDs {
-		var name string
-		if h.Store.Read().QueryRowContext(ctx, `SELECT p.name FROM slots s JOIN items i ON i.id = s.item_id JOIN parts p ON p.id = i.part_id
-			WHERE s.id = ? AND i.kind = 'track'`, id).Scan(&name) == nil && !slices.Contains(names, name) {
+		if name, ok := bySlot[id]; ok && !slices.Contains(names, name) {
 			names = append(names, name)
 		}
 	}

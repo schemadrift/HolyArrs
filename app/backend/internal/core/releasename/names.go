@@ -47,7 +47,8 @@ func AmpReading(want string) string {
 }
 
 // NameForms are the clean forms a library name can show in release names:
-// as written, with apostrophes dropped, with "&" dropped, and with letters
+// as written, with apostrophes dropped, with the article after a subtitle
+// colon dropped, with "&" dropped, and with letters
 // written apart by dots or stars joined ("S.W.A.T." as "swat", "M*A*S*H" as "mash"). A
 // joined name of only one or two letters ("I.T.", "E.R.") is too short to
 // tell apart from a word and is left out.
@@ -67,7 +68,7 @@ func NameForms(libName string) []string {
 		return f // no real name is this long; not kept
 	}
 	formsMu.Lock()
-	if len(formsKept) >= 50_000 { // about 5 MB; names of removed Titles go too, refilled on use
+	if len(formsKept) >= 200_000 { // at most about 45 MB, reached only by a very large library; names of removed Titles go too, refilled on use
 		clear(formsKept)
 	}
 	formsKept[libName] = f
@@ -81,6 +82,32 @@ var (
 )
 
 func nameForms(libName string) []string {
+	forms := markedForms(libName)
+	// German releases write ä, ö, ü as ae, oe, ue ("Die Mumie kehrt zurueck"),
+	// Norwegian and Danish ones ø, å as oe, aa ("Trollet paa Blaabaeroeya").
+	// CleanName already reads æ as ae.
+	german, nordic := reUmlaut.Replace(libName), reNordic.Replace(libName)
+	for _, w := range []string{german, nordic, reNordic.Replace(german)} {
+		if w == libName {
+			continue
+		}
+		for _, f := range markedForms(w) {
+			if !slices.Contains(forms, f) {
+				forms = append(forms, f)
+			}
+		}
+	}
+	return forms
+}
+
+// WrittenOut says whether a library name cleans to want only with its letters
+// written out ("Bø" as "boe"), so a Title really called that can go first.
+func WrittenOut(libName, want string) bool {
+	return slices.Contains(NameForms(libName), want) && !slices.Contains(markedForms(libName), want)
+}
+
+// markedForms are NameForms without the letters written out.
+func markedForms(libName string) []string {
 	forms := []string{CleanName(libName)}
 	if strings.ContainsAny(libName, "'’ʼ`‘´＇") {
 		forms = append(forms, CleanName(reApostrophe.Replace(libName)))
@@ -88,6 +115,12 @@ func nameForms(libName string) []string {
 	// ʼ counts as a letter, so cleaning keeps it; releases write it as a gap too.
 	if strings.Contains(libName, "ʼ") {
 		forms = append(forms, CleanName(strings.ReplaceAll(libName, "ʼ", " ")))
+	}
+	// Releases drop the article that starts a subtitle ("Mononoke the Movie:
+	// The Phantom in the Rain" as "Mononoke the Movie Phantom in the Rain"),
+	// so the name without that article is a form too.
+	if c := CleanName(reSubtitleArticle.ReplaceAllString(libName, "$1")); c != forms[0] {
+		forms = append(forms, c)
 	}
 	// Indexers drop an "&" ("Law Order"): the name without it is a form too.
 	if strings.Contains(libName, "&") {
@@ -100,10 +133,6 @@ func nameForms(libName string) []string {
 			forms = append(forms, CleanName(j), c)
 		}
 	}
-	// German releases write ä, ö, ü as ae, oe, ue ("Die Mumie kehrt zurueck").
-	if strings.ContainsAny(libName, "äöüÄÖÜ") {
-		forms = append(forms, CleanName(reUmlaut.Replace(libName)))
-	}
 	// A last number written the other way: "Rambo III" as "Rambo 3", "Rocky 2" as "Rocky II".
 	if c := forms[0]; strings.Contains(c, " ") {
 		i := strings.LastIndexByte(c, ' ')
@@ -114,7 +143,13 @@ func nameForms(libName string) []string {
 	return forms
 }
 
+// reSubtitleArticle matches the colon that starts a subtitle together with
+// the article after it, keeping the colon so the words stay apart.
+var reSubtitleArticle = regexp.MustCompile(`(:\s*)(?i:the|an|a)\s+`)
+
 var reUmlaut = strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "Ä", "Ae", "Ö", "Oe", "Ü", "Ue")
+
+var reNordic = strings.NewReplacer("ø", "oe", "å", "aa", "Ø", "Oe", "Å", "Aa")
 
 // swapNumeral maps a last word II to X to its digits and back. "I" and "1"
 // are left out: "I" is a word as often as a number.

@@ -4,7 +4,7 @@
 	import Button from '#lib/ui/Button.svelte';
 	import { hiddenWhere, saveHiddenKey } from './brought.ts';
 
-	let { id, kind, app, needs, onsaved }: { id: number; kind: string; app: string; needs: string; onsaved: (r: { ok: boolean; text: string }) => void } = $props();
+	let { id, kind, app, needs, onsaved }: { id: number; kind: string; app: string; needs: string; onsaved: (r: { ok: boolean; text: string; paused?: boolean }) => void } = $props();
 	let value = $state('');
 	let busy = $state(false);
 	let error = $state('');
@@ -48,6 +48,6 @@
 	.hidden-key { margin-top: 8px; display: grid; gap: 8px; min-width: 0; }
 	.line { margin: 0; color: var(--text-muted); font: var(--t-footnote); overflow-wrap: anywhere; }
 	.row { display: flex; gap: 8px; align-items: center; min-width: 0; }
-	input { flex: 1; min-width: 0; min-height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-1, transparent); color: var(--text); font: 400 14px/1.2 var(--font-ui); }
+	input { flex: 1; min-width: 0; min-height: 36px; padding: 0 12px; border-radius: var(--r-btn); border: 1px solid var(--line); background: var(--surface-1, transparent); color: var(--text); font: 400 14px/1.2 var(--font-ui); }
 	.form-error { margin: 0; }
 </style>

@@ -12,7 +12,9 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +39,8 @@ type ArtworkCache struct {
 	// Allowed lists URL prefixes pictures may come from (the TMDB image
 	// host); anything else is refused.
 	Allowed []string
+	// OwnMusic allows direct music artwork addresses while own keys mode is active.
+	OwnMusic func() bool
 	// HTTP is the client to fetch with (tests); nil means ArtworkClient.
 	// Redirects are checked against Allowed either way.
 	HTTP *http.Client
@@ -44,7 +48,11 @@ type ArtworkCache struct {
 	// not be reached (TMDB down: the metadata server passes the picture
 	// through); nil or "" has none.
 	Fallback func(url string) string
-	mu       sync.Mutex
+	// Server is the metadata server's address. When it is the official
+	// server, a picture saved with another address's /metadata/v1/img/ store is
+	// fetched from this one instead (see rehome).
+	Server string
+	mu     sync.Mutex
 	// checking holds the addresses being re-checked in the background.
 	checking map[string]bool
 	// fetching holds the downloads under way by cache name: a second ask for
@@ -66,11 +74,28 @@ type ArtworkCache struct {
 // come from TVmaze); matched as an exact https prefix.
 const TVMazeImages = "https://static.tvmaze.com/"
 
+// TVDBImages is TheTVDB's picture host (posters for shows whose details
+// come from TheTVDB, #1488); matched as an exact https prefix.
+const TVDBImages = "https://artworks.thetvdb.com/"
+
+// tvdbPicturePath is a TheTVDB picture path under TVDBImages: banners/,
+// plain path parts, a picture file name.
+var tvdbPicturePath = regexp.MustCompile(`^banners/(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpe?g|png|webp)$`)
+
+// TVDBArtworkURL is TheTVDB's picture for a path taken from
+// /api/v1/artwork/tvdb?p=; ok is false for anything that is not one.
+func TVDBArtworkURL(p string) (string, bool) {
+	if len(p) > 200 || !tvdbPicturePath.MatchString(p) {
+		return "", false
+	}
+	return TVDBImages + p, true
+}
+
 // PictureSources is the app's ArtworkCache.Allowed list for the metadata
-// server at server: TMDB, the server's own pictures, its older picture
-// address and TVmaze.
+// server at server: TMDB, the server's own pictures (under /metadata/v1/img and
+// /metadata/v1/img), TVmaze and TheTVDB.
 func PictureSources(server string) []string {
-	return []string{metadata.ImageBase + "/", server + "/v1/img/", metadata.OldPictures(server), TVMazeImages}
+	return []string{metadata.ImageBase + "/", server + "/metadata/v1/img/", TVMazeImages, TVDBImages}
 }
 
 // ErrArtworkURL means a picture URL is not from an allowed place.
@@ -91,7 +116,7 @@ const tmdbIdle = 30 * 24 * time.Hour
 func IsTMDBPicture(url string) bool { return strings.HasPrefix(url, metadata.ImageBase+"/") }
 
 // TMDBPassThrough maps a TMDB picture to the metadata server's pass-through
-// address ({server}/v1/img/tmdb/{size}/{file}), asked only when TMDB's own
+// address ({server}/metadata/v1/img/tmdb/{size}/{file}), asked only when TMDB's own
 // network fails; the server stores nothing.
 func TMDBPassThrough(server string) func(string) string {
 	server = strings.TrimRight(server, "/")
@@ -104,7 +129,7 @@ func TMDBPassThrough(server string) func(string) string {
 		if _, ok := TMDBArtworkURL(metadata.ImageBase, size, file); !ok {
 			return ""
 		}
-		return server + "/v1/img/tmdb/" + size + "/" + file
+		return server + "/metadata/v1/img/tmdb/" + size + "/" + file
 	}
 }
 
@@ -235,9 +260,9 @@ func StableArtworkURL(url string) bool {
 		return false
 	}
 	switch p := u.Path; {
-	case strings.Contains(p, "/v1/img/"):
+	case metadata.HasPictureRoot(p, ""):
 		return u.Query().Get("v") == ""
-	case strings.Contains(p, "/v1/music/cover/"), strings.Contains(p, "/release-group/"), strings.Contains(p, "/release/"):
+	case strings.Contains(p, "/metadata/v1/music/cover/"), strings.Contains(p, "/release-group/"), strings.Contains(p, "/release/"):
 		return true
 	}
 	return false
@@ -248,6 +273,22 @@ func StableArtworkURL(url string) bool {
 func StableFile(path string) bool {
 	_, err := os.Stat(filepath.Join(filepath.Dir(path), checkName(filepath.Base(path))))
 	return err == nil
+}
+
+// StableTag is the browser's mark for the stored picture at path when it came
+// from a stable address (StableFile), else "". It follows the source's own
+// mark and the size, not the file's time, which moves when it is shown.
+func StableTag(path string) string {
+	mark, err := os.ReadFile(filepath.Join(filepath.Dir(path), checkName(filepath.Base(path))))
+	if err != nil {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	h := sha256.Sum256(mark)
+	return hex.EncodeToString(h[:6]) + "-" + strconv.FormatInt(st.Size(), 36)
 }
 
 // checkName is the hidden file beside a picture that keeps its ETag; its
@@ -397,6 +438,9 @@ func (c *ArtworkCache) fallback(url string) string {
 // get asks url once. Every redirect must stay on an allowed place, and no
 // Referer is ever sent (TMDB's rule; Go adds one on a redirect).
 func (c *ArtworkCache) get(ctx context.Context, url, etag string, follow bool) (*http.Response, error) {
+	if !c.allowed(url) {
+		return nil, ErrArtworkURL
+	}
 	base := c.HTTP
 	if base == nil {
 		base = ArtworkClient()
@@ -406,13 +450,13 @@ func (c *ArtworkCache) get(ctx context.Context, url, etag string, follow bool) (
 		if !follow {
 			return ErrArtworkMoved
 		}
-		if len(via) >= 5 || !c.allowed(req.URL.String()) {
+		if len(via) >= 5 || !c.allowedAt(req.URL.String()) {
 			return ErrArtworkURL
 		}
 		req.Header.Del("Referer")
 		return nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.rehome(url), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -571,12 +615,30 @@ func (c *ArtworkCache) Path(name string) (string, bool) {
 		return "", false
 	}
 	p := filepath.Join(c.Dir, name)
-	if _, err := os.Stat(p); err != nil {
+	st, err := os.Stat(p)
+	if err != nil {
 		return "", false
 	}
-	now := time.Now()
-	_ = os.Chtimes(p, now, now)
+	// To the hour is enough for trim, and saves a disk write per picture shown.
+	if now := time.Now(); now.Sub(st.ModTime()) > time.Hour {
+		_ = os.Chtimes(p, now, now)
+	}
 	return p, true
+}
+
+// lost says a picture saved on a title ("poster:<cache name>" or its
+// /api/v1/artwork/ link) has no file any more: the size cap or a clean-up
+// dropped it.
+func (c *ArtworkCache) lost(saved string) bool {
+	name, ok := strings.CutPrefix(saved, "poster:")
+	if !ok {
+		name, ok = strings.CutPrefix(saved, artworkLink)
+	}
+	if !ok || c == nil || len(name) < 36 || strings.ContainsAny(name, `/\?`) {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(c.Dir, name))
+	return errors.Is(err, os.ErrNotExist)
 }
 
 // trim counts the cache and, over its cap, drops the least recently used
@@ -602,12 +664,11 @@ func (c *ArtworkCache) trim() {
 	}
 	var fs []f
 	var total int64
+	kept := keptSet(es)
 	for _, e := range es {
-		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		// A kept one is a plugin's picture: it can't be fetched again.
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || kept[e.Name()] {
 			continue
-		}
-		if _, err := os.Stat(filepath.Join(c.Dir, keepName(e.Name()))); err == nil {
-			continue // a plugin's picture: it can't be fetched again
 		}
 		if in, err := e.Info(); err == nil {
 			fs = append(fs, f{filepath.Join(c.Dir, e.Name()), in.Size(), in.ModTime()})
@@ -638,14 +699,47 @@ func (c *ArtworkCache) trim() {
 // only, no proxy, HTTP/2 with connections kept between pictures (a row's
 // posters share one connection to TMDB's picture host).
 func ArtworkClient() *http.Client {
-	d := outbound.PolicyDialer(outbound.PublicOnly)
-	return &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: outbound.WatchFakeIP(d.DialContext), ForceAttemptHTTP2: true,
+	return &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: outbound.BuiltinDialer(outbound.PublicOnly), ForceAttemptHTTP2: true,
 		MaxIdleConns: 32, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 20 * time.Second}}
 }
 
-// allowed says url is from an allowed place.
+// allowed says url is from an allowed place once rehomed; the picture is
+// then asked from the rehomed address, while its cache name stays on url.
 func (c *ArtworkCache) allowed(url string) bool {
+	return c.allowedAt(c.rehome(url))
+}
+
+// rehome moves a picture saved on another host's /metadata/v1/img/ store (an older
+// server address) to the same picture on the official server, so it is
+// asked only from there. Self-hosted servers keep every address as it is.
+func (c *ArtworkCache) rehome(raw string) string {
+	if c.Server != metadata.DefaultServiceURL {
+		return raw
+	}
+	u, err := neturl.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || !hasRootPrefix(u.Path) {
+		return raw
+	}
+	own, err := neturl.Parse(c.Server)
+	if err != nil || strings.EqualFold(u.Host, own.Host) {
+		return raw
+	}
+	out := c.Server + u.EscapedPath()
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
+}
+
+// hasRootPrefix says path starts with one of the server's picture roots.
+func hasRootPrefix(path string) bool {
+	_, ok := metadata.CutPictureRoot(path)
+	return ok
+}
+
+// allowedAt says url itself is from an allowed place.
+func (c *ArtworkCache) allowedAt(url string) bool {
 	if strings.Contains(url, "..") {
 		return false
 	}
@@ -653,6 +747,11 @@ func (c *ArtworkCache) allowed(url string) bool {
 		if strings.HasPrefix(url, p) || wildHost(url, p) {
 			return true
 		}
+	}
+	if c.OwnMusic != nil && c.OwnMusic() {
+		return strings.HasPrefix(url, metadata.DeezerImages+"/") ||
+			strings.HasPrefix(url, metadata.CoverArtArchive+"/release-group/") ||
+			strings.HasPrefix(url, metadata.ArchiveImages+"/download/") || archiveCoverHost(url)
 	}
 	return false
 }

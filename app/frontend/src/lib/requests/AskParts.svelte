@@ -28,10 +28,12 @@
 	const info = $derived(a.kind === 'show' ? ctx.info(a) : null);
 	const seasons = $derived(a.kind === 'show' && info ? askSeasons(a, info.seasons) : []);
 
+	// A live update hands over the same ask as a new object: only another id counts.
+	const askId = $derived(a.id);
 	// What the approver left out, by album row key or season number.
 	let left = $state<Set<string | number>>(new Set());
 	$effect(() => {
-		void a.id;
+		void askId;
 		left = new Set();
 	});
 	function toggle(k: string | number) {
@@ -68,7 +70,7 @@
 	let songTicks = $state<Record<string, string[]>>({});
 	let openAlbum = $state('');
 	$effect(() => {
-		void a.id;
+		void askId;
 		songTicks = {};
 	});
 	type AlbumPick = { row: (typeof rows)[number]; list: AlbumSong[] | null; ticked: string[]; tick: 'all' | 'some' | 'none' };
@@ -128,23 +130,30 @@
 		return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 	};
 
-	// The approver's episode ticks, by season (absent means as asked).
-	let ticks = $state<Record<number, number[]>>({});
+	// The approver's episode ticks, by season (absent means as asked), each with what was asked for then.
+	let ticks = $state<Record<number, { on: number[]; then?: number[] }>>({});
 	$effect(() => {
-		void a.id;
+		void askId;
 		ticks = {};
 	});
 	// A season's episode list: asked when the list opens, or when the season count is missing.
 	const listOf = (s: { number: number; episodes: number }) => kept?.seasons[String(s.number)] ?? (kept && (openSeason === s.number || !s.episodes) ? ctx.episodes(a.tmdb_id, s.number) : null);
-	const picks = $derived(seasons.map((s) => seasonPick(s, listOf(s), ticks[s.number])));
-	function tickSeason(p: SeasonPick) {
-		const next = { ...ticks, [p.number]: p.tick === 'all' ? [] : [...p.all] };
-		if (!p.all.length && p.tick !== 'all') delete next[p.number];
-		ticks = next;
+	const picks = $derived(seasons.map((s) => seasonPick(s, listOf(s), ticks[s.number]?.on, ticks[s.number]?.then)));
+	function setTicks(p: SeasonPick, on: number[]) {
+		ticks = { ...ticks, [p.number]: { on, then: seasons.find((s) => s.number === p.number)?.asked } };
+	}
+	function tickSeason(p: SeasonPick, box: HTMLInputElement) {
+		if (p.all.length || p.tick !== 'none') setTicks(p, p.tick === 'all' || !p.all.length ? [] : [...p.all]);
+		else {
+			const next = { ...ticks };
+			delete next[p.number];
+			ticks = next;
+		}
+		// The browser ticked the box itself; one that went from partly ticked to left out must not stay ticked.
+		box.checked = picks.find((x) => x.number === p.number)?.tick === 'all';
 	}
 	function tickEpisode(p: SeasonPick, n: number) {
-		const next = p.ticked.includes(n) ? p.ticked.filter((x) => x !== n) : [...p.ticked, n].sort((x, y) => x - y);
-		ticks = { ...ticks, [p.number]: next };
+		setTicks(p, p.ticked.includes(n) ? p.ticked.filter((x) => x !== n) : [...p.ticked, n].sort((x, y) => x - y));
 	}
 	const shortDay = (d?: string) => (d && /^\d{4}-\d{2}-\d{2}/.test(d) ? new Date(`${d.slice(0, 10)}T12:00:00`).toLocaleDateString(appLocale(), { month: 'short', day: 'numeric', year: 'numeric' }) : '');
 
@@ -217,7 +226,7 @@
 				{#each picks as p, i (p.number)}
 					{@const s = seasons[i]}
 					<li class="sp-row" class:on={openSeason === s.number} class:off={p.tick === 'none'} data-testid="ask-season" data-tick={p.tick}>
-						{#if editable}<label class="sp-tk"><input class="tick" type="checkbox" checked={p.tick === 'all'} indeterminate={p.tick === 'some'} aria-label={s.number === 0 ? t('requests.parts.tickSpecials') : t('requests.parts.tickSeason', { n: s.number })} onchange={() => tickSeason(p)} /></label>{/if}
+						{#if editable}<label class="sp-tk"><input class="tick" type="checkbox" checked={p.tick === 'all'} indeterminate={p.tick === 'some'} aria-label={s.number === 0 ? t('requests.parts.tickSpecials') : t('requests.parts.tickSeason', { n: s.number })} onchange={(e) => tickSeason(p, e.currentTarget)} /></label>{/if}
 						<button type="button" class="sp-open" aria-pressed={openSeason === s.number} onclick={() => (openSeason = s.number)}>
 							<span class="sp-num">{s.number === 0 ? t('requests.parts.sp') : s.number}</span>
 							<span class="sp-t"><span class="sp-n">{seasonTitle(s.number)}</span><span class="sp-s">{p.tick === 'none' ? t('requests.parts.leftOut') : !(s.episodes || p.all.length) ? t('requests.parts.notOut') : t('requests.parts.someEpisodes', { kept: p.ticked.length || s.episodes, n: s.episodes || p.all.length })}</span></span>
@@ -265,8 +274,8 @@
 					<header class="sp-h">
 						<span class="sp-ht">{seasonTitle(s.number)}</span>
 						{#if editable && p.all.length}
-							<button type="button" class="sp-a" aria-label={t('requests.parts.tickAllIn', { where: seasonTitle(s.number) })} onclick={() => (ticks = { ...ticks, [p.number]: [...p.all] })}>{t('requests.parts.all')}</button>
-							<button type="button" class="sp-a" aria-label={t('requests.parts.untickAllIn', { where: seasonTitle(s.number) })} onclick={() => (ticks = { ...ticks, [p.number]: [] })}>{t('requests.parts.none')}</button>
+							<button type="button" class="sp-a" aria-label={t('requests.parts.tickAllIn', { where: seasonTitle(s.number) })} onclick={() => setTicks(p, [...p.all])}>{t('requests.parts.all')}</button>
+							<button type="button" class="sp-a" aria-label={t('requests.parts.untickAllIn', { where: seasonTitle(s.number) })} onclick={() => setTicks(p, [])}>{t('requests.parts.none')}</button>
 						{/if}
 					</header>
 					{#if list === null}<p class="hint">{t('requests.parts.loadingSeason', { n: s.number })}</p>
@@ -356,7 +365,7 @@
 							<li class:off={p.tick === 'none'} data-testid="ask-season" data-tick={p.tick}>
 								<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 								<div class="line rowtap" onclick={(e) => { if (!(e.target as HTMLElement).closest('input, button')) openSeason = openSeason === s.number ? 0 : s.number; }}>
-									{#if editable}<input class="tick" type="checkbox" checked={p.tick === 'all'} indeterminate={p.tick === 'some'} aria-label={s.number === 0 ? t('requests.parts.tickSpecials') : t('requests.parts.tickSeason', { n: s.number })} onchange={() => tickSeason(p)} />{/if}
+									{#if editable}<input class="tick" type="checkbox" checked={p.tick === 'all'} indeterminate={p.tick === 'some'} aria-label={s.number === 0 ? t('requests.parts.tickSpecials') : t('requests.parts.tickSeason', { n: s.number })} onchange={(e) => tickSeason(p, e.currentTarget)} />{/if}
 									<button type="button" class="season" aria-expanded={openSeason === s.number} onclick={() => (openSeason = openSeason === s.number ? 0 : s.number)}>
 										<span class="t">{t('requests.parts.season', { n: s.number })}{#if words}<span class="sub"> · {words}</span>{/if}</span>
 										<span class="y">{p.tick === 'none' ? t('requests.parts.leftOut') : p.ticked.length !== p.asked.length || p.tick === 'some' ? t('requests.parts.ticked', { n: p.ticked.length }) : ''}</span>
@@ -400,14 +409,14 @@
 
 <style>
 	/* Two panes that fill the box they are given; each scrolls on its own. */
-	.split { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); height: 100%; min-height: 0; border-radius: 12px; box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
+	.split { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); height: 100%; min-height: 0; border-radius: var(--r-card); box-shadow: inset 0 0 0 1px var(--line); overflow: hidden; }
 	.sp-left, .sp-right { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 	.sp-left { padding: 6px; border-right: 1px solid var(--line); background: color-mix(in srgb, var(--surface-2) 45%, transparent); }
 	.sp-kind { margin: 8px 8px 4px; color: var(--text-muted); font: var(--t-caption); font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; }
 	.sp-kind:first-child { margin-top: 2px; }
-	.sp-row { display: flex; align-items: center; min-height: 44px; border-radius: 10px; color: var(--text-muted); cursor: pointer; transition: background 160ms var(--ease-out), color 160ms var(--ease-out); }
+	.sp-row { display: flex; align-items: center; min-height: 44px; border-radius: var(--r-btn); color: var(--text-muted); cursor: pointer; transition: background 160ms var(--ease-out), color 160ms var(--ease-out); }
 	.sp-row:hover { background: var(--surface-2); }
-	.sp-row.on { background: var(--surface-1); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgb(0 0 0 / 0.08); }
+	.sp-row.on { background: var(--surface-1); color: var(--text); box-shadow: 0 0 0 1px var(--line), 0 1px 3px color-mix(in srgb, var(--shade, #000) 8%, transparent); }
 	.sp-row:has(.sp-open:focus-visible) { box-shadow: var(--focus-ring); }
 	.sp-row .tick { width: 18px; height: 18px; margin: 0; }
 	.sp-tk { flex: none; display: grid; place-items: center; align-self: stretch; min-width: 32px; padding-left: 4px; cursor: pointer; }
@@ -416,22 +425,22 @@
 	.sp-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; align-self: stretch; padding: 4px 8px; border: 0; border-radius: inherit; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 	.sp-open:focus-visible { outline: none; }
 	.sp-row.off .sp-t { opacity: 0.5; }
-	.sp-cov { flex: none; width: 34px; height: 34px; border-radius: 6px; overflow: hidden; background: var(--surface-3); }
+	.sp-cov { flex: none; width: 34px; height: 34px; border-radius: var(--r-sm); overflow: hidden; background: var(--surface-3); }
 	.sp-cov img { width: 100%; height: 100%; object-fit: cover; display: block; }
-	.sp-num { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; background: var(--surface-3); color: var(--text); font: 800 15px/1 var(--font-ui); font-variant-numeric: tabular-nums; }
+	.sp-num { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border-radius: calc(8px * var(--radius-scale, 1)); background: var(--surface-3); color: var(--text); font: 800 15px/1 var(--font-ui); font-variant-numeric: tabular-nums; }
 	.sp-t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 	.sp-n { color: var(--text); font: var(--t-footnote); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.sp-s { font: var(--t-caption); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.sp-right { display: flex; flex-direction: column; }
 	.sp-h { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 10px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--bg) 90%, transparent); -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px); }
 	.sp-ht { flex: 1; min-width: 0; font: var(--t-subhead); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.sp-a { min-height: 36px; padding: 0 10px; border: 0; border-radius: 999px; background: var(--surface-2); color: var(--text); font: var(--t-caption); font-weight: 600; cursor: pointer; }
+	.sp-a { min-height: 36px; padding: 0 10px; border: 0; border-radius: var(--r-pill); background: var(--surface-2); color: var(--text); font: var(--t-caption); font-weight: 600; cursor: pointer; }
 	.sp-a:hover { background: var(--surface-3); }
 	.sp-a:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	@media (pointer: coarse) { .sp-a { min-height: 44px; min-width: 44px; } }
 	.sp-list { margin: 0; padding: 4px 6px 8px; list-style: none; columns: 2 280px; column-gap: 12px; }
 	.sp-list li { break-inside: avoid; }
-	.sp-item { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 6px; border-radius: 8px; font: var(--t-footnote); cursor: pointer; }
+	.sp-item { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 6px; border-radius: calc(8px * var(--radius-scale, 1)); font: var(--t-footnote); cursor: pointer; }
 	.sp-item:hover { background: var(--surface-2); }
 	.sp-item .n { flex: none; width: 26px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 	.sp-item .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -472,17 +481,17 @@
 	.off .t, .off .cover { opacity: 0.45; }
 	.list > ul > li.off > .line .t { text-decoration: line-through; }
 	.tick { width: 18px; height: 18px; flex: none; accent-color: var(--accent-fill); }
-	.cover { width: 32px; height: 32px; flex: none; border-radius: 4px; overflow: hidden; background: var(--surface-3); }
+	.cover { width: 32px; height: 32px; flex: none; border-radius: calc(4px * var(--radius-scale, 1)); overflow: hidden; background: var(--surface-3); }
 	.cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 	.t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.y { flex: none; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-	.more { flex: none; min-height: 24px; padding: 0 8px; border: 0; border-radius: var(--r-pill); background: var(--surface-1); color: var(--text-muted); font: var(--t-caption); font-weight: 600; cursor: pointer; }
+	.more { flex: none; min-height: 24px; padding: 0 8px; border: 0; border-radius: var(--r-btn); background: var(--surface-1); color: var(--text-muted); font: var(--t-caption); font-weight: 600; cursor: pointer; }
 	.more[aria-expanded='true'] { background: var(--accent-soft); color: var(--accent-text); }
 	.eds { padding: 0 12px 8px 54px; }
 	.eds li { display: flex; gap: 10px; padding: 4px 0; color: var(--text-muted); font: var(--t-caption); }
-	.open { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+	.open { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--r-sm); background: none; color: inherit; cursor: pointer; }
 	.open:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-	.season { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: 6px; }
+	.season { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; border-radius: var(--r-sm); }
 	.eps { padding: 0 12px 8px; }
 	.eps li { display: flex; align-items: baseline; gap: 10px; padding: 5px 0; font: var(--t-footnote); }
 	.eps li + li { border-top: 1px solid var(--line); }
@@ -499,7 +508,7 @@
 	.eps .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.eps li.off .t { opacity: 0.55; text-decoration: none; }
 	.sub { color: var(--text-muted); font-weight: 400; }
-	.tag { flex: none; padding: 1px 6px; border-radius: var(--r-pill); background: var(--surface-3); color: var(--text-muted); font: var(--t-caption); white-space: nowrap; }
+	.tag { display: inline-flex; align-items: center; flex: none; background: var(--surface-3); color: var(--text-muted); white-space: nowrap; height: var(--tag-h); padding: var(--tag-pad); border-radius: var(--tag-r); font: var(--tag-font); }
 	@media (max-width: 420px) { .eps .y { font-size: 11px; } .eps .n { width: 28px; } }
 	@media (prefers-reduced-motion: reduce) { .chev { transition: none; } }
 	.rowtap { cursor: pointer; }

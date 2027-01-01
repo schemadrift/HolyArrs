@@ -11,7 +11,7 @@ RUN npm run build
 
 # Build stage: runs on the build machine and cross-compiles for the target,
 # so multi-arch builds (amd64, arm64, armv7) need no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG TARGETVARIANT
@@ -64,7 +64,8 @@ COPY --from=build /out/holyarrs /holyarrs
 COPY --from=build /out/rootfs/ /
 COPY --from=build --chown=1000:1000 /out/config /config
 COPY LICENSE /LICENSE
-# No GOMEMLIMIT here: the program aims at 384 MiB by itself, and on a small
+# No GOMEMLIMIT here: the program aims at an eighth of the memory it may use
+# (384 MiB to 1 GiB) by itself, and on a small
 # machine or a container limited to about 2.5 GiB or less it turns on its
 # low-memory mode and aims lower (a quarter of the memory, 192-384 MiB; see
 # docs/run/parts-safe-mode.md). SQLite's page caches and the driver's own heap

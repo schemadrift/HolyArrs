@@ -13,17 +13,22 @@ Only staff see subtitles. Changing settings needs the **Change settings** permis
 
 1. Open **Settings > Subtitles**.
 2. Under the default languages, add each language you want, such as English and Spanish.
-3. For each language, set **Hearing-impaired** and **Forced only** (see [Languages](#languages)).
-4. Click **Save**. You should see **Library > Missing subtitles** fill in. HolyArrs reads every file you have and asks no site.
-5. Click **Add a Subtitle site**, pick the site, fill in **Your account** if it asks, and save. You should see the result of a test search right away.
+3. For each language, set **Subtitle type**, **Search for it** and **Only foreign-language parts** (see [Languages](#languages)).
+4. To use other languages for shows, tick **Use other languages for shows** and set them under **Shows**. The first list is then for movies only. An empty list means no subtitles for shows.
+5. Click **Save**. You should see **Library > Missing subtitles** fill in. HolyArrs reads every file you have and asks no site.
+6. Click **Add a Subtitle site**, pick the site, fill in **Your account** if it asks, and save. You should see the result of a test search right away.
 
 Files brought in with **Import a library** are read the same way.
+
+## Turn search off for movies or shows
+
+In **Settings > Subtitles**, untick **Search subtitles for movies** or **Search subtitles for shows**, then click **Save**. HolyArrs stops looking for that whole kind, including titles you add later and titles with languages of their own. They also leave **Library > Missing subtitles**. Subtitle files you already have stay where they are, and your per-title languages come back when you tick the box again.
 
 ## See what is missing
 
 Open **Library > Missing subtitles**. Each row is a movie or episode that lacks a subtitle, with the reason (not looked for yet, not found yet, or nothing over the Pass mark yet) and the next try. A title removed from the Library is left out, even when its files stay on disk.
 
-- Filter by language, by movies or episodes, and by title. The page address keeps your filters, so you can bookmark a view.
+- Filter by language, by movies or episodes, and by title: type part of its name or its year and pick it from the list, or click × to show every title again. The page address keeps your filters, so you can bookmark a view.
 - **Search all** searches every row in the filtered list and shows progress.
 - **Search** on a row searches that one file.
 
@@ -53,9 +58,12 @@ Each subtitle shows its language, kind (normal, hearing-impaired or forced), sou
 |---|---|
 | **Hearing-impaired** | Normal (a hearing-impaired subtitle also counts), Hearing-impaired only (waits for one with sound descriptions), or Either. |
 | **Forced only** | Only the lines for foreign speech and signs. |
+| **Search for it** | Always (the default), Only without audio in this language, or Only with audio in this language. Judged file by file, so episodes of one show can differ. |
 | **Translate from** | Shows once a translator is set up. When no subtitle in this language is found, your translator makes one from this language. |
 
 Up to 10 languages. A language can appear twice only if one is full and the other forced only. With no languages set, HolyArrs looks for nothing.
+
+For **Search for it**, HolyArrs goes by the audio tracks it read from the file, never by the file name or the Version. If it could not read them, the language stays wanted. **Choose a subtitle** still lists every language, so you can save one by hand. Audio tracks rarely name a region, so Portuguese audio counts for Portuguese (Brazil) too. An import from Bazarr brings its **Search only when** choices with it.
 
 ### Where subtitles are saved
 
@@ -74,6 +82,8 @@ Movie (2020).fr.forced.ass
 - Every saved subtitle is UTF-8. A file in an older encoding is read in the one that suits its language, such as Windows-1250 or ISO-8859-2 for Polish, GBK or Big5 for Chinese, and Windows-1251 or KOI8-R for Russian. A language without its own old encodings is read as Windows-1252.
 
 Portuguese (Brazil) has its own files, `Movie (2020).pt-BR.srt`. Older `.pt` files stay where they are, so both can sit next to the video.
+
+Kurdish (Sorani) is a language of its own. OpenSubtitles.com keeps one Kurdish for all kinds, so to get Sorani subtitles from there, want **Kurdish**. A Sorani file counts for that too.
 
 ### Cleanup
 

@@ -27,15 +27,16 @@ import (
 // hookSwitches maps an Event kind to the switch a hook turns on for it,
 // per side. Health has no title and goes to both sides.
 var hookSwitches = map[string]map[string]string{
-	"download_sent":             {"sonarr": "onGrab", "radarr": "onGrab"},
-	domain.EventRenamed:         {"sonarr": "onRename", "radarr": "onRename"},
-	domain.EventTitleAdded:      {"sonarr": "onSeriesAdd", "radarr": "onMovieAdded"},
-	domain.EventTitleRemoved:    {"sonarr": "onSeriesDelete", "radarr": "onMovieDelete"},
-	domain.EventEpisodesRemoved: {"sonarr": "onEpisodeFileDelete"},
-	"file_replaced":             {"sonarr": "onEpisodeFileDeleteForUpgrade", "radarr": "onMovieFileDeleteForUpgrade"},
-	domain.EventHealthBroken:    {"sonarr": "onHealthIssue", "radarr": "onHealthIssue"},
-	domain.EventHealthRecovered: {"sonarr": "onHealthRestored", "radarr": "onHealthRestored"},
-	domain.EventNeedsDecision:   {"sonarr": "onManualInteractionRequired", "radarr": "onManualInteractionRequired"},
+	"download_sent":              {"sonarr": "onGrab", "radarr": "onGrab"},
+	domain.EventRenamed:          {"sonarr": "onRename", "radarr": "onRename"},
+	domain.EventTitleAdded:       {"sonarr": "onSeriesAdd", "radarr": "onMovieAdded"},
+	domain.EventTitleRemoved:     {"sonarr": "onSeriesDelete", "radarr": "onMovieDelete"},
+	domain.EventEpisodesRemoved:  {"sonarr": "onEpisodeFileDelete"},
+	domain.EventMovieFileRemoved: {"radarr": "onMovieFileDelete"},
+	"file_replaced":              {"sonarr": "onEpisodeFileDeleteForUpgrade", "radarr": "onMovieFileDeleteForUpgrade"},
+	domain.EventHealthBroken:     {"sonarr": "onHealthIssue", "radarr": "onHealthIssue"},
+	domain.EventHealthRecovered:  {"sonarr": "onHealthRestored", "radarr": "onHealthRestored"},
+	domain.EventNeedsDecision:    {"sonarr": "onManualInteractionRequired", "radarr": "onManualInteractionRequired"},
 }
 
 // hookSwitchOn reads one of a hook's event switches from the record as
@@ -200,13 +201,13 @@ func (s *hookSender) otherBody(ctx context.Context, e domain.Event, t mediafiles
 		ev["downloadClient"], _ = e.Data["downloader"].(string)
 		ev["downloadClientType"], ev["downloadId"] = "", ""
 		if e.DownloadID != nil {
-			if ext, kind, err := downloads.DownloadClient(ctx, db, *e.DownloadID); err == nil {
-				ev["downloadId"], ev["downloadClientType"] = ext, kind
+			if o, err := downloads.OriginOf(ctx, db, *e.DownloadID); err == nil {
+				ev["downloadId"], ev["downloadClientType"] = arrDownloadID(o.ExternalID), clientTypeOf(o.Adapter)
 			}
 		}
-		ev["customFormatInfo"] = map[string]any{"customFormats": []any{}, "customFormatScore": 0}
+		ev["customFormatInfo"] = noFormats()
 		if side == "radarr" {
-			ev["remoteMovie"] = map[string]any{"tmdbId": sourceID(t.SourceIDs, "tmdb"), "imdbId": t.SourceIDs["imdb"], "title": t.Name, "year": derefInt(t.Year)}
+			ev["remoteMovie"] = remoteMovieOf(t)
 		} else {
 			eps, err := episodes(slots)
 			if err != nil || len(eps) == 0 {
@@ -252,6 +253,15 @@ func (s *hookSender) otherBody(ctx context.Context, e domain.Event, t mediafiles
 		}
 		ev["episodes"] = eps
 		ev["episodeFile"] = map[string]any{"id": 0, "relativePath": "", "path": folder, "quality": "Unknown", "qualityVersion": 1, "size": 0}
+		if f, ok := deletedFileOf(ctx, db, e, fileOf); ok {
+			ev["episodeFile"] = f
+		}
+	case domain.EventMovieFileRemoved:
+		f, ok := deletedFileOf(ctx, db, e, fileOf)
+		if !ok {
+			return nil, nil
+		}
+		ev["eventType"], ev["deleteReason"], ev["movieFile"] = "MovieFileDelete", "manual", f
 	case "file_replaced":
 		ev["deleteReason"] = "upgrade"
 		f := map[string]any{"id": int64Of(e.Data["old_file_id"]), "relativePath": "", "path": "", "quality": "Unknown", "qualityVersion": 1, "size": 0}
@@ -279,7 +289,7 @@ func (s *hookSender) otherBody(ctx context.Context, e domain.Event, t mediafiles
 		ev["downloadStatus"] = "warning"
 		ev["downloadStatusMessages"] = []map[string]any{{"title": t.Name, "messages": []string{reason}}}
 		ev["downloadClient"], ev["downloadClientType"], ev["downloadId"] = "", "", ""
-		ev["customFormatInfo"] = map[string]any{"customFormats": []any{}, "customFormatScore": 0}
+		ev["customFormatInfo"] = noFormats()
 		if side == "sonarr" {
 			eps, err := episodes(slots)
 			if err != nil {
@@ -352,4 +362,26 @@ func derefInt(p *int) int {
 		return 0
 	}
 	return *p
+}
+
+// deletedFileOf is the file a one-file delete took, as the old apps send
+// it: where it was, and where it went (recycleBinPath, our holding folder).
+// Paths are read from the file's own Version, which may not be the main one.
+func deletedFileOf(ctx context.Context, db *sql.DB, e domain.Event, fileOf func(int64) (map[string]any, bool)) (map[string]any, bool) {
+	id := int64Of(e.Data["file_id"])
+	f, ok := fileOf(id)
+	if !ok {
+		return nil, false
+	}
+	folder, root, err := mediafiles.FolderOfFile(ctx, db, id)
+	if err != nil {
+		return f, true
+	}
+	if rel, _ := e.Data["path"].(string); rel != "" {
+		f["relativePath"], f["path"] = strings.TrimPrefix(rel, folder+"/"), path.Join(root, rel)
+	}
+	if held, _ := e.Data["held_path"].(string); held != "" {
+		f["recycleBinPath"] = path.Join(root, held)
+	}
+	return f, true
 }

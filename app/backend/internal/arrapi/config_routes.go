@@ -1,12 +1,14 @@
 package arrapi
 
 import (
-	"database/sql"
+	"context"
 	"net/http"
 	"slices"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/parts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
 )
 
 // configRoutes adds the settings routes both sides answer (see config.go).
@@ -24,6 +26,8 @@ func (h *handler) configRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /config/mediamanagement/{id}", h.getMedia)
 	mux.HandleFunc("PUT /config/mediamanagement", h.putMedia)
 	mux.HandleFunc("PUT /config/mediamanagement/{id}", h.putMedia)
+	mux.HandleFunc("GET /config/downloadclient", h.getDownloadConfig)
+	mux.HandleFunc("GET /config/downloadclient/{id}", h.getDownloadConfig)
 	mux.HandleFunc("GET /config/naming", h.getNaming)
 	mux.HandleFunc("GET /config/naming/{id}", h.getNaming)
 	mux.HandleFunc("PUT /config/naming", h.putNaming)
@@ -47,6 +51,22 @@ func (h *handler) delayRules(w http.ResponseWriter, r *http.Request) ([]obj, boo
 		l = append([]obj{defaultDelay()}, l...)
 	}
 	return l, true
+}
+
+// saveDelay stores the delay rules. A default rule that no app sent
+// (sentDefault) is only listed, never stored: once stored it would count as
+// sent and change the preferred protocol of the Pick rules.
+func (h *handler) saveDelay(w http.ResponseWriter, r *http.Request, l []obj, sentDefault bool) bool {
+	isDefault := func(o obj) bool { return sameID(o, 1) }
+	var was []obj
+	if _, err := readConfig(r.Context(), h.Store, h.side, "delay", &was); err != nil {
+		internalError(w, err)
+		return false
+	}
+	if !sentDefault && !slices.ContainsFunc(was, isDefault) {
+		l = slices.DeleteFunc(l, isDefault)
+	}
+	return h.saveAndFold(w, r, "delay", l)
 }
 
 func (h *handler) listDelay(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +102,7 @@ func (h *handler) addDelay(w http.ResponseWriter, r *http.Request) {
 		next = max(next, int64(num(o["id"])))
 	}
 	in["id"] = next + 1
-	if !h.saveAndFold(w, r, "delay", append(l, in)) {
+	if !h.saveDelay(w, r, append(l, in), false) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, in)
@@ -108,7 +128,7 @@ func (h *handler) putDelay(w http.ResponseWriter, r *http.Request) {
 	}
 	in["id"] = id
 	l[i] = in
-	if h.saveAndFold(w, r, "delay", l) {
+	if h.saveDelay(w, r, l, id == 1) {
 		writeJSON(w, http.StatusAccepted, in)
 	}
 }
@@ -131,7 +151,7 @@ func (h *handler) deleteDelay(w http.ResponseWriter, r *http.Request) {
 		notFound(w)
 		return
 	}
-	if h.saveAndFold(w, r, "delay", slices.Delete(l, i, i+1)) {
+	if h.saveDelay(w, r, slices.Delete(l, i, i+1), false) {
 		writeJSON(w, http.StatusOK, obj{})
 	}
 }
@@ -139,11 +159,21 @@ func (h *handler) deleteDelay(w http.ResponseWriter, r *http.Request) {
 // The size table: one row per quality of the side, MB a minute.
 
 func (h *handler) sizeRows(w http.ResponseWriter, r *http.Request) ([]obj, bool) {
-	var l []obj
-	found, err := readConfig(r.Context(), h.Store, h.side, "sizes", &l)
+	l, err := h.currentSizes(r.Context())
 	if err != nil {
 		internalError(w, err)
 		return nil, false
+	}
+	return l, true
+}
+
+// currentSizes is the size table as stored, or the untouched one (every row
+// 0 and open) when this side was never sent one.
+func (h *handler) currentSizes(ctx context.Context) ([]obj, error) {
+	var l []obj
+	found, err := readConfig(ctx, h.Store, h.side, "sizes", &l)
+	if err != nil {
+		return nil, err
 	}
 	if !found {
 		for i, q := range sideQualities[h.side] {
@@ -151,7 +181,7 @@ func (h *handler) sizeRows(w http.ResponseWriter, r *http.Request) ([]obj, bool)
 				"minSize": 0, "maxSize": nil, "preferredSize": nil})
 		}
 	}
-	return l, true
+	return l, nil
 }
 
 func (h *handler) listSizes(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +278,27 @@ func (h *handler) getMedia(w http.ResponseWriter, r *http.Request) {
 	if _, err := readConfig(r.Context(), h.Store, h.side, "media", &m); err != nil {
 		internalError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, m)
+}
+
+// getDownloadConfig answers the download handling settings, which HolyArrs
+// has under other names. A finished download is imported unless hands-off
+// mode is on. A failed one is replaced unless automatic downloads or the
+// Sources part are off, also when a person picked it. Read only. The old
+// apps keep these settings under id 1.
+func (h *handler) getDownloadConfig(w http.ResponseWriter, r *http.Request) {
+	if v := r.PathValue("id"); v != "" && v != "1" {
+		notFound(w)
+		return
+	}
+	db := h.Store.Read()
+	again := sources.Setting(r.Context(), db, sources.SettingAutoDownloads) != "false" &&
+		(h.Search == nil || h.Search.SourcesOn == nil || h.Search.SourcesOn())
+	m := obj{"id": 1, "downloadClientWorkingFolders": "_UNPACK_|_FAILED_", "enableCompletedDownloadHandling": !parts.HandsOff(r.Context(), db),
+		"autoRedownloadFailed": again, "autoRedownloadFailedFromInteractiveSearch": again}
+	if h.side == "radarr" {
+		m["checkForFinishedDownloadInterval"] = 1 // minutes; only Radarr has it
 	}
 	writeJSON(w, http.StatusOK, m)
 }
@@ -351,9 +402,7 @@ func (h *handler) putNaming(w http.ResponseWriter, r *http.Request) {
 	if s, ok := in["multiEpisodeStyle"].(float64); ok && h.side == "sonarr" && s >= 0 && int(s) < len(multiOurs) && multiOurs[int(s)] != "" {
 		n.MultiEpisodeStyle = multiOurs[int(s)]
 	}
-	if err := mediafiles.PutNamingSettings(ctx, h.Store, n, actor(r), func(tx *sql.Tx) error {
-		return library.RepointMissingFolders(ctx, tx, n)
-	}); err != nil {
+	if err := library.SaveNamingAndRepoint(ctx, h.Store, n, actor(r)); err != nil {
 		internalError(w, err)
 		return
 	}

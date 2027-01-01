@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,83 +24,6 @@ import (
 
 // ByHandMax caps how many files one by-hand scan returns.
 const ByHandMax = 2000
-
-// ByHandGuess is the match the server guesses for a by-hand file.
-type ByHandGuess struct {
-	TitleID    int64   `json:"title_id,omitempty"`
-	TitleName  string  `json:"title_name,omitempty"`
-	TitleKind  string  `json:"title_kind,omitempty"`
-	Year       int     `json:"year,omitempty"`
-	VersionID  int64   `json:"version_id,omitempty"`
-	Season     *int    `json:"season,omitempty"`
-	Episode    *int    `json:"episode,omitempty"`
-	SlotID     int64   `json:"slot_id,omitempty"`
-	HasFile    bool    `json:"has_file,omitempty"`
-	Confidence float64 `json:"confidence"`
-	Detail     string  `json:"detail,omitempty"`
-
-	// Music: the album and track the file is, or Reason (a Music* word) when there is none.
-	AlbumID   int64  `json:"album_id,omitempty"`
-	AlbumName string `json:"album_name,omitempty"`
-	AlbumYear int    `json:"album_year,omitempty"`
-	Disc      int    `json:"disc,omitempty"`
-	Track     int    `json:"track,omitempty"`
-	TrackName string `json:"track_name,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-}
-
-// ByHandFile is one file found by a by-hand scan.
-type ByHandFile struct {
-	Path      string      `json:"path"`
-	Name      string      `json:"name"`
-	Size      int64       `json:"size"`
-	Kind      string      `json:"kind"`
-	Quality   string      `json:"quality,omitempty"`
-	Guess     ByHandGuess `json:"guess"`
-	Note      string      `json:"note,omitempty"`
-	InLibrary bool        `json:"in_library,omitempty"`
-	// The play length read from the file's headers, once asked for.
-	lengthMS   int
-	lengthRead bool
-}
-
-// ByHandScan is the result of scanning a path by hand.
-type ByHandScan struct {
-	Path  string       `json:"path"`
-	Files []ByHandFile `json:"files"`
-	More  bool         `json:"more"`
-}
-
-// ByHandItem is one file the user chose to import by hand.
-type ByHandItem struct {
-	Path      string `json:"path"`
-	SlotID    int64  `json:"slot_id"`
-	TitleID   int64  `json:"title_id"`
-	VersionID int64  `json:"version_id"`
-	Season    *int   `json:"season"`
-	Episode   *int   `json:"episode"`
-	Mode      string `json:"mode"`
-	// Replace puts the file in place of the one the Slot has; the old file
-	// goes to the holding folder (Recently deleted).
-	Replace bool `json:"replace"`
-
-	// fromDownload is the download Review imports from: its file is read
-	// where the download is, and the import is linked to it.
-	fromDownload int64
-}
-
-// ByHandResult is the outcome of importing one by-hand item.
-type ByHandResult struct {
-	Path     string `json:"path"`
-	Outcome  string `json:"outcome"`
-	PlacedBy string `json:"placed_by,omitempty"`
-	FellBack bool   `json:"fell_back,omitempty"`
-	Target   string `json:"target,omitempty"`
-	TitleID  int64  `json:"title_id,omitempty"`
-	SlotID   int64  `json:"slot_id,omitempty"`
-	FileID   int64  `json:"file_id,omitempty"`
-	Error    string `json:"error,omitempty"`
-}
 
 // ErrByHandPath is returned when a by-hand path is not usable.
 var ErrByHandPath = errors.New("give the full path of a folder or file the server can read")
@@ -153,9 +77,9 @@ func libraryFile(ctx context.Context, db *sql.DB, folders []mediafiles.LibraryFo
 		var n int
 		// A found note whose episodes are all still empty does not count: the import links it.
 		if db.QueryRowContext(ctx, `SELECT count(*) FROM files f JOIN versions v ON v.id = f.version_id
-			WHERE v.library_folder_id = ? AND f.relative_path = ? AND f.state = 'present' AND f.slot_ids != '[]'
+			WHERE v.library_folder_id = ? AND lower(f.relative_path) = lower(?) AND f.relative_path = ? AND f.state IN ('present', 'missing') AND f.state = 'present' AND f.slot_ids != '[]'
 			AND NOT (f.origin = 'found' AND NOT EXISTS (SELECT 1 FROM json_each(f.slot_ids) j JOIN slots s ON s.id = j.value WHERE s.file_id IS NOT NULL))`,
-			lf.ID, filepath.ToSlash(rel)).Scan(&n) == nil && n > 0 {
+			lf.ID, filepath.ToSlash(rel), filepath.ToSlash(rel)).Scan(&n) == nil && n > 0 {
 			return true
 		}
 	}
@@ -167,17 +91,20 @@ type byHandTitle struct {
 	main  int64
 	slots map[int64]mediafiles.Slot
 	refs  []mediafiles.EpisodeRef
-	movie int64
+	movie mediafiles.Item
+	names []string              // the title's and its episodes'
+	near  map[string][]partFile // by folder, see noteSplit
 }
 
 func (im *Importer) byHandTitle(ctx context.Context, db *sql.DB, cache map[int64]*byHandTitle, id int64) (*byHandTitle, error) {
 	if bt := cache[id]; bt != nil {
 		return bt, nil
 	}
-	bt := &byHandTitle{slots: map[int64]mediafiles.Slot{}}
+	bt := &byHandTitle{slots: map[int64]mediafiles.Slot{}, near: nearOf(cache)}
 	if err := database.Get(ctx, db, "titles", id, &bt.t); err != nil {
 		return nil, err
 	}
+	bt.names = titleNames(bt.t)
 	_ = db.QueryRowContext(ctx, "SELECT id FROM versions WHERE title_id = ? ORDER BY is_main DESC, id LIMIT 1", id).Scan(&bt.main)
 	items, err := database.Select[mediafiles.Item](ctx, db, "items", "title_id = ? AND kind IN ('movie', 'episode') AND dropped_at IS NULL", id)
 	if err != nil {
@@ -185,10 +112,12 @@ func (im *Importer) byHandTitle(ctx context.Context, db *sql.DB, cache map[int64
 	}
 	for _, it := range items {
 		if it.Kind == "movie" {
-			bt.movie = it.ID
+			bt.movie = it
 			continue
 		}
-		bt.refs = append(bt.refs, episodeRef(it))
+		if bt.refs = append(bt.refs, mediafiles.RefOf(it)); it.Name != nil {
+			bt.names = append(bt.names, *it.Name)
+		}
 	}
 	slots, err := database.Select[mediafiles.Slot](ctx, db, "slots", "version_id = ?", bt.main)
 	if err != nil {
@@ -201,30 +130,15 @@ func (im *Importer) byHandTitle(ctx context.Context, db *sql.DB, cache map[int64
 	return bt, nil
 }
 
-func episodeRef(it mediafiles.Item) mediafiles.EpisodeRef {
-	r := mediafiles.EpisodeRef{ItemID: it.ID}
-	if it.Numbers.Season != nil {
-		r.Season = *it.Numbers.Season
-	}
-	if it.Numbers.Episode != nil {
-		r.Episode = *it.Numbers.Episode
-	}
-	if it.Numbers.Absolute != nil {
-		r.Absolute = *it.Numbers.Absolute
-	}
-	if it.Numbers.AltSeason != nil && it.Numbers.AltEpisode != nil {
-		r.AltSeason, r.AltEpisode = *it.Numbers.AltSeason, *it.Numbers.AltEpisode
-	}
-	if it.AirDay != nil {
-		r.AirDay = *it.AirDay
-	}
-	return r
-}
-
 // ScanByHand lists the importable files under root.
 func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, error) {
+	return im.scanByHand(ctx, root, nil)
+}
+
+func (im *Importer) scanByHand(ctx context.Context, root string, skip func(p string, fi os.FileInfo) bool) (ByHandScan, error) {
 	out := ByHandScan{Path: root, Files: []ByHandFile{}}
 	db := im.Store.Read()
+	out.DeleteAtOnce = DeletesAtOnce(ctx, db)
 	folders, err := database.Select[mediafiles.LibraryFolder](ctx, db, "library_folders", "1 = 1")
 	if err != nil {
 		return out, err
@@ -249,7 +163,8 @@ func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, er
 		}
 		refs = append(refs, mediafiles.TitleRef{ID: t.ID, Name: t.Name, Aliases: OtherNames(t), Year: year, Kind: t.Kind})
 	}
-	cache := map[int64]*byHandTitle{}
+	mediafiles.AddSeasonNames(ctx, db, refs)
+	cache, stops := map[int64]*byHandTitle{}, showFolderStops(places)
 	music, err := newMusicLibrary(ctx, db)
 	if err != nil {
 		return out, err
@@ -275,7 +190,7 @@ func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, er
 		if d.IsDir() || IsAppleDouble(d.Name()) || d.Type()&fs.ModeSymlink != 0 && !isLink {
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(p))
+		ext := candidateExt(p)
 		kind := ""
 		switch {
 		case videoExt[ext]:
@@ -296,6 +211,9 @@ func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, er
 		if err != nil {
 			return nil
 		}
+		if skip != nil && skip(p, fi) {
+			return nil
+		}
 		f := ByHandFile{Path: p, Name: filepath.Base(p), Size: fi.Size(), Kind: kind}
 		if rel, err := filepath.Rel(root, p); err == nil && rel != "." {
 			f.Name = filepath.ToSlash(rel)
@@ -308,7 +226,7 @@ func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, er
 			out.Files = append(out.Files, f)
 			return nil
 		}
-		if err := im.guessByHand(ctx, db, cache, refs, &f); err != nil {
+		if err := im.guessByHand(ctx, db, cache, refs, stops, &f); err != nil {
 			return err
 		}
 		out.Files = append(out.Files, f)
@@ -317,37 +235,33 @@ func (im *Importer) ScanByHand(ctx context.Context, root string) (ByHandScan, er
 	return out, err
 }
 
-func (im *Importer) guessByHand(ctx context.Context, db *sql.DB, cache map[int64]*byHandTitle, refs []mediafiles.TitleRef, f *ByHandFile) error {
+func (im *Importer) guessByHand(ctx context.Context, db *sql.DB, cache map[int64]*byHandTitle, refs []mediafiles.TitleRef, stops []string, f *ByHandFile) error {
 	p := releasename.Parse(filepath.Base(f.Path), releasename.Hints{Size: f.Size})
 	if p.Title.Value == "" {
 		p = releasename.Parse(filepath.Base(filepath.Dir(f.Path)), releasename.Hints{Size: f.Size})
 	}
 	f.Quality = mediafiles.StepFor(p)
-	if isSample(f.Path, p) {
+	m, named := matchByHand(f, p, refs, stops)
+	f.Guess.Detail = m.Detail
+	bt, err := &byHandTitle{}, error(nil)
+	if m.Title != nil {
+		if bt, err = im.byHandTitle(ctx, db, cache, m.Title.ID); err != nil {
+			return err
+		}
+	}
+	if isSample(f.Path, p, bt.names...) {
 		f.Note = "a sample, not the full video"
 	}
 	if f.InLibrary {
 		f.Note = "already a file in the Library"
 	}
-	m := mediafiles.MatchTitle(p, refs)
-	if m.Title == nil {
-		if fp := releasename.Parse(filepath.Base(filepath.Dir(f.Path)), releasename.Hints{Size: f.Size}); fp.Title.Value != "" {
-			if fm := mediafiles.MatchTitle(fp, refs); fm.Title != nil {
-				m = fm
-			}
-		}
-	}
-	f.Guess.Detail = m.Detail
 	if m.Title == nil {
 		return nil
 	}
-	bt, err := im.byHandTitle(ctx, db, cache, m.Title.ID)
-	if err != nil {
-		return err
-	}
 	f.Guess.TitleID, f.Guess.TitleName, f.Guess.TitleKind, f.Guess.Year = bt.t.ID, bt.t.Name, bt.t.Kind, m.Title.Year
 	f.Guess.VersionID, f.Guess.Confidence = bt.main, confidence(m.Conf)
-	item := bt.movie
+	noteSplit(f, bt)
+	item := bt.movie.ID
 	if bt.t.Kind == "show" {
 		item = 0
 		if mediafiles.SeasonsDiffer(ctx, db, bt.t.ID) != 0 {
@@ -359,8 +273,11 @@ func (im *Importer) guessByHand(ctx context.Context, db *sql.DB, cache map[int64
 		if bt.t.EpisodeOrder != nil && *bt.t.EpisodeOrder != "" {
 			order = *bt.t.EpisodeOrder
 		}
-		sp := releasename.Parse(filepath.Base(f.Path), releasename.Hints{Size: f.Size, Show: true})
-		found, why := mediafiles.MatchEpisodes(sp, order, bt.refs)
+		sp := mediafiles.ParseForShow(filepath.Base(f.Path), releasename.Hints{Size: f.Size}, *m.Title, nil, order, bt.refs, mediafiles.NumberingUnsure)
+		if named > 0 && (sp.Show == nil || !slices.Equal(sp.Show.Seasons, []int{named})) {
+			return nil // a running number, or one that says another season
+		}
+		found, _, why := mediafiles.MatchRun(sp, order, bt.refs)
 		if len(found) == 0 {
 			f.Guess.Detail = why
 			return nil
@@ -376,6 +293,7 @@ func (im *Importer) guessByHand(ctx context.Context, db *sql.DB, cache map[int64
 
 // ImportByHand imports the chosen items and returns one result each.
 func (im *Importer) ImportByHand(ctx context.Context, items []ByHandItem, by domain.Actor) ([]ByHandResult, error) {
+	defer byHandStarts()()
 	unlock := im.Store.LockFiles()
 	defer unlock()
 	db := im.Store.Read()
@@ -404,6 +322,7 @@ func (im *Importer) ImportByHand(ctx context.Context, items []ByHandItem, by dom
 		}
 		out = append(out, r)
 	}
+	im.clearByHand(ctx, out)
 	return out, nil
 }
 
@@ -461,7 +380,7 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 	if isLink {
 		size = linkInfo.Size()
 	}
-	ext := strings.ToLower(filepath.Ext(src))
+	ext := candidateExt(src)
 	if !videoExt[ext] && !audioExt[ext] {
 		return refuse("only video and music files are imported by hand")
 	}
@@ -504,6 +423,8 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		return refuse("the title was removed")
 	case lf.LookOnly:
 		return refuse(mediafiles.ErrLookOnly.Error())
+	case FolderThere(ctx, db, lf) != nil: // a share not mounted (#1848)
+		return refuse(FolderThere(ctx, db, lf).Error())
 	case item.Kind != "movie" && item.Kind != "episode" && item.Kind != "track":
 		return refuse("this is not a movie, an episode or a track")
 	case item.Kind == "track" && !audioExt[ext]:
@@ -534,6 +455,16 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 	}
 	p := releasename.Parse(filepath.Base(src), releasename.Hints{Size: size, Show: item.Kind == "episode"})
 	folder := safeName(ver.FolderName)
+	// A file from a grabbed download keeps what the grab's release name
+	// says, as the automatic import does (#1841): the placed name and the
+	// recorded name are read the same way, so Pick Rules judge the name the
+	// file carries.
+	relName, oneVideo := "", false
+	if item.Kind != "track" {
+		names := append(titleNames(ti), mediafiles.RefOf(item).Name)
+		relName, oneVideo = im.grabFor(ctx, db, src, it.fromDownload, sl.ID, names...)
+	}
+	release := releaseStem(src)
 	var target string
 	switch item.Kind {
 	case "track":
@@ -542,20 +473,23 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		}
 	case "movie":
 		folder = movieFolder(ns, ver, lf, ti.Name, year)
-		t := Target{TitleName: ti.Name, Year: year, IDs: ti.SourceIDs, Naming: &ns, Edition: ver.Edition}
+		t := Target{TitleName: ti.Name, Year: year, IDs: ti.SourceIDs, Naming: &ns, Edition: ver.Edition, ReleaseName: relName, OriginalLanguage: ti.Original(), oneVideo: oneVideo}
 		target = filepath.Join(lf.Path, folder, t.fileName(p, src))
+		release, p = t.movieName(src, p)
 	default:
 		folder = showFolder(ns, ver.FolderName, ti.Name, year, ti.SourceIDs)
-		t := ShowTarget{LibraryPath: lf.Path, FolderName: folder, Show: mediafiles.TitleRef{ID: ti.ID, Name: ti.Name, Year: year, Kind: "show"}, IDs: ti.SourceIDs, Order: mediafiles.OrderAired, Naming: &ns,
-			ByOrder: ti.EpisodeGroupID != nil && *ti.EpisodeGroupID != ""}
+		showNaming := ns.ForShow(ti)
+		t := ShowTarget{LibraryPath: lf.Path, FolderName: folder, Show: mediafiles.TitleRef{ID: ti.ID, Name: ti.Name, Year: year, Kind: "show"}, IDs: ti.SourceIDs, Order: mediafiles.OrderAired, Naming: &showNaming,
+			ByOrder: ti.EpisodeGroupID != nil && *ti.EpisodeGroupID != "", ReleaseName: relName, OriginalLanguage: ti.Original(), oneVideo: oneVideo}
 		if ti.EpisodeOrder != nil && *ti.EpisodeOrder != "" {
 			t.Order = *ti.EpisodeOrder
 		}
-		e := Episode{Ref: episodeRef(item), SlotID: sl.ID}
+		e := Episode{Ref: mediafiles.RefOf(item), SlotID: sl.ID}
 		if item.Name != nil {
 			e.Name = *item.Name
 		}
 		target = filepath.Join(lf.Path, filepath.FromSlash(t.episodePath(p, src, []Episode{e})))
+		release, p = t.episodeName(src, p)
 	}
 	if !under(lf.Path, target) || !insideReal(lf.Path, target) {
 		return refuse("the new path would leave the Library folder")
@@ -581,6 +515,7 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		if held != "" {
 			if err := moveFile(held, filepath.Join(lf.Path, filepath.FromSlash(oldRel))); err != nil {
 				log.Printf("importer: putting the current file back from %s: %v", held, err)
+				im.recordStuckHolds(ctx, lf.Path, ti.ID, sl.ID, []stuckHold{{old.ID, oldRel, held, err}}, by)
 			}
 		}
 	}
@@ -598,7 +533,7 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		// there already, the same file or the same bytes, stays.
 		_, terr := os.Lstat(target)
 		started = time.Now()
-		res := place(mediafiles.PlanStep{SourceFile: src, TargetPath: target, Method: "hardlink"}, ops, time.Time{})
+		res := im.placeByHand(ctx, lf, held, mediafiles.PlanStep{SourceFile: src, TargetPath: target, Method: "hardlink"}, ops)
 		if res.Outcome != "placed" {
 			putBack()
 			r.Outcome, r.Error = res.Outcome, res.Error
@@ -607,7 +542,7 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		created = errors.Is(terr, os.ErrNotExist)
 		placedBy, fellBack = res.PlacedBy, res.FellBack
 		if item.Kind != "track" {
-			im.placeSideFiles(ctx, "", []mediafiles.PlanStep{{SourceFile: src, TargetPath: target}}, []mediafiles.PlaceResult{res}, item.Kind == "episode")
+			im.placeSideFiles(ctx, "", []mediafiles.PlanStep{{SourceFile: src, TargetPath: target}}, []mediafiles.PlaceResult{res}, item.Kind == "episode", nil)
 		}
 		// The source goes only when this import made the target: a target
 		// that was already there may be the very same directory entry
@@ -621,7 +556,7 @@ func (im *Importer) importOneByHand(ctx context.Context, db *sql.DB, ns mediafil
 		}
 	}
 	r.Outcome, r.PlacedBy, r.FellBack = "placed", placedBy, fellBack
-	rec := byHandRecord{old: old, held: held, download: it.fromDownload}
+	rec := byHandRecord{old: old, held: held, download: it.fromDownload, release: release}
 	if err := im.recordByHand(ctx, &r, src, target, lf, ver, item, ti, sl, p, rec, by); err != nil {
 		// The source is still there, so the new file this import made can
 		// go before the old one returns to its place.
@@ -649,6 +584,7 @@ type byHandRecord struct {
 	old      *mediafiles.File
 	held     string
 	download int64
+	release  string // the name the file is recorded and judged by
 }
 
 func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, target string, lf mediafiles.LibraryFolder, ver mediafiles.Version, item mediafiles.Item,
@@ -661,12 +597,15 @@ func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, targ
 	if fi, err := os.Stat(target); err == nil {
 		size = fi.Size()
 	}
-	facts := InspectFacts(target)
+	facts := InspectFacts(target, ti.Original())
 	info := byHandInfo(ctx, im.Store.Read(), p, rec.download)
 	for k, v := range facts {
 		info[k] = v
 	}
-	release := strings.TrimSuffix(filepath.Base(src), filepath.Ext(src))
+	release := rec.release
+	if release == "" {
+		release = releaseStem(src)
+	}
 	if item.Kind == "track" {
 		// A track's file name carries no format, so add it the way adopted music does.
 		ext := strings.ToLower(filepath.Ext(src))
@@ -675,11 +614,24 @@ func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, targ
 			word = info.AudioWord()
 		}
 		release += " [" + word + "]"
+	} else if r, _ := facts["resolution"].(string); r == "" || r == strconv.Itoa(p.Resolution.Value)+"p" {
+		// A file of another size than its name claims is judged by what it is.
+		mediafiles.RecordReleaseQuality(info, release, p)
+	}
+	f := &mediafiles.File{SlotIDs: []int64{sl.ID}, VersionID: ver.ID, RelativePath: filepath.ToSlash(rel), Size: size, AddedAt: time.Now().UTC(),
+		Quality:   mediafiles.Quality{Resolution: p.Resolution.Value, Source: p.Source.Value, Codec: p.Codec.Value, HDR: p.HDR.Value},
+		Languages: InspectedLanguages(facts), MediaInfo: info, ReleaseName: &release, Origin: "imported", PlacedBy: r.PlacedBy,
+		FellBack: r.FellBack, Role: "main", State: "present"}
+	if g := p.Group.Value; g != "" && item.Kind != "track" {
+		f.Group = &g
+	}
+	if item.Kind == "track" {
+		f.Quality, f.Languages = mediafiles.Quality{Source: strings.TrimPrefix(strings.ToLower(filepath.Ext(src)), ".")}, []string{}
 	}
 	var pr mediafiles.PickRules
 	ge := false
 	if database.Get(ctx, im.Store.Read(), "pick_rules", ver.PickRulesID, &pr) == nil {
-		ge = mediafiles.ReachesGoodEnoughFor(release, ti, pr.Body)
+		ge, _ = mediafiles.PlacedFile(*f, release, ver, ti, pr.Body)
 	}
 	state, why := mediafiles.SlotInLibrary, "imported by hand"
 	if !ge && mediafiles.SlotKept(sl, item.KeepUpToDate, ver.KeepUpToDate) {
@@ -692,6 +644,7 @@ func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, targ
 	}
 	heldRel := ""
 	if rec.old != nil {
+		step.ReplacesFileID = &rec.old.ID
 		heldRel = rec.old.RelativePath + "#replaced-" + strconv.FormatInt(rec.old.ID, 10)
 		if rec.held != "" {
 			if hr, err := filepath.Rel(lf.Path, rec.held); err == nil {
@@ -716,16 +669,6 @@ func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, targ
 				now, rec.old.ID); err != nil {
 				return err
 			}
-		}
-		f := &mediafiles.File{SlotIDs: []int64{sl.ID}, VersionID: ver.ID, RelativePath: filepath.ToSlash(rel), Size: size, AddedAt: time.Now().UTC(),
-			Quality:   mediafiles.Quality{Resolution: p.Resolution.Value, Source: p.Source.Value, Codec: p.Codec.Value, HDR: p.HDR.Value},
-			Languages: InspectedLanguages(facts), MediaInfo: info, ReleaseName: &release, Origin: "imported", PlacedBy: r.PlacedBy,
-			FellBack: r.FellBack, Role: "main", State: "present"}
-		if g := p.Group.Value; g != "" && item.Kind != "track" {
-			f.Group = &g
-		}
-		if item.Kind == "track" {
-			f.Quality, f.Languages = mediafiles.Quality{Source: strings.TrimPrefix(strings.ToLower(filepath.Ext(src)), ".")}, []string{}
 		}
 		// A library scan may have noted this file as found, with or without its episodes; that note gives way.
 		srcRel := f.RelativePath
@@ -777,24 +720,67 @@ func (im *Importer) recordByHand(ctx context.Context, r *ByHandResult, src, targ
 	}
 	if rec.old != nil {
 		path := filepath.Base(rec.old.RelativePath)
-		replaced := &domain.Event{Actor: by, Kind: "file_replaced", TitleID: &titleID, SlotID: &slotID,
-			Summary:  "Replaced " + path + " by hand",
+		replaced := &domain.Event{Actor: by, Kind: "file_replaced", TitleID: &titleID, SlotID: &slotID, Summary: "Replaced " + path + " by hand",
 			Data:     map[string]any{"old_file_id": rec.old.ID, "new_file_id": r.FileID, "moved_to": rec.held, "by_hand": true, "from": rec.old.RelativePath},
 			GroupKey: "slot:" + strconv.FormatInt(slotID, 10)}
+		oldInfo := statHeldOrRel(lf.Path, rec.held, rec.old.RelativePath)
+		oldSize := rec.old.Size
+		if oldInfo != nil {
+			oldSize = oldInfo.Size()
+		}
+		dropReplaced(ctx, im.Store, rec.old.ID, replaced.Data, by)
 		if im.Store.AddEvent(ctx, replaced) == nil {
 			im.publish("event", replaced)
 		}
-		if im.OnReplaced != nil {
-			im.OnReplaced(ctx, lf.Path, rec.old.RelativePath)
-		}
+		im.notifyReplaced(ctx, []ReplacedFile{{Root: lf.Path, Rel: rec.old.RelativePath, TitleID: titleID, Size: oldSize, Info: oldInfo}})
 		if rec.held != "" {
-			held := &domain.Event{Actor: by, Kind: domain.EventFileHeld, TitleID: &titleID, Summary: "Moved " + path + " to the holding folder",
-				Data: map[string]any{"file_id": rec.old.ID, "from": rec.old.RelativePath, "to": heldRel}, GroupKey: "title:" + strconv.FormatInt(titleID, 10)}
-			if im.Store.AddEvent(ctx, held) == nil {
-				im.publish("event", held)
-			}
+			im.noteAside(ctx, titleID, rec.old.ID, rec.old.RelativePath, heldRel, replaced.Data["deleted"] == true, by)
 		}
 	}
 	im.publish("import", imp)
 	return nil
+}
+
+// grabFor gives the name of the release that the download src comes from
+// was grabbed as, and whether that download holds a single video. The
+// download is the one Review or a replace names, or else the finished
+// download HolyArrs sent whose own folder holds src (Import files by hand
+// on a download). Only a download grabbed for this slot counts: a file
+// taken from one movie's download into another keeps its own name.
+func (im *Importer) grabFor(ctx context.Context, db *sql.DB, src string, downloadID, slotID int64, names ...string) (string, bool) {
+	var ds []domain.Download
+	if downloadID > 0 {
+		var d domain.Download
+		if database.Get(ctx, db, "downloads", downloadID, &d) == nil {
+			ds = append(ds, d)
+		}
+	} else {
+		ds, _ = database.Select[domain.Download](ctx, db, "downloads", "state IN ('finished', 'seeding') AND release_id IS NOT NULL")
+	}
+	for _, d := range ds {
+		if d.ReleaseID == nil || !slices.Contains(d.SlotIDs, slotID) {
+			continue
+		}
+		var dr domain.Downloader
+		if database.Get(ctx, db, "downloaders", d.DownloaderID, &dr) != nil {
+			continue
+		}
+		if downloadID == 0 {
+			p := im.downloadContent(d, dr)
+			if p == "" || (filepath.Clean(p) != src && !under(p, src)) {
+				continue
+			}
+		}
+		name := ""
+		if db.QueryRowContext(ctx, "SELECT name FROM releases WHERE id = ?", *d.ReleaseID).Scan(&name) != nil || name == "" {
+			return "", false
+		}
+		one := false
+		if root, ok := domain.MapPath(d.SavePath, dr.PathMap); ok {
+			cands, _ := candidates(root, d.FilesSeen)
+			one = videoFiles(cands, names...) == 1
+		}
+		return name, one
+	}
+	return "", false
 }

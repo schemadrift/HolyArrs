@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -57,7 +58,22 @@ func Handler() http.Handler {
 			return
 		}
 		name := strings.TrimPrefix(p, "/")
-		if st, err := fs.Stat(Files, name); err == nil && !st.IsDir() {
+		base := URLBaseFrom(r.Context())
+		needPlain := base != "" && (path.Ext(p) == ".css" || path.Ext(p) == ".js")
+		// Check name.br directly before falling back to fs.Stat(Files, name),
+		// because packed.Open brotli-decompresses .br-only assets just to stat them.
+		exists := false
+		if !needPlain {
+			if st, err := fs.Stat(Files, name+".br"); err == nil && !st.IsDir() {
+				exists = true
+			}
+		}
+		if !exists {
+			if st, err := fs.Stat(Files, name); err == nil && !st.IsDir() {
+				exists = true
+			}
+		}
+		if exists {
 			if strings.HasPrefix(p, "/_app/immutable/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			} else {
@@ -65,7 +81,7 @@ func Handler() http.Handler {
 			}
 			// Styles and scripts name fonts and chunks from the root, so they
 			// need the base put in.
-			if base := URLBaseFrom(r.Context()); base != "" && (path.Ext(p) == ".css" || path.Ext(p) == ".js") {
+			if needPlain {
 				b, err := fs.ReadFile(Files, name)
 				if err != nil {
 					http.NotFound(w, r)
@@ -76,7 +92,13 @@ func Handler() http.Handler {
 				} else {
 					w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 				}
-				_, _ = w.Write(WithBase(b, base))
+				out := WithBase(b, base)
+				tag := etagBytes(out)
+				if NotModified(w, r, tag) {
+					return
+				}
+				w.Header().Set("ETag", tag)
+				_, _ = w.Write(out)
 				return
 			}
 			if ServeBrotli(w, r, Files, name) {
@@ -87,6 +109,16 @@ func Handler() http.Handler {
 		}
 		if IsAsset(p) || path.Ext(p) != "" {
 			http.NotFound(w, r)
+			return
+		}
+		// Plugins became Add-ons (1.4.0): old bookmarks keep working. The browser keeps a #<id> across the redirect.
+		if p == "/plugins" || strings.HasPrefix(p, "/plugins/") {
+			// The URL base, if any, is put back by UnderURLBase.
+			to := "/add-ons" + strings.TrimPrefix(p, "/plugins")
+			if r.URL.RawQuery != "" {
+				to += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, to, http.StatusPermanentRedirect)
 			return
 		}
 		Page(w, r)
@@ -106,6 +138,11 @@ func Page(w http.ResponseWriter, r *http.Request) {
 	b = WithBase(b, URLBaseFrom(r.Context()))
 	w.Header().Set("Content-Security-Policy", CSP(b))
 	b = withLoginSeed(b, r)
+	tag := etagBytes(b)
+	if NotModified(w, r, tag) {
+		return
+	}
+	w.Header().Set("ETag", tag)
 	_, _ = w.Write(b)
 }
 
@@ -139,14 +176,22 @@ func WithBase(b []byte, base string) []byte {
 }
 
 // IsAsset reports whether p names a static file of the app that anyone may
-// load before signing in: scripts, styles, fonts and the logo.
+// load before signing in: scripts, styles, fonts and the logo. Silo's icon
+// is one too: the sign-in page shows it on the Silo button, and Silo's
+// rules allow only its own file, unchanged, so it cannot be drawn inline
+// like the other servers' marks.
 func IsAsset(p string) bool {
-	return strings.HasPrefix(p, "/_app/") || strings.HasPrefix(p, "/brand/") || p == "/favicon.ico"
+	return strings.HasPrefix(p, "/_app/") || strings.HasPrefix(p, "/brand/") || p == "/favicon.ico" || p == "/apps/silo.svg"
 }
 
 // SetLoginSeed sets what fills LoginSeedMark on /login: JSON that is already
 // safe inside a script element, or nil for nothing.
 func SetLoginSeed(f func(*http.Request) []byte) { loginSeed.Store(&f) }
+
+func etagBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return `"` + hex.EncodeToString(sum[:12]) + `"`
+}
 
 // ServeBrotli sends the build-time brotli copy of name (name.br, written by
 // the frontend build) when the browser accepts brotli and the copy exists.
@@ -169,6 +214,11 @@ func ServeBrotli(w http.ResponseWriter, r *http.Request, fsys fs.FS, name string
 	if !strings.Contains(h.Get("Vary"), "Accept-Encoding") {
 		h.Add("Vary", "Accept-Encoding")
 	}
+	tag := etagBytes(b)
+	if NotModified(w, r, tag) {
+		return true
+	}
+	h.Set("ETag", tag)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 	return true
 }

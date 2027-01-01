@@ -29,6 +29,29 @@ type DiscoverItem struct {
 	VoteAverage float64 `json:"-"`
 	VoteCount   int     `json:"-"`
 	Released    string  `json:"-"` // YYYY-MM-DD
+	// Lang is the original language (ISO 639-1), to tell anime from other animation.
+	Lang string `json:"lang,omitempty"`
+}
+
+// LibraryCardPrefix starts the TMDBID of the card of a Library show whose
+// stored TMDB id is copied from TVDB or TVmaze and so is another show's. The
+// Library title id follows: "library-12" is still the card's own id, but
+// nothing can be looked up by it.
+const LibraryCardPrefix = "library-"
+
+// LibraryCard is the Library title id in such a card id.
+func LibraryCard(id string) (int64, bool) {
+	n, ok := strings.CutPrefix(id, LibraryCardPrefix)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(n, 10, 64)
+	return v, err == nil
+}
+
+// OnTMDB says whether TMDB can be asked about a card.
+func OnTMDB(kind, id string) bool {
+	return (kind == "movie" || kind == "show") && id != "" && !strings.HasPrefix(id, LibraryCardPrefix)
 }
 
 // Discoverer lists discover rows and looks up details pages. Kind is
@@ -80,6 +103,7 @@ type tmdbListItem struct {
 	VoteAverage  float64 `json:"vote_average"`
 	VoteCount    int     `json:"vote_count"`
 	MediaType    string  `json:"media_type"`
+	Language     string  `json:"original_language"`
 }
 
 func tvPath(kind string) string {
@@ -121,7 +145,7 @@ func (t *TMDB) items(kind string, list []tmdbListItem, names map[int64]string, n
 			continue
 		}
 		it := DiscoverItem{TMDBID: strconv.FormatInt(m.ID, 10), Kind: kind, Name: m.Title, Overview: m.Overview, Genres: []string{},
-			Year: yearOf(m.ReleaseDate), Released: m.ReleaseDate, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount}
+			Year: yearOf(m.ReleaseDate), Released: m.ReleaseDate, Lang: m.Language, Popularity: m.Popularity, VoteAverage: m.VoteAverage, VoteCount: m.VoteCount}
 		if kind == "show" {
 			it.Name, it.Year, it.Released = m.Name, yearOf(m.FirstAirDate), m.FirstAirDate
 		}
@@ -219,5 +243,5 @@ func (t *TMDB) Discover(ctx context.Context, row, kind, ref, genre string) ([]Di
 // movies of a collection.
 const (
 	maxStreaming  = 8
-	maxCollection = 20
+	maxCollection = 200
 )

@@ -17,7 +17,7 @@ type Deps struct {
 	// Metadata answers the TMDB rating lookups for Kid limits.
 	Metadata metadata.Provider
 	// KidMax is the signed-in person's age-rating limit ("" for none).
-	KidMax func(*http.Request) string
+	KidMax func(*http.Request) metadata.View
 	// DetailsRating is a rating a cached details page already knows
 	// (discover's cache); nil for none.
 	DetailsRating func(kind, tmdbID string) (string, bool)
@@ -27,14 +27,15 @@ type Deps struct {
 	// TitleView is how a Library title is shown (api's title view until
 	// the join step).
 	TitleView func(ctx context.Context, t Title) (any, error)
-	// TitleBatch readies ctx for many TitleView calls (api's lookup memo);
-	// nil for none.
-	TitleBatch func(ctx context.Context) context.Context
+	// TitleBatch readies ctx for many TitleView calls (facts and batch reads
+	// scoped to the matched titles); nil for none.
+	TitleBatch func(ctx context.Context, ts []Title) (context.Context, error)
+	// FillTitleViews overlays per-request localized text and card art onto the
+	// views built for ts; nil leaves the canonical views as they are.
+	FillTitleViews func(r *http.Request, ts []Title, views []any)
 	// AlbumNames hands the albums a search matched to the music picture
 	// warmer; nil for none.
 	AlbumNames func([]AlbumName)
-	// CardArt is the card pictures for the titles (discover).
-	CardArt func(r *http.Request, titles []Title) map[string]metadata.CardArt
 	// RouteUsable says the signed-in person may use the route pattern, so
 	// KidGate leaves the 403 to the permission gate.
 	RouteUsable func(r *http.Request, pattern string) bool
@@ -46,6 +47,8 @@ type Handlers struct {
 	Deps
 	// rated keeps TMDB ratings looked up for Kid limits.
 	rated ratingState
+	// stats keeps the last Library Stats reply.
+	stats statsCache
 }
 
 // Routes registers the Library files routes.

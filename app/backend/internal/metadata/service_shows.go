@@ -116,7 +116,7 @@ func (p *serviceShows) Show(ctx context.Context, id string) (Show, error) {
 }
 
 // AnimeShows wraps the live TMDB show source, which reads TMDB through
-// the server's /v1/tmdb and so never passes serviceShows.Show: Japanese
+// the server's /metadata/v1/tmdb and so never passes serviceShows.Show: Japanese
 // TMDB shows it returns get their release-name numbers here.
 func (s *Service) AnimeShows(direct ShowProvider) ShowProvider {
 	return animeShows{ShowProvider: direct, numbers: &serviceShows{service: s, provider: "tmdb"}}
@@ -125,6 +125,17 @@ func (s *Service) AnimeShows(direct ShowProvider) ShowProvider {
 type animeShows struct {
 	ShowProvider
 	numbers *serviceShows
+}
+
+// ShowTMDBMatch passes TMDB's find through the wrapper, so search answers
+// from TVmaze or TVDB still get their TMDB id and wide picture.
+func (a animeShows) ShowTMDBMatch(ctx context.Context, id string) (string, string, error) {
+	if f, ok := a.ShowProvider.(interface {
+		ShowTMDBMatch(context.Context, string) (string, string, error)
+	}); ok {
+		return f.ShowTMDBMatch(ctx, id)
+	}
+	return "", "", ErrShowNotFound
 }
 
 func (a animeShows) Show(ctx context.Context, id string) (Show, error) {
@@ -330,7 +341,7 @@ func (p *serviceShows) tmdbDetail(ctx context.Context, showID string, item servi
 			maxEpisode = max(maxEpisode, raw.Number)
 			ep := Episode{Season: raw.Season, Number: raw.Number, Name: name, Runtime: raw.Runtime, ID: strconv.FormatInt(raw.ID, 10)}
 			if raw.AirDate != nil {
-				ep.AirDate, ep.AirDay = dayEnd(*raw.AirDate)
+				ep.AirDate, ep.AirDay = dayStart(*raw.AirDate)
 			}
 			out.Episodes = append(out.Episodes, ep)
 		}
@@ -460,7 +471,7 @@ func (s *Service) mazeLookup(ctx context.Context, kind, value string) (string, e
 	if !ok {
 		return "", ErrNotFound
 	}
-	e, err := s.get(ctx, "/v1/shows/tvmaze/by-"+kind+"/"+value, "tvmaze", kind+":"+value, nil)
+	e, err := s.get(ctx, "/metadata/v1/shows/tvmaze/by-"+kind+"/"+value, "tvmaze", kind+":"+value, nil)
 	if err != nil {
 		return "", err
 	}
@@ -472,4 +483,14 @@ func (s *Service) mazeLookup(ctx context.Context, kind, value string) (string, e
 		return "", ErrServiceInvalid
 	}
 	return item.SourceID, nil
+}
+
+// ShowSummary passes TMDB's one-request show read through the wrapper.
+func (a animeShows) ShowSummary(ctx context.Context, id string) (Show, error) {
+	if f, ok := a.ShowProvider.(interface {
+		ShowSummary(context.Context, string) (Show, error)
+	}); ok {
+		return f.ShowSummary(ctx, id)
+	}
+	return a.ShowProvider.Show(ctx, id)
 }

@@ -123,7 +123,7 @@ async function measuredSymmetry(p: Page) {
 test("full flow: read, choose, move (with Before you move), done and undo", async () => {
   await page.goto("/settings/move");
   await expect(
-    page.getByRole("heading", { name: "Import from other apps", level: 1 }),
+    page.getByRole("heading", { name: "Import from Old Apps", level: 1 }),
   ).toBeVisible();
   await expect(current(page)).toHaveAttribute("aria-label", /Step 1 of 4, Read/);
   // Empty: one primary, no footer.
@@ -166,6 +166,8 @@ test("full flow: read, choose, move (with Before you move), done and undo", asyn
   await openAll(page);
   const groups = page.getByTestId("group-row");
   await expect(groups.filter({ hasText: "Titles" })).toBeVisible();
+  // Only the collection the old Radarr monitors.
+  await expect(groups.filter({ hasText: "Movie collections" })).toContainText("1");
   // The old folder is not here: the Library folder of the same name is suggested.
   const folder = page.getByTestId("folder-row").first();
   await expect(folder).toContainText("/old/movies");
@@ -283,13 +285,17 @@ test("full flow: read, choose, move (with Before you move), done and undo", asyn
   // What HolyArrs has no place for is one plain line under Not imported.
   await page.getByRole("button", { name: "Show Not imported" }).click();
   const notIn = page.getByRole("dialog", { name: "Not imported" });
-  await expect(notIn).toContainText("HolyArrs has no place for: the Telegram topic; sending silently");
+  await expect(notIn).toContainText("HolyArrs has no place for: sending silently");
   await notIn.getByRole("button", { name: "Close", exact: true }).click();
   await noSidewaysScroll(page);
 
   // The movie is in the Library, in its folder.
   const titles = (await (await page.request.get("/api/v1/titles")).json()) as { titles: { name: string }[] };
   expect(titles.titles.some((t) => t.name === "Lodestone Ferry")).toBe(true);
+
+  // Its collection, monitored in the old Radarr, is kept complete.
+  const sets = (await (await page.request.get("/api/v1/collections")).json()) as { collections: { source_id: string; keep_complete: boolean }[] };
+  expect(sets.collections.find((c) => c.source_id === "tmdb:900100")).toMatchObject({ keep_complete: true });
 
   // Undo, after a confirm.
   await page.getByRole("button", { name: "Undo this import" }).click();
@@ -421,13 +427,17 @@ test("variants: qBittorrent sign-in, backup file, Stop reading and Forget", asyn
   // Stop reading: the request is aborted and no read is added.
   await sheet.getByLabel("Address", { exact: true }).fill(`http://127.0.0.1:${oldRadarrPort}`);
   await sheet.getByLabel("API key", { exact: true }).fill(oldKey);
-  await page.route("**/api/v1/migrate/read", () => {
+  let held: Route | undefined;
+  await page.route("**/api/v1/migrate/read", (route: Route) => {
     // Never answers: only Stop reading ends it.
+    held = route;
   });
   await sheet.getByRole("button", { name: "Add Radarr" }).click();
   await expect(sheet.getByTestId("read-capsule")).toContainText("Adding Radarr");
   await sheet.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(sheet.getByTestId("read-capsule")).toHaveCount(0);
+  // The page has let go of it; drop the held request too, so unroute does not send it on to the server.
+  await held?.abort().catch(() => {});
   await page.unroute("**/api/v1/migrate/read");
   await sheet.getByRole("button", { name: "Cancel" }).click();
   await expect(page.getByTestId("read-row")).toHaveCount(before);
@@ -738,7 +748,7 @@ test("a 2,000-title list opens 100 at a time and searches", async ({ browser }) 
   await expect(p.getByTestId("group-row").filter({ hasText: "Titles" })).toContainText("2000");
   await p.getByRole("button", { name: "Show Titles" }).click();
   const sheet = p.getByRole("dialog", { name: "Titles" });
-  const rows = sheet.getByTestId("items-list").locator(".srow");
+  const rows = sheet.getByTestId("items-list").locator(".item");
   await expect(rows).toHaveCount(100);
   await expect(sheet.getByTestId("items-count")).toHaveText("Showing 100 of 2000");
   await sheet.getByRole("button", { name: "Show 100 more" }).click();

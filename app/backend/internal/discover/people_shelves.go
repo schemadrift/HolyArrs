@@ -71,8 +71,8 @@ func eachLimited(n int, f func(i int)) {
 	wg.Wait()
 }
 
-func (h *Handlers) peopleShelf(ctx context.Context, id, max string, p metadata.PeopleProvider) (peopleShelf, error) {
-	key := "peopleshelf|v2|" + id + "|" + max
+func (h *Handlers) peopleShelf(ctx context.Context, id string, max metadata.View, p metadata.PeopleProvider) (peopleShelf, error) {
+	key := "peopleshelf|v2|" + id + "|" + max.Max + "|" + strings.Join(max.Hidden, ",")
 	now := time.Now()
 	c := metadata.LookupCache{Store: h.Store}
 	if b, ok, _ := c.Get(ctx, key, now); ok {
@@ -87,7 +87,7 @@ func (h *Handlers) peopleShelf(ctx context.Context, id, max string, p metadata.P
 	var missed atomic.Int32
 	if id == "library" {
 		s.People, err = h.libraryShelf(ctx, max, p, &missed)
-	} else if max == "" {
+	} else if max.Max == "" {
 		// A Kid gets no hot shelf: those titles are not held to their limit.
 		s.People = h.hotShelf(ctx, &missed)
 	}
@@ -107,13 +107,13 @@ func (h *Handlers) peopleShelf(ctx context.Context, id, max string, p metadata.P
 // libraryShelf counts the names stored with the Library titles this member
 // may see, looks the most frequent up, and adds the composers of the newest
 // titles from their credits.
-func (h *Handlers) libraryShelf(ctx context.Context, limit string, p metadata.PeopleProvider, missed *atomic.Int32) ([]shelfPerson, error) {
+func (h *Handlers) libraryShelf(ctx context.Context, limit metadata.View, p metadata.PeopleProvider, missed *atomic.Int32) ([]shelfPerson, error) {
 	where := "t.kind IN ('movie', 'show')"
 	clause, args := mediafiles.KidSQL(limit)
 	if clause != "" {
 		where += " AND " + clause
 	}
-	rows, err := h.Store.Read().QueryContext(ctx, `SELECT t.kind, COALESCE(json_extract(t.source_ids, '$.tmdb'), ''), t.people
+	rows, err := h.Store.Read().QueryContext(ctx, `SELECT t.kind, t.source_ids, t.people
 		FROM titles t WHERE `+where+` ORDER BY t.created_at DESC`, args...)
 	if err != nil {
 		return nil, err
@@ -121,12 +121,14 @@ func (h *Handlers) libraryShelf(ctx context.Context, limit string, p metadata.Pe
 	type titleRef struct{ kind, tmdb string }
 	counts, order, recent := map[string]int{}, []string{}, []titleRef{}
 	for rows.Next() {
-		var kind, tmdb, raw string
-		if err := rows.Scan(&kind, &tmdb, &raw); err != nil {
+		var kind, ids, raw string
+		if err := rows.Scan(&kind, &ids, &raw); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		if tmdb != "" && len(recent) < 40 {
+		t := mediafiles.Title{Kind: kind}
+		_ = json.Unmarshal([]byte(ids), &t.SourceIDs)
+		if tmdb := t.TrustedTMDB(); tmdb != "" && len(recent) < 40 {
 			recent = append(recent, titleRef{kind, tmdb})
 		}
 		var names []string

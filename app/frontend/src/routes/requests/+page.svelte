@@ -1,11 +1,12 @@
 <script lang="ts">
+	import { createOfferUndo } from '#lib/requests/index.ts';
 	import PersonText from '#lib/ui/PersonText.svelte';
 	import { createAskChoices, qualityTag } from '#lib/requests/index.ts';
 	import { serverWords } from '#lib/core/i18n/server-words.ts';
 	import { personText, shownPerson } from '#lib/core/plain.ts';
 	import { createDeclineDialog } from '#lib/requests/index.ts';
 	import { createAskLive } from '#lib/requests/index.ts';
-	import { createTakeBack, createRemoveFlow, anyShared, createApproveAll, readList, readMore, type ListPage } from '#lib/requests/index.ts';
+	import { createTakeBack, createRemoveFlow, anyShared, createApproveAll, createTabReader, movedCounts, readList, tabCap, type Counts, type ListPage } from '#lib/requests/index.ts';
 	import { createAskCards } from '#lib/requests/index.ts';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import PageLoader from '#lib/ui/PageLoader.svelte';
@@ -15,7 +16,7 @@
 	import Menu from '#lib/ui/Menu.svelte';
 	import EmptyState from '#lib/ui/EmptyState.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
-	import { SearchOutcomeLine, approverCounts as approverCountsOf, totalCounts, statesToFill, approverSort, approverTab as approverTabOf, askTab, askTabs, firstTab, limitLines, limitKinds, tabCounts, type ApproverTab, type AskTab, markRead, listReports, liveFacts, stepFacts, askHref, type BoardCtx, type DecideOptions, type Member, artistPhoto, askDetails, askInfo, seasonEpisodes, wantDetails, askedByOne, askers, RequestsBoard } from '#lib/requests/index.ts';
+	import { SearchOutcomeLine, approverCounts as approverCountsOf, totalCounts, approverSort, approverTab as approverTabOf, askTab, askTabs, firstTab, limitSummary, limitKinds, tabCounts, type ApproverTab, type AskTab, type Decision, siblings, markRead, listReports, liveFacts, stepFacts, askHref, type BoardCtx, type DecideOptions, type Member, artistPhoto, askDetails, askInfo, seasonEpisodes, wantDetails, askedByOne, askers, RequestsBoard } from '#lib/requests/index.ts';
 	import { loadProfile, kidLabel, watchlistLine } from '#lib/accounts/index.ts';
 	import { partsNow } from '#lib/mediafiles/index.ts';
 	import type { AskLimit } from '#lib/requests/index.ts';
@@ -35,13 +36,6 @@
 
 	const approver = $derived(session.can('approve'));
 	let asks = $state<Ask[]>([]);
-	// Requests of the open tab that the list (cut to its newest) does not carry, read by their own state.
-	let more = $state<Ask[]>([]);
-	const allAsks = $derived.by(() => {
-		if (!more.length) return asks;
-		const have = new Set(asks.map((a) => a.id));
-		return [...asks, ...more.filter((m) => !have.has(m.id))];
-	});
 	let loaded = $state(false);
 	let error = $state('');
 	let tab = $state<AskTab>('waiting');
@@ -54,9 +48,9 @@
 
 	// Asked by: one person's asks (0 is everyone's), for the Inbox filter.
 	let person = $state(0);
-	const ofKind = $derived((kind === 'all' ? allAsks : allAsks.filter((a) => a.kind === kind)).filter((a) => !person || askedByOne(a, person)));
+	const ofKind = $derived((kind === 'all' ? asks : asks.filter((a) => a.kind === kind)).filter((a) => !person || askedByOne(a, person)));
 	// A decision waiting out its Undo time already shows in its new tab.
-	type Pending = { mode: 'approve' | 'turn_down'; note: string; rulesId: number; quality?: string; langs: string[]; seasons?: number[]; episodes?: { season: number; episodes: number[] }[]; albums?: string[]; songs?: { album: string; recordings: string[] }[]; timer: ReturnType<typeof setTimeout>; sending?: boolean };
+	type Pending = { mode: 'approve' | 'turn_down'; note: string; rulesId: number; quality?: string; langs: string[]; seasons?: number[]; episodes?: { season: number; episodes: number[] }[]; albums?: string[]; songs?: { album: string; recordings: string[] }[]; folderId?: number; also?: DecideOptions['also']; /** Sends it: on its own, or with the rest of its title's in order. */ run: () => Promise<unknown>; timer: ReturnType<typeof setTimeout>; sending?: boolean };
 	let pending = $state<Record<number, Pending>>({});
 	const viewOf = (a: Ask): Ask => {
 		const p = pending[a.id];
@@ -65,10 +59,12 @@
 	};
 	const viewed = $derived(ofKind.map(viewOf));
 	const shown = $derived(approver ? approverSort(apTab, viewed.filter((a) => approverTabOf(a) === apTab)) : viewed.filter((a) => askTab(a) === tab));
-	// The list holds only the newest requests; the server also sends the totals of every one the person may see. With no type or person filter on, the tab counts are those totals, moved by what is changing on this page right now (viewed against the list as read).
-	let served = $state<{ counts: { pending: number; processing: number; done: number; failed: number }; total: number } | null>(null);
+	// The list holds the newest requests and what the opened tabs read on; the server also sends the totals of every one the person may see. With no type or person filter on, the tab counts are those totals, moved by what is changing on this page right now (viewed against the list as read).
+	let served = $state<Counts | null>(null);
+	// Set while the open tab has fewer cards than the server counts in it.
+	const cap = $derived(served && tabCap(apTab, asks, served));
 	const totalsKnown = $derived(!!served && approver && kind === 'all' && !person);
-	const apCounts = $derived(totalsKnown && served ? totalCounts(served.counts, approverCountsOf(viewed), approverCountsOf(allAsks)) : approverCountsOf(viewed));
+	const apCounts = $derived(totalsKnown && served ? totalCounts(served, approverCountsOf(viewed), approverCountsOf(asks)) : approverCountsOf(viewed));
 	// Members see Failed only when one of their asks failed (else it would hide there unseen).
 	const tabs = $derived(askTabs.filter((t) => approver || t.tab !== 'failed' || counts.failed > 0));
 	// The kind chips show once asks of more than one kind are listed.
@@ -86,39 +82,47 @@
 	}
 	const UNDO_MS = 6000;
 
-	async function commit(id: number) {
+	/** Puts the server's answer on its card and moves the totals with it, so the tabs agree until the list is read again. */
+	function answered(x: Ask) {
+		const i = asks.findIndex((a) => a.id === x.id);
+		if (i < 0) return;
+		const before = asks.slice();
+		asks[i] = x;
+		if (served) served = movedCounts(served, before, asks);
+	}
+
+	/** Sends one waiting decision; false when the server refused it. */
+	async function commit(id: number): Promise<boolean> {
 		const p = pending[id];
 		// The ask keeps showing its new tab until the answer lands (no flick back to Pending).
-		if (!p || p.sending) return;
+		if (!p || p.sending) return true;
 		clearTimeout(p.timer);
 		p.sending = true;
 		try {
 			const path = `/asks/${id}/${p.mode === 'approve' ? 'approve' : 'turn-down'}`;
-			const body = p.mode === 'approve' ? { note: p.note, library_folder_id: 0, pick_rules_id: p.rulesId, ...(p.quality ? { quality: p.quality } : {}), ...(p.langs.length ? { audio_languages: p.langs } : {}), ...(p.seasons?.length || p.episodes?.length ? { seasons: p.seasons ?? [] } : {}), ...(p.episodes?.length ? { episodes: p.episodes } : {}), ...(p.albums?.length ? { albums: p.albums } : {}), ...(p.songs?.length ? { songs: p.songs } : {}) } : { note: p.note };
+			const body = p.mode === 'approve' ? { note: p.note, library_folder_id: p.folderId ?? 0, ...(p.also?.length ? { also_copies: p.also } : {}), pick_rules_id: p.rulesId, ...(p.quality ? { quality: p.quality } : {}), ...(p.langs.length ? { audio_languages: p.langs } : {}), ...(p.seasons?.length || p.episodes?.length ? { seasons: p.seasons ?? [] } : {}), ...(p.episodes?.length ? { episodes: p.episodes } : {}), ...(p.albums?.length ? { albums: p.albums } : {}), ...(p.songs?.length ? { songs: p.songs } : {}) } : { note: p.note };
 			const r = await api.post<{ ask: Ask; notice?: string }>(path, body);
 			// A list load that started before this answer is older than it; drop that load.
 			loadGen++;
-			const i = asks.findIndex((x) => x.id === r.ask.id);
-			if (i >= 0) asks[i] = r.ask;
+			answered(r.ask);
 			// The quality picked could not be used (that copy was there): say so.
 			if (r.notice) toasts.push(t('requests.page.approvedToast', { one: r.ask.name }), 'info', { body: serverWords(r.notice) });
 			void refreshInbox();
+			return true;
 		} catch (err) {
 			const a = asks.find((x) => x.id === id);
 			const name = a?.name ?? t('requests.page.theRequest');
 			if (err instanceof ApiError && err.status === 409 && /already decided/.test(String(err.body.error ?? ''))) {
 				// Someone else answered it first (two approvers at once): show their answer, not "Try again". The one ask is read on its own, so a list load started meanwhile cannot drop it.
 				const now = await api.get<Ask>(`/asks/${id}`).catch(() => undefined);
-				if (now) {
-					const i = asks.findIndex((x) => x.id === id);
-					if (i >= 0) asks[i] = now;
-				}
+				if (now) answered(now);
 				const declined = now?.state === 'turned_down';
 				const by = now && (declined || !now.auto_approved) ? askCards.decidedBy(now) : '';
 				toasts.push(by ? t(declined ? 'requests.page.alreadyDeclined' : 'requests.page.alreadyApproved', { name }) : t('requests.page.alreadyAnswered', { name }), 'info', by ? { body: personText(t('requests.board.by', { name: by })) } : {});
-				return;
+				return false;
 			}
 			toasts.push(t(p.mode === 'approve' ? 'requests.page.couldNotApprove' : 'requests.page.couldNotDecline', { name }), 'fail', { body: message(err), action: { label: t('requests.board.requests'), run: () => void goto(to(`/requests?ask=${id}`)) } });
+			return false;
 		} finally {
 			delete pending[id];
 		}
@@ -133,34 +137,50 @@
 			if (list.length && !list.some((a) => pending[a.id])) toasts.push(t(mode === 'approve' ? 'requests.page.couldNotApprove' : 'requests.page.couldNotDecline', { name: list.length === 1 ? list[0].name : t('requests.page.nRequests', { n: list.length }) }), 'fail', { body: t('requests.page.answeredAlready') });
 			return;
 		}
-		for (const id of ids) pending[id] = { mode, note: why, rulesId: opt?.rulesId ?? 0, quality: opt?.quality, langs: opt?.langs ?? [], seasons: opt?.seasons, episodes: opt?.episodes, albums: opt?.albums, songs: opt?.songs, timer: setTimeout(() => void commit(id), UNDO_MS) };
+		for (const id of ids) hold(id, mode, why, opt, () => commit(id), setTimeout(() => void commit(id), UNDO_MS));
 		chosen = new Set();
 		// Words follow the asks actually decided (some in the list may be answered already).
 		const one = ids.length === 1 ? (list.find((a) => a.id === ids[0])?.name ?? t('requests.page.theRequest')) : t('requests.page.nRequests', { n: ids.length });
-		const toastId = toasts.push(t(mode === 'approve' ? 'requests.page.approvedToast' : 'requests.page.declinedToast', { one }), 'ok', {
-			ms: UNDO_MS,
-			action: {
-				label: t('requests.page.undo'),
-				run: () => {
-					for (const id of ids) {
-						const p = pending[id];
-						if (!p || p.sending) continue;
-						clearTimeout(p.timer);
-						delete pending[id];
-					}
-				}
-			}
-		});
-		for (const id of ids) undoToast.set(id, toastId);
+		offerUndo(ids, t(mode === 'approve' ? 'requests.page.approvedToast' : 'requests.page.declinedToast', { one }));
 	}
-	// Each waiting decision's Undo toast, so leaving the page can take the Undo away.
-	const undoToast = new Map<number, number>();
+	function hold(id: number, mode: 'approve' | 'turn_down', note: string, opt: DecideOptions | undefined, run: () => Promise<unknown>, timer: ReturnType<typeof setTimeout>) {
+		pending[id] = { mode, note, rulesId: opt?.rulesId ?? 0, quality: opt?.quality, langs: opt?.langs ?? [], seasons: opt?.seasons, episodes: opt?.episodes, albums: opt?.albums, songs: opt?.songs, folderId: opt?.folderId, also: opt?.also, run, timer };
+	}
+	/** The requests of one title, decided together: sent in order under one Undo, and the rest stay waiting if one is refused. */
+	function decide(list: Decision[]) {
+		const open = list.filter((d) => d.ask.state === 'asked' && !pending[d.ask.id]);
+		// The ask being approved is gone: leave the others as they are.
+		if (!open.length || open[0] !== list[0]) {
+			toasts.push(t('requests.page.couldNotApprove', { name: list[0]?.ask.name ?? t('requests.page.theRequest') }), 'fail', { body: t('requests.page.answeredAlready') });
+			return;
+		}
+		const ids = open.map((d) => d.ask.id);
+		let started = false;
+		const send = async () => {
+			// The Undo time and leaving the page both call it; it goes once, in order.
+			if (started) return;
+			started = true;
+			clearTimeout(timer);
+			for (const [i, id] of ids.entries()) {
+				if (await commit(id)) continue;
+				for (const rest of ids.slice(i + 1)) delete pending[rest];
+				return;
+			}
+		};
+		const timer = setTimeout(() => void send(), UNDO_MS);
+		for (const d of open) hold(d.ask.id, d.mode, '', d.opt, send, timer);
+		chosen = new Set();
+		// Say what is declined with it, so a ticked-off copy is not a surprise.
+		const off = open.filter((d) => d.mode === 'turn_down').map((d) => d.label ?? d.ask.name);
+		offerUndo(ids, t('requests.page.approvedToast', { one: open[0].ask.name }), off.length ? t('requests.page.declinedToast', { one: off.join(' + ') }) : undefined);
+	}
+	const { offerUndo, undoToast } = createOfferUndo(pending, UNDO_MS);
 	// Leaving the page sends what is still waiting out its Undo time. Its Undo cannot work after that, so the toast goes too.
 	onDestroy(() =>
 		Object.keys(pending).forEach((id) => {
 			const t = undoToast.get(Number(id));
 			if (t) toasts.dismiss(t);
-			void commit(Number(id));
+			void pending[Number(id)]?.run();
 		})
 	);
 
@@ -177,35 +197,18 @@
 	let folders = $state<LibraryFolder[]>([]);
 	let rules = $state<PickRulesView[]>([]);
 
-	let fillGen = 0;
-	/** A tab the server counts requests in but the cut list has none of: read that tab's own requests, so its cards can be opened and removed. */
-	async function fillTab() {
-		const gen = ++fillGen;
-		const states = approver && served ? statesToFill(apTab, served.counts[apTab], asks) : [];
-		if (!states.length) {
-			more = [];
-			return;
-		}
-		try {
-			const rs = await Promise.all(states.map((s) => api.get<{ asks: Ask[] }>(`/asks?state=${s}`)));
-			if (gen === fillGen) more = rs.flatMap((r) => r.asks);
-		} catch {
-			if (gen === fillGen) more = [];
-		}
-	}
-
 	let loadGen = 0;
 	/** Reads the list; quiet (a poll) keeps a failed read to itself. */
 	async function load(quiet = false) {
 		const gen = ++loadGen;
 		try {
 			// As far as the list had scrolled, so a re-read keeps the cards already loaded.
-			const r = await readList((p) => api.get<ListPage>(p), asks.length);
+			const r = await readList((p) => api.get<ListPage>(p), asks, apTab);
 			if (gen !== loadGen) return;
 			asks = r.asks;
 			// An older server sends no totals: the tabs then count what is listed.
-			served = r.counts && typeof r.total === 'number' ? { counts: r.counts, total: r.total } : null;
-			void fillTab();
+			served = r.counts ?? null;
+			void tabReader.read(false);
 			error = '';
 		} catch (e) {
 			// A background refresh that fails keeps the list on screen and says so once; a poll says nothing and tries again on its next turn.
@@ -234,7 +237,9 @@
 			if (!a) return;
 			tab = askTab(a);
 			selectedId = a.id;
-			void tick().then(() => document.querySelector(`[data-ask-id="${a.id}"]`)?.scrollIntoView({ block: 'center' }));
+			// Twice: cards never drawn yet stand at a guessed height, and the ones drawn by the first go move this one.
+			const show = () => document.querySelector(`[data-ask-id="${a.id}"]`)?.scrollIntoView({ block: 'center' });
+			void tick().then(() => (show(), requestAnimationFrame(() => requestAnimationFrame(show))));
 		});
 		void refreshInbox();
 		// People who do not manage the Library get a way back to the reports they sent, once they have sent one.
@@ -260,7 +265,7 @@
 		void askLive.loadLive();
 		const readAgain = coalesce(() => void load(), 400);
 		const offs = [
-			live.on('ask', () => void load()),
+			live.on('ask', readAgain),
 			// A slot moving (a search found nothing, an import waits on a person) changes an ask's step.
 			live.on('slot', () => {
 				if (askLive.slotSoon) return;
@@ -278,6 +283,8 @@
 		return () => {
 			offs.forEach((off) => off());
 			readAgain.cancel();
+			clearTimeout(askLive.slotSoon);
+			askLive.slotSoon = undefined;
 		};
 	});
 
@@ -297,30 +304,24 @@
 	};
 	const takeBackFlow = createTakeBack(takeBackFlowCtx);
 	const removeFlow = createRemoveFlow({ load });
-	// The list holds the newest 200; the next ones load as it scrolls.
-	let moreBusy = false;
-	async function loadMore() {
-		if (moreBusy || !served || asks.length >= served.total) return;
-		moreBusy = true;
-		const gen = loadGen;
-		try {
-			const r = await readMore((p) => api.get<ListPage>(p), asks.length);
-			if (gen !== loadGen || !r.asks.length) return;
-			const have = new Set(asks.map((a) => a.id));
-			asks = [...asks, ...r.asks.filter((a) => !have.has(a.id))];
-		} catch {
-			// The next scroll near the end tries again.
-		} finally {
-			moreBusy = false;
-		}
-	}
-	const approveAll = createApproveAll({ capped: () => !!served && served.total > asks.length, approve: (list) => act(list, 'approve') });
+	// The list read holds the newest 200 of every state; the open tab reads its own on from there.
+	const tabReader = createTabReader({
+		get tab() { return apTab; },
+		get list() { return asks; },
+		set list(v) { asks = v; },
+		get counts() { return approver ? served : null; },
+		get gen() { return loadGen; },
+		reload: () => void load(true),
+		get: (p) => api.get<ListPage>(p),
+	});
+	onDestroy(tabReader.stop);
+	const approveAll = createApproveAll({ capped: () => !!cap, approve: (list) => act(list, 'approve') });
 	let fresh = $state(new Set<number>());
 	let reading = false;
 	$effect(() => {
 		if (!inbox.unread || reading) return;
+		// The unread ones can all be older than the messages loaded here (the newest 30): read them too, or the badge stays.
 		const unread = inbox.messages.filter((m) => !m.read_at);
-		if (!unread.length) return;
 		reading = true;
 		untrack(() => (fresh = new Set([...fresh, ...unread.flatMap((m) => (m.ask_id ? [m.ask_id] : []))])));
 		// Their alerts come from the bell (bell-feeds), on every page.
@@ -373,8 +374,8 @@
 		get approverTab() { return apTab; },
 		get approverCounts() { return apCounts; },
 		get totalsKnown() { return totalsKnown; },
-		get listCap() { return served && served.total > allAsks.length ? { shown: allAsks.length, total: served.total } : null; },
-		setApproverTab: (t) => ((apTab = t), (chosen = new Set()), void fillTab()),
+		get listCap() { return cap; },
+		setApproverTab: (t) => ((apTab = t), (chosen = new Set()), void tabReader.read(false)),
 		get approver() { return approver; },
 		get choosable() { return choosable; },
 		isChosen: (id) => chosen.has(id),
@@ -391,8 +392,10 @@
 		isPending: (id) => !!pending[id],
 		approve: (list) => act(list, 'approve'),
 		approveAll: (shown, match) => void approveAll.ask(shown, (a) => match(a) && (kind === 'all' || a.kind === kind) && (!person || askedByOne(a, person))),
-		loadMore: () => void loadMore(),
+		loadMore: () => void tabReader.read(true),
 		approveWith: (a, opt) => act([a], 'approve', opt.note ?? '', opt),
+		decide,
+		siblings: (a) => siblings(a, asks).filter((x) => !pending[x.id]),
 		turnDown: (list) => declineFlow.askDecline(list),
 		turnDownWith: (a, note) => act([a], 'turn_down', note),
 		review: () => {},
@@ -453,9 +456,9 @@
 		</div>
 {/if}
 
-{#if limitLines(limit, onKinds).length}
+{#if limitSummary(limit, onKinds).length}
 	<ul class="limit" data-testid="ask-limit">
-		{#each limitLines(limit, onKinds) as l (l.kind)}<li>{l.text}</li>{/each}
+		{#each limitSummary(limit, onKinds) as l (l)}<li>{l}</li>{/each}
 	</ul>
 {/if}
 
@@ -531,7 +534,7 @@
 				{@const photo = a.kind === 'artist' ? proxied(artistPhoto(a)) || null : null}
 				<li class="mc rise" animate:glide class:hl={selectedId === a.id} class:waiting={!!pending[a.id]} class:answered={a.state === 'turned_down'} style="--i: {i}" data-testid="ask" data-ask-id={a.id}>
 					<div class="ban" class:noart={!wide && !photo && !a.poster}>
-						{#if wide}<img class="ban-img" src={wide} alt="" loading="lazy" decoding="async" />{:else if photo}<span class="ban-img" aria-hidden="true" style:background-image={`url("${photo}")`}></span>{:else if a.poster}<span class="ban-img soft" aria-hidden="true" style:background-image={`url("${proxied(a.poster)}")`}></span>{/if}
+						{#if wide}{#key wide}<img class="ban-img" src={wide} alt="" loading="lazy" decoding="async" onerror={(e) => ((e.currentTarget as HTMLImageElement).hidden = true)} />{/key}{:else if photo}<span class="ban-img" aria-hidden="true" style:background-image={`url("${photo}")`}></span>{:else if a.poster}<span class="ban-img soft" aria-hidden="true" style:background-image={`url("${proxied(a.poster)}")`}></span>{/if}
 					</div>
 					<div class="top">
 						<div class="ban-cap">
@@ -592,10 +595,7 @@
 					<EmptyState
 						icon="wish"
 						title={t('requests.page.emptyTitle')}
-						text={session.can('ask')
-							? t('requests.page.emptyAsk')
-							: t('requests.page.emptyNoAsk')}
-						action={{ label: t('requests.page.search'), href: to('/search') }}
+						text={t('requests.page.emptyOwner')}
 					/>
 				{:else}
 					<!-- Approvers: Cards (every width). -->
@@ -659,7 +659,7 @@
 <style>
 	.limit { margin: 0 0 16px; padding: 12px 16px; border-radius: var(--r-card); background: var(--surface-2); color: var(--text-muted); font: var(--t-callout); }
 	.tick-all input { width: 18px; height: 18px; margin-top: 4px; flex: none; accent-color: var(--accent-fill); }
-	.bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 10px; padding: 6px 12px; border-radius: 999px; background: var(--surface-1); box-shadow: 0 0 0 1px var(--line); }
+	.bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 44px; margin-bottom: 10px; padding: 6px 12px; border-radius: var(--r-pill); background: var(--surface-1); box-shadow: 0 0 0 1px var(--line); }
 	.bulk.on { background: var(--surface-2); }
 	.tick-all { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; font: var(--t-subhead); color: var(--text-muted); }
 	.tick-all input { margin-top: 0; }
@@ -667,35 +667,35 @@
 	.decide { display: flex; flex-direction: column; gap: 14px; }
 	textarea.input { height: auto; padding-top: 10px; resize: vertical; }
 	.why-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-	.why-chip { min-height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface-2); color: var(--text); font: var(--t-footnote); font-weight: 600; cursor: pointer; transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
+	.why-chip { min-height: 32px; padding: 0 12px; border: 1px solid var(--line); border-radius: var(--r-btn); background: var(--surface-2); color: var(--text); font: var(--t-footnote); font-weight: 600; cursor: pointer; transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out); }
 	.why-chip:hover { background: var(--surface-3); }
 	.why-chip[aria-pressed='true'] { background: var(--text); border-color: var(--text); color: var(--bg); }
 	.why-chip:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.decide-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
 	.variant { min-width: 0; }
 	/* Reported problems: a small link for the owner and admins. */
-	.rp-link { display: inline-flex; margin-bottom: 10px; align-items: center; min-height: 32px; padding: 0 12px; border-radius: 999px; background: var(--surface-2); color: var(--text); font: 600 13px/1 var(--font-ui); font-variant-numeric: tabular-nums; }
+	.rp-link { display: inline-flex; margin-bottom: 10px; align-items: center; min-height: 32px; padding: 0 12px; border-radius: var(--r-btn); background: var(--surface-2); color: var(--text); font: 600 13px/1 var(--font-ui); font-variant-numeric: tabular-nums; }
 	.rp-link:hover { background: color-mix(in srgb, var(--text) 10%, var(--surface-2)); }
 	.rp-link:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	@media (max-width: 767px) and (pointer: coarse) { .rp-link { min-height: 44px; } }
 	/* People who cannot approve: the approvers' card language (lib/requests/RequestsBoard.svelte) around their own lines. */
 	.ap-top.mem { display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px; }
 	.ask-actions { display: flex; flex-wrap: wrap; gap: 10px; }
-	.tb { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--surface-1) 72%, transparent); color: var(--text); font: 600 13px/1 var(--font-ui); white-space: nowrap; text-decoration: none; -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4); transition: transform 160ms var(--ease-out), background 200ms var(--ease-out); }
+	.tb { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 40px; padding: 0 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: color-mix(in srgb, var(--surface-1) 72%, transparent); color: var(--text); font: 600 13px/1 var(--font-ui); white-space: nowrap; text-decoration: none; -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4); transition: transform 160ms var(--ease-out), background 200ms var(--ease-out); }
 	.tb:hover { background: var(--surface-2); }
 	.tb:active { transform: scale(0.97); }
 	.tb:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-	.tb.ink { border-color: transparent; background: var(--text); color: var(--bg); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.2), 0 6px 14px -8px rgb(0 0 0 / 0.6); }
+	.tb.ink { border-color: transparent; background: var(--text); color: var(--bg); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.2), 0 6px 14px -8px color-mix(in srgb, var(--shade, #000) 60%, transparent); }
 	.tb.ink:hover { background: color-mix(in srgb, var(--text) 88%, var(--bg)); }
 	.ask-rp { margin-left: auto; font-weight: 500; }
 	.tb.ask-one { display: none; }
 	.limit { margin: 0; }
 	.toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; }
-	.tabs { position: relative; display: flex; align-items: center; gap: 2px; height: 40px; max-width: 100%; box-sizing: border-box; padding: 3px; border: 1px solid var(--line); border-radius: 12px; background: color-mix(in srgb, var(--surface-1) 72%, transparent); backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 6px 20px -10px rgb(0 0 0 / 0.35); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
+	.tabs { position: relative; display: flex; align-items: center; gap: 2px; height: 40px; max-width: 100%; box-sizing: border-box; padding: 3px; border: 1px solid var(--line); border-radius: var(--r-card); background: color-mix(in srgb, var(--surface-1) 72%, transparent); -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 6px 20px -10px color-mix(in srgb, var(--shade, #000) 35%, transparent); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; overscroll-behavior-x: contain; }
 	.tabs::-webkit-scrollbar { display: none; }
 	.pw { position: relative; display: flex; align-items: center; flex: none; height: 32px; }
-	.pw.on .tab { background: var(--seg-thumb); box-shadow: 0 0 0 1px var(--line-strong), 0 1px 2px rgb(0 0 0 / 0.12); }
-	.tab { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 13px; border: 0; border-radius: 9px; background: none; color: color-mix(in srgb, var(--text) 88%, var(--bg)); font: 500 13.5px/1 var(--font-ui); white-space: nowrap; cursor: pointer; transition: color 200ms var(--ease-out), background-color 200ms var(--ease-out), box-shadow 200ms var(--ease-out); }
+	.pw.on .tab { background: var(--seg-thumb); box-shadow: 0 0 0 1px var(--line-strong), 0 1px 2px color-mix(in srgb, var(--shade, #000) 12%, transparent); }
+	.tab { position: relative; z-index: 1; display: inline-flex; align-items: center; gap: 7px; height: 32px; padding: 0 13px; border: 0; border-radius: calc(9px * var(--radius-scale, 1)); background: none; color: color-mix(in srgb, var(--text) 88%, var(--bg)); font: 500 13.5px/1 var(--font-ui); white-space: nowrap; cursor: pointer; transition: color 200ms var(--ease-out), background-color 200ms var(--ease-out), box-shadow 200ms var(--ease-out); }
 	.tab:hover, .tab[aria-pressed='true'] { color: var(--text); }
 	.tab:hover:not([aria-pressed='true']) { background: color-mix(in srgb, var(--text) 6%, transparent); }
 	.tab.zero:not([aria-pressed='true']):not(:hover) { color: var(--text-muted); }
@@ -708,10 +708,10 @@
 
 	.member { min-width: 0; }
 	.cards { position: relative; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
-	.mc { --top: 170px; --gap: 10px; position: relative; isolation: isolate; overflow: hidden; display: flex; flex-direction: column; border-radius: 20px; background: #17181d; box-shadow: 0 0 0 1px var(--line), 0 12px 32px -16px rgb(0 0 0 / 0.6); transition: opacity var(--dur-fast) var(--ease-out), box-shadow 300ms var(--ease-out); }
+	.mc { --top: 170px; --gap: 10px; position: relative; isolation: isolate; overflow: hidden; display: flex; flex-direction: column; border-radius: var(--r-modal); background: #17181d; box-shadow: 0 0 0 1px var(--line), 0 12px 32px -16px color-mix(in srgb, var(--shade, #000) 60%, transparent); transition: opacity var(--dur-fast) var(--ease-out), box-shadow 300ms var(--ease-out); content-visibility: auto; contain-intrinsic-size: auto 289px; }
 	.mc.waiting { opacity: 0.7; }
 	/* Opened from History's "Go to Requests": the card wears a ring. */
-	.mc.hl { box-shadow: 0 0 0 2px var(--text), 0 24px 48px -24px rgb(0 0 0 / 0.6); }
+	.mc.hl { box-shadow: 0 0 0 2px var(--text), 0 24px 48px -24px color-mix(in srgb, var(--shade, #000) 60%, transparent); }
 	.ban { position: absolute; inset: 0; z-index: -1; overflow: hidden; border-radius: inherit; background: #17181d; }
 	.ban.noart { background: radial-gradient(120% 90% at 15% 0%, #3b4263 0%, transparent 60%), radial-gradient(90% 80% at 100% 100%, #583a58 0%, transparent 58%), #17181d; }
 	.ban-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 28%; background-size: cover; background-position: center 28%; transform: scale(1.02); transition: transform 400ms cubic-bezier(0.32, 0.72, 0, 1), filter 500ms var(--ease-out); }
@@ -723,17 +723,17 @@
 	.answered .ban-img:not(.soft) { filter: saturate(0.6); }
 	.top { flex: none; height: var(--top); display: flex; align-items: flex-end; box-sizing: border-box; padding: 0 14px 10px; }
 	.ban-cap { min-width: 0; display: flex; flex-direction: column; gap: 3px; color: #fff; }
-	.new-mark { align-self: flex-start; margin-bottom: 4px; padding: 2px 8px; border-radius: var(--r-pill); background: var(--accent-fill); color: var(--text-on-red); font: 600 11px/16px var(--font-ui); }
+	.new-mark { display: inline-flex; align-items: center; align-self: flex-start; margin-bottom: 4px; background: var(--accent-fill); color: var(--text-on-red); height: var(--tag-h); padding: var(--tag-pad); border-radius: var(--tag-r); font: var(--tag-font); }
 	.ban-t { margin: 0; font: 800 22px/1.05 var(--font-display, var(--font-ui)); letter-spacing: -0.02em; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 	.ban-t a { color: inherit; text-decoration: none; }
 	/* The whole art opens the title's page once it is in the Library. */
 	.ban-t a::after { content: ''; position: absolute; inset: 0 0 auto; height: var(--top); }
 	.ban-t a:focus-visible { outline: none; }
-	.mc:has(.ban-t a:focus-visible) { box-shadow: 0 0 0 2px var(--text), 0 24px 48px -24px rgb(0 0 0 / 0.6); }
+	.mc:has(.ban-t a:focus-visible) { box-shadow: 0 0 0 2px var(--text), 0 24px 48px -24px color-mix(in srgb, var(--shade, #000) 60%, transparent); }
 	.ban-f { font: 600 12px/1.3 var(--font-ui); color: rgb(255 255 255 / 0.85); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-	.ap4k-tag { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid rgb(255 255 255 / 0.7); border-radius: 4px; background: rgb(0 0 0 / 0.35); color: #fff; font: 800 10.5px/1.5 var(--font-ui); letter-spacing: 0.04em; vertical-align: 1px; }
+	.ap4k-tag { display: inline-flex; align-items: center; margin-right: 6px; border: 1px solid rgb(255 255 255 / 0.7); background: rgb(0 0 0 / 0.35); color: #fff; vertical-align: 1px; height: var(--tag-h); padding: var(--tag-pad); border-radius: var(--tag-r); font: var(--tag-font); }
 	/* The glass panel redefines --text, --text-muted and --bg so the ink reads on the blurred art. */
-	.sheet-b { --blur: blur(22px) saturate(1.3); --text: light-dark(#14161c, #f5f5f7); --text-muted: light-dark(#1c2029, rgb(235 235 245 / 0.8)); --bg: light-dark(#eef0f5, #17171b); --gl-fail: light-dark(#86160b, #ff8f8a); --g1: light-dark(rgb(255 255 255 / 0.72), rgb(34 34 40 / 0.7)); --g2: light-dark(rgb(246 248 252 / 0.7), rgb(10 10 13 / 0.8)); --g3: light-dark(rgb(255 255 255 / 0.06), transparent); --edge: inset 0 1px 0 light-dark(rgb(255 255 255 / 0.75), rgb(255 255 255 / 0.16)), inset 0 0 0 1px light-dark(rgb(30 36 58 / 0.07), rgb(255 255 255 / 0.05)); --st-wait: light-dark(#8a5a00, #ffb340); --st-wait-ink: light-dark(#5c3b00, #ffd699); --st-ok: light-dark(#18843f, #34c26a); --st-ok-ink: light-dark(#073d1b, #a6efc0); --st-go: light-dark(#1d5fd6, #4b8dff); --st-go-ink: light-dark(#072a6b, #b5d1ff); --st-bad: light-dark(#a3170c, #ff6b63); --st-bad-ink: light-dark(#5e0e06, #ffb3ae); --st-soft: light-dark(#5a6070, #9aa0ad); --st-soft-ink: var(--text); position: relative; z-index: 1; display: flex; flex-direction: column; gap: 10px; flex: 1; margin: 0 var(--gap) var(--gap); padding: 12px; border-radius: calc(20px - var(--gap)); background: linear-gradient(180deg, var(--g1), var(--g2)), linear-gradient(var(--g3), var(--g3)); color: var(--text); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--edge); }
+	.sheet-b { --blur: blur(22px) saturate(1.3); --text: light-dark(#14161c, #f5f5f7); --text-muted: light-dark(#1c2029, rgb(235 235 245 / 0.8)); --bg: light-dark(#eef0f5, #17171b); --gl-fail: light-dark(#86160b, #ff8f8a); --g1: var(--theme-glass-a, light-dark(rgb(255 255 255 / 0.72), rgb(34 34 40 / 0.7))); --g2: var(--theme-glass-b, light-dark(rgb(246 248 252 / 0.7), rgb(10 10 13 / 0.8))); --g3: light-dark(rgb(255 255 255 / 0.06), transparent); --edge: inset 0 1px 0 light-dark(rgb(255 255 255 / 0.75), rgb(255 255 255 / 0.16)), inset 0 0 0 1px light-dark(rgb(30 36 58 / 0.07), rgb(255 255 255 / 0.05)); --st-wait: light-dark(#8a5a00, #ffb340); --st-wait-ink: light-dark(#5c3b00, #ffd699); --st-ok: light-dark(#18843f, #34c26a); --st-ok-ink: light-dark(#073d1b, #a6efc0); --st-go: light-dark(#1d5fd6, #4b8dff); --st-go-ink: light-dark(#072a6b, #b5d1ff); --st-bad: light-dark(#a3170c, #ff6b63); --st-bad-ink: light-dark(#5e0e06, #ffb3ae); --st-soft: light-dark(#5a6070, #9aa0ad); --st-soft-ink: var(--text); position: relative; z-index: 1; display: flex; flex-direction: column; gap: 10px; flex: 1; margin: 0 var(--gap) var(--gap); padding: 12px; border-radius: calc(20px - var(--gap)); background: linear-gradient(180deg, var(--g1), var(--g2)), linear-gradient(var(--g3), var(--g3)); color: var(--text); -webkit-backdrop-filter: var(--blur); backdrop-filter: var(--blur); box-shadow: var(--edge); }
 	:global(:root[data-theme='light']) .sheet-b { --blur: blur(30px) saturate(1.3) brightness(1.14); }
 	@media (prefers-color-scheme: light) { :global(:root:not([data-theme])) .sheet-b { --blur: blur(30px) saturate(1.3) brightness(1.14); } }
 	/* The status: an icon tile and the word, as on the approvers' Done cards; the row's menu (Take back) at its end. */
@@ -744,7 +744,7 @@
 	.st-bad { --st-c: var(--st-bad); --st-ink: var(--st-bad-ink); }
 	.st-soft { --st-c: var(--st-soft); --st-ink: var(--st-soft-ink); }
 	.st-chip { display: flex; align-items: center; gap: 9px; min-width: 0; }
-	.st-sq { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(180deg, rgb(255 255 255 / 0.1), transparent 60%), color-mix(in srgb, var(--st-c) 20%, transparent); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.14), inset 0 0 0 1px color-mix(in srgb, var(--st-c) 42%, transparent); color: var(--st-ink); }
+	.st-sq { display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: calc(8px * var(--radius-scale, 1)); background: linear-gradient(180deg, rgb(255 255 255 / 0.1), transparent 60%), color-mix(in srgb, var(--st-c) 20%, transparent); box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.14), inset 0 0 0 1px color-mix(in srgb, var(--st-c) 42%, transparent); color: var(--st-ink); }
 	.st-chip > b { color: var(--st-ink); font: 700 14px/1.3 var(--font-ui); }
 	.row-menu { margin-left: auto; }
 	.lines { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -767,9 +767,9 @@
 		.ask-rp { flex: none; margin-left: 0; }
 		.toolbar { flex-direction: column; align-items: stretch; }
 		.cards { grid-template-columns: minmax(0, 1fr); gap: 12px; }
-		.mc { --top: 132px; }
+		.mc { --top: 132px; contain-intrinsic-height: auto 230px; }
 	}
 	@media (min-width: 560px) and (max-width: 767px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-	@media (max-width: 767px) and (pointer: coarse) { .tabs { height: 46px; padding-block: 6px; border-radius: 15px; } }
+	@media (max-width: 767px) and (pointer: coarse) { .tabs { height: 46px; padding-block: 6px; border-radius: calc(15px * var(--radius-scale, 1)); } }
 	@media (prefers-reduced-motion: reduce) { img.ban-img { animation: none; } .ban-img, .tb, .mc { transition: none; } .tb:active { transform: none; } }
 </style>

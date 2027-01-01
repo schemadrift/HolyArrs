@@ -12,6 +12,8 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/accounts"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	engine "github.com/HolyArrs/holyarrs/app/backend/internal/suggest"
 )
@@ -33,6 +35,12 @@ type ExploreRowView struct {
 // newest older one, else cold-start rows from the list cache. It never
 // waits for outside calls; a missing or stale pool is queued instead.
 func (h *Handlers) ExplorePageFor(ctx context.Context, r *http.Request, member int64, sw string) (engine.Page, bool, error) {
+	pg, building, err := h.explorePage(ctx, r, member, sw)
+	return h.partsOnPage(pg), building, err
+}
+
+// explorePage is ExplorePageFor before titles of a part that is off go.
+func (h *Handlers) explorePage(ctx context.Context, r *http.Request, member int64, sw string) (engine.Page, bool, error) {
 	now := h.Explore.Now()
 	day := engine.Day(now)
 	moment, tz := ExploreMoment(r, now)
@@ -53,6 +61,10 @@ func (h *Handlers) ExplorePageFor(ctx context.Context, r *http.Request, member i
 		if pool, _, err = h.Explore.ReadPool(ctx, member, sw, day, true); err != nil {
 			return engine.Page{}, false, err
 		}
+	}
+	if pool != nil && pool.Version != engine.PoolVersion {
+		// Its cards may name another show. The Library's own head stands in.
+		pool = nil
 	}
 	if pool != nil {
 		got, ok := e.Page(key)
@@ -91,6 +103,37 @@ func (h *Handlers) ExplorePageFor(ctx context.Context, r *http.Request, member i
 	return pg, building, err
 }
 
+// kindShown reports whether Explore may show the item: movies and shows
+// only while their part is on, since their title pages are off too.
+func (h *Handlers) kindShown(it engine.Item) bool {
+	return (it.Kind != "movie" && it.Kind != "show") || len(h.KindsOn(it.Kind)) > 0
+}
+
+// partsOnPage drops the titles of a part that is off. Rows stay (the
+// empty Trending on streaming row fills later); ExploreViews drops rows
+// under their minimum.
+func (h *Handlers) partsOnPage(pg engine.Page) engine.Page {
+	if len(h.KindsOn("")) == 2 {
+		return pg
+	}
+	keep := func(rows []engine.Row) []engine.Row {
+		out := make([]engine.Row, len(rows))
+		for i, r := range rows {
+			items := []engine.Item{}
+			for _, it := range r.Items {
+				if h.kindShown(it) {
+					items = append(items, it)
+				}
+			}
+			r.Items = items
+			out[i] = r
+		}
+		return out
+	}
+	pg.Head, pg.Tail = keep(pg.Head), keep(pg.Tail)
+	return pg
+}
+
 // poolPage assembles the member's page from a pool for a moment, with no
 // request: Trending on streaming as kept (never fetched here; warmed at
 // start), so the rows under it skip its titles.
@@ -102,7 +145,8 @@ func (h *Handlers) PoolPage(p engine.Pool, member int64, sw, region string, m en
 // again here (the response-stage Kid limit), and rows that fall under
 // their minimum go.
 func (h *Handlers) ExploreViews(ctx context.Context, r *http.Request, rows []engine.Row) ([]ExploreRowView, error) {
-	if max := h.KidMax(r); max != "" {
+	rows = h.partsOnPage(engine.Page{Head: rows}).Head
+	if max := h.KidMax(r); max.Limited() {
 		var all []metadata.DiscoverItem
 		for _, row := range rows {
 			for _, it := range row.Items {
@@ -116,6 +160,7 @@ func (h *Handlers) ExploreViews(ctx context.Context, r *http.Request, rows []eng
 		rows = engine.Page{Head: rows}.Filter(func(it engine.Item) bool { return ok[it.Key()] }).Head
 	}
 	me := h.UserID(r)
+	seeds := h.seedNames(r, rows)
 	out := []ExploreRowView{}
 	for _, row := range rows {
 		items := make([]metadata.DiscoverItem, 0, len(row.Items))
@@ -142,9 +187,78 @@ func (h *Handlers) ExploreViews(ctx context.Context, r *http.Request, rows []eng
 			// A {count} title must state the count the row shows.
 			row.Title, row.Subtitle, row.Layer = row.Plain, "", engine.LayerPlain
 		}
+		// Only a name said once: a short one ("Up") may also be part of another word.
+		if n := seeds[row.Seed]; n != "" && strings.Count(row.Title, row.SeedName) == 1 {
+			row.Title = strings.Replace(row.Title, row.SeedName, n, 1)
+		}
 		out = append(out, ExploreRowView{ID: row.ID, Type: row.Type, Title: row.Title, Subtitle: row.Subtitle, TitleLayer: row.Layer, Wide: row.Wide, Items: joined})
 	}
 	return out, nil
+}
+
+// seedNames gives the names of the titles the because rows start from in the
+// asking page's language, by seed key ("movie:603"). A title without kept
+// text, or whose name the user set, is left out.
+func (h *Handlers) seedNames(r *http.Request, rows []engine.Row) map[string]string {
+	lang := metadata.TextLanguage(r)
+	if lang == "en" || h.Metadata == nil {
+		return nil
+	}
+	var refs [][2]string
+	for _, row := range rows {
+		if kind, id, ok := strings.Cut(row.Seed, ":"); ok && id != "" && row.SeedName != "" {
+			refs = append(refs, [2]string{kind, id})
+		}
+	}
+	kept := metadata.KeptNames(r.Context(), h.Metadata, refs, lang)
+	if len(kept) == 0 {
+		return map[string]string{}
+	}
+	// One read per kind; without a CAST the titles_tmdb index is used. When
+	// it fails, the kind's names are left out: the user may have set one.
+	idsByKind := map[string][]string{}
+	for ref := range kept {
+		idsByKind[ref[0]] = append(idsByKind[ref[0]], ref[1])
+	}
+	for kind, ids := range idsByKind {
+		own, err := h.ownNamed(r.Context(), kind, ids)
+		if err != nil {
+			own = ids
+		}
+		for _, id := range own {
+			delete(kept, [2]string{kind, id})
+		}
+	}
+	out := map[string]string{}
+	for ref, n := range kept {
+		out[ref[0]+":"+ref[1]] = n
+	}
+	return out
+}
+
+// ownNamed are the TMDB ids among ids whose title keeps its stored name: the
+// user set it, or it is a show whose TMDB id is copied (TrustedTMDB).
+func (h *Handlers) ownNamed(ctx context.Context, kind string, ids []string) ([]string, error) {
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := h.Store.Read().QueryContext(ctx, `SELECT json_extract(source_ids, '$.tmdb') FROM titles
+		WHERE kind = ? AND json_extract(source_ids, '$.tmdb') IN (SELECT value FROM json_each(?)) AND (custom_name IS NOT NULL
+		OR kind = 'show' AND json_extract(source_ids, '$.tmdb') IN (COALESCE(json_extract(source_ids, '$.tvdb'), ''), COALESCE(json_extract(source_ids, '$.tvmaze'), '')))`, kind, string(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // exploreCount adds to the member's measuring counts for row types.
@@ -156,6 +270,41 @@ func (h *Handlers) exploreCount(ctx context.Context, member int64, field string,
 	_ = h.Store.Write(ctx, func(tx *sql.Tx) error {
 		return accounts.AddRowCounts(ctx, tx, member, day, field, types)
 	})
+}
+
+// exploreShown counts the rows and title layers an answer shows in one
+// background write.
+func (h *Handlers) exploreShown(ctx context.Context, member int64, types, layers []string) {
+	var keep []string
+	if startup.FeatureOn(startup.RowTitleStats) {
+		keep = validTitleLayers(layers)
+	}
+	if len(types) == 0 && len(keep) == 0 {
+		return
+	}
+	day := engine.Day(h.Explore.Now())
+	writeBehind(ctx, h.Store, func(ctx context.Context, tx *sql.Tx) error {
+		if len(types) > 0 {
+			if err := accounts.AddRowCounts(ctx, tx, member, day, "shown", types); err != nil {
+				return err
+			}
+		}
+		if len(keep) > 0 {
+			return accounts.AddLayerCounts(ctx, tx, member, day, "shown", keep)
+		}
+		return nil
+	})
+}
+
+// writeBehind writes what a page can do without in the background, so the
+// page never waits for another write or fails with it. A write still waiting
+// after 5 seconds is dropped.
+func writeBehind(ctx context.Context, store *database.Store, fn func(context.Context, *sql.Tx) error) {
+	go func() {
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = store.Write(bg, func(tx *sql.Tx) error { return fn(bg, tx) })
+	}()
 }
 
 func rowTypes(rows []ExploreRowView) []string {
@@ -232,8 +381,7 @@ func (h *Handlers) exploreHead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.Mark("views")
-	h.exploreCount(r.Context(), me, "shown", rowTypes(head))
-	ExploreTitleCount(r.Context(), h.Store, h.Explore.Now(), me, "shown", RowLayers(head))
+	h.exploreShown(r.Context(), me, rowTypes(head), RowLayers(head))
 	st.Mark("counts")
 	for i := range head {
 		h.FillTrailerKeys(r, head[i].Items)
@@ -275,8 +423,7 @@ func (h *Handlers) exploreTail(w http.ResponseWriter, r *http.Request) {
 		webserver.Internal(w, "api", err)
 		return
 	}
-	h.exploreCount(r.Context(), me, "shown", rowTypes(rows))
-	ExploreTitleCount(r.Context(), h.Store, h.Explore.Now(), me, "shown", RowLayers(rows))
+	h.exploreShown(r.Context(), me, rowTypes(rows), RowLayers(rows))
 	for i := range rows {
 		h.FillTrailerKeys(r, rows[i].Items)
 	}

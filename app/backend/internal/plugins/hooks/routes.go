@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/core/startup"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 )
 
@@ -37,6 +39,10 @@ type Handlers struct {
 	// plugin holds its scope and who holds its own permission; nil refuses
 	// every bridge call.
 	BridgeAllowed func(plugin string, who webserver.Caller, r *http.Request) error
+	// HostOK says whether plugin may link a widget row to host (its port,
+	// when the URL has one); nil means widget links go to HolyArrs pages
+	// only.
+	HostOK func(plugin, host string) bool
 
 	// SetArtwork stores a plugin's picture as a title's poster or backdrop;
 	// nil answers 503.
@@ -45,18 +51,40 @@ type Handlers struct {
 	// answers 503.
 	Notify func(ctx context.Context, plugin, subject, text string) error
 
+	// Viewer remembers who opens a page with r, and answers for each file the
+	// page loads who they are now; false once they are no longer signed in. nil
+	// opens no page.
+	Viewer func(r *http.Request) func() (webserver.Caller, bool)
+
 	pageToks *streams
+	large    chan struct{} // one place for each large answer being read
+	// Access is who the owner let open a page besides themselves.
+	Access func(plugin, page string) (who string, kids bool)
+	// Pinned is the pages the owner put in the sidebar, by plugin id and page
+	// id; a Place with no section leaves the spot to the plugin.
+	Pinned func() map[string]map[string]Place
+	// Name is a plugin's display name; nil or "" leaves only its id.
+	Name     func(plugin string) string
 	notified notifyLimit
 }
+
+// PathPrefix starts every route a plugin calls. The app-wide body limit skips
+// them, so each one checks the plugin first and then sets its own limit.
+const PathPrefix = "/api/v1/plugin-hooks/"
 
 const (
 	pollWait  = 25 * time.Second
 	answerMax = 20 << 20
+	// Reading an answer takes several times its size in memory, so only
+	// largeAtOnce answers over largeFrom are read at the same time.
+	largeFrom   = 256 << 10
+	largeAtOnce = 4
 )
 
 // Routes registers the hook routes.
 func (h *Handlers) Routes(m *http.ServeMux) {
 	h.pageToks = newStreams()
+	h.large = make(chan struct{}, largeAtOnce)
 	// Plugin side: called with a plugin token only.
 	m.HandleFunc("GET /api/v1/plugin-hooks/downloader", h.next(Downloader))
 	m.HandleFunc("POST /api/v1/plugin-hooks/downloader", h.answer(Downloader))
@@ -80,10 +108,22 @@ func (h *Handlers) Routes(m *http.ServeMux) {
 	m.HandleFunc("POST /api/v1/plugin-hooks/metadata", h.answer(Metadata))
 	m.HandleFunc("GET /api/v1/plugin-hooks/botcheck", h.next(Botcheck))
 	m.HandleFunc("POST /api/v1/plugin-hooks/botcheck", h.answer(Botcheck))
+	m.HandleFunc("GET /api/v1/plugin-hooks/mediaserver", h.next(MediaServer))
+	m.HandleFunc("POST /api/v1/plugin-hooks/mediaserver", h.answer(MediaServer))
+	if startup.FeatureOn(startup.PluginLists) {
+		m.HandleFunc("GET /api/v1/plugin-hooks/lists", h.next(Lists))
+		m.HandleFunc("POST /api/v1/plugin-hooks/lists", h.answer(Lists))
+	}
 	m.HandleFunc("GET /api/v1/plugin-hooks/import-check", h.next(ImportCheck))
 	m.HandleFunc("POST /api/v1/plugin-hooks/import-check", h.answer(ImportCheck))
 	m.HandleFunc("GET /api/v1/plugin-hooks/subtitles", h.next(Subtitles))
 	m.HandleFunc("POST /api/v1/plugin-hooks/subtitles", h.answer(Subtitles))
+	if startup.FeatureOn(startup.ProcessFiles) {
+		m.HandleFunc("GET /api/v1/plugin-hooks/process", h.next(Process))
+		m.HandleFunc("POST /api/v1/plugin-hooks/process", h.answer(Process))
+	}
+	m.HandleFunc("GET /api/v1/plugin-hooks/release-policy", h.next(ReleasePolicy))
+	m.HandleFunc("POST /api/v1/plugin-hooks/release-policy", h.answerPolicy)
 	// App side.
 	m.HandleFunc("GET /api/v1/plugin-widgets", h.widgets)
 	m.HandleFunc("GET /api/v1/titles/{id}/plugin-sections", h.sections)
@@ -155,7 +195,14 @@ func (h *Handlers) answer(hook string) http.HandlerFunc {
 			Job string `json:"job"`
 			Answer
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, answerMax)).Decode(&in); err != nil || in.Job == "" {
+		body := &turnReader{r: http.MaxBytesReader(w, r.Body, answerMax), free: largeFrom, turns: h.large, ctx: r.Context()}
+		defer body.done()
+		err := json.NewDecoder(body).Decode(&in)
+		if big := (*http.MaxBytesError)(nil); errors.As(err, &big) {
+			webserver.Fail(w, http.StatusRequestEntityTooLarge, "the answer is too large")
+			return
+		}
+		if err != nil || in.Job == "" {
 			webserver.Fail(w, http.StatusBadRequest, `send {"job": "...", "data": ...} or {"job": "...", "error": "..."}`)
 			return
 		}
@@ -164,6 +211,42 @@ func (h *Handlers) answer(hook string) http.HandlerFunc {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// turnReader reads the first free bytes at once and waits for its turn before
+// it reads more, so small answers never wait for large ones.
+type turnReader struct {
+	r     io.Reader
+	free  int
+	turns chan struct{}
+	ctx   context.Context
+	mine  bool
+}
+
+func (t *turnReader) Read(p []byte) (int, error) {
+	if t.mine {
+		return t.r.Read(p)
+	}
+	if t.free > 0 {
+		n, err := t.r.Read(p[:min(len(p), t.free)])
+		t.free -= n
+		return n, err
+	}
+	select {
+	case t.turns <- struct{}{}:
+		t.mine = true
+		return t.r.Read(p)
+	case <-t.ctx.Done():
+		return 0, t.ctx.Err()
+	}
+}
+
+// done gives the turn to the next large answer.
+func (t *turnReader) done() {
+	if t.mine {
+		t.mine = false
+		<-t.turns
 	}
 }
 
@@ -177,7 +260,8 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 // declare reads a plugin's declaration with check and keeps it with set.
-func (h *Handlers) declare(w http.ResponseWriter, r *http.Request, scope string, read func([]byte) error, set func(string)) {
+// check gets the calling plugin's id, so it can check per-plugin rules.
+func (h *Handlers) declare(w http.ResponseWriter, r *http.Request, scope string, read func(id string, b []byte) error, set func(string)) {
 	id, ok := h.pluginWith(w, r, scope)
 	if !ok {
 		return
@@ -186,7 +270,7 @@ func (h *Handlers) declare(w http.ResponseWriter, r *http.Request, scope string,
 	if !ok {
 		return
 	}
-	if err := read(b); err != nil {
+	if err := read(id, b); err != nil {
 		webserver.Fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -196,20 +280,22 @@ func (h *Handlers) declare(w http.ResponseWriter, r *http.Request, scope string,
 
 func (h *Handlers) declareTools(w http.ResponseWriter, r *http.Request) {
 	var v []Tool
-	h.declare(w, r, Scopes[Tools], func(b []byte) (err error) { v, err = CheckTools(b, h.ValidScope); return },
+	h.declare(w, r, Scopes[Tools], func(id string, b []byte) (err error) { v, err = CheckTools(b, h.ValidScope); return },
 		func(id string) { h.Reg.setTools(id, v) })
 }
 
 func (h *Handlers) declarePages(w http.ResponseWriter, r *http.Request) {
 	var v []Page
-	h.declare(w, r, Scopes[Pages], func(b []byte) (err error) { v, err = CheckPages(b); return },
+	h.declare(w, r, Scopes[Pages], func(id string, b []byte) (err error) { v, err = CheckPages(b); return },
 		func(id string) { h.Reg.setPages(id, v) })
 }
 
 func (h *Handlers) declareWidget(w http.ResponseWriter, r *http.Request) {
 	var v Card
-	h.declare(w, r, "pages.home-widget", func(b []byte) (err error) { v, err = CheckCard(b); return },
-		func(id string) { h.Reg.setWidget(id, v) })
+	h.declare(w, r, "pages.home-widget", func(id string, b []byte) (err error) {
+		v, err = CheckCardHost(b, func(host string) bool { return h.HostOK != nil && h.HostOK(id, host) })
+		return
+	}, func(id string) { h.Reg.setWidget(id, v) })
 }
 
 func (h *Handlers) users(w http.ResponseWriter, r *http.Request) {
@@ -259,8 +345,12 @@ func (h *Handlers) stream(w http.ResponseWriter, r *http.Request) {
 // short-lived and names one file by id; every request checks again that the
 // plugin still holds media.stream and the file is still in its folders.
 func (h *Handlers) streamFile(w http.ResponseWriter, r *http.Request) {
-	pl, ref, ok := h.Reg.streams.open(r.PathValue("token"))
-	fid, _ := strconv.ParseInt(ref, 10, 64)
+	at, ok := h.Reg.streams.open(r.PathValue("token"))
+	pl := at.plugin
+	fid, _ := strconv.ParseInt(at.ref, 10, 64)
+	if who, _ := webserver.From(r.Context()); at.person != 0 && at.person != who.UserID {
+		ok = false
+	}
 	if !ok || fid <= 0 || h.StreamFile == nil || !h.Reg.granted(pl, "media.stream") || !mediaFetch(r) || !streamViewer(r) {
 		webserver.Fail(w, http.StatusNotFound, "this link has ended")
 		return
@@ -285,12 +375,47 @@ func (h *Handlers) streamFile(w http.ResponseWriter, r *http.Request) {
 	serveMedia(&stoppable{ResponseWriter: w, ctx: ctx}, r.WithContext(ctx), p)
 }
 
+// widgets serves the Home cards, re-checking every row link against the
+// owner's current website list: a plugin's card is checked only when it
+// sends it, so a host the owner removes (or a plugin that waits on a new
+// host) must not keep its link on Home, the way title sections re-check
+// on every read.
 func (h *Handlers) widgets(w http.ResponseWriter, r *http.Request) {
 	ws := h.Reg.Widgets()
 	if ws == nil {
 		ws = []Widget{}
 	}
+	// Rows are copied before re-checking: blanking a stored link would lose it
+	// for good (the row should keep linking again if the owner approves the
+	// host later), and serves must not race on the stored card.
+	for i := range ws {
+		rows := make([]CardRow, len(ws[i].Rows))
+		copy(rows, ws[i].Rows)
+		for j := range rows {
+			rows[j].Link = h.serveLink(ws[i].Plugin, rows[j].Link)
+		}
+		ws[i].Rows = rows
+	}
 	webserver.WriteJSONNoStore(w, http.StatusOK, map[string]any{"widgets": ws})
+}
+
+// serveLink is one stored row link as served: a page inside HolyArrs
+// passes as stored, and an outside link passes only when the owner still
+// approves its host. Anything else is blanked, keeping the row: a link
+// that no longer parses as a website could not have passed the check at
+// declare. A nil HostOK leaves links as stored.
+func (h *Handlers) serveLink(plugin, link string) string {
+	if link == "" || strings.HasPrefix(link, "/") || h.HostOK == nil {
+		return link
+	}
+	u, err := url.Parse(link)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" {
+		return ""
+	}
+	if !h.HostOK(plugin, strings.ToLower(u.Host)) {
+		return ""
+	}
+	return link
 }
 
 // sections asks every section plugin about one title, briefly; a slow or
@@ -307,7 +432,7 @@ func (h *Handlers) sections(w http.ResponseWriter, r *http.Request) {
 		if err != nil || len(raw) == 0 || string(raw) == "null" {
 			continue
 		}
-		if c, err := CheckCard(raw); err == nil {
+		if c, err := CheckCardHost(raw, func(host string) bool { return h.HostOK != nil && h.HostOK(p, host) }); err == nil {
 			out = append(out, Widget{Plugin: p, Card: c})
 		}
 	}

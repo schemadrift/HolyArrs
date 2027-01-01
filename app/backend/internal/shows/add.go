@@ -131,6 +131,9 @@ func splitShowID(id string) (kind, v string, ok bool) {
 	return "", "", false
 }
 
+// listForAdd is library.ListFolders, replaced in tests.
+var listForAdd = library.ListFolders
+
 // AddShow adds a show by id with its season choice, new-season policy,
 // episode order and details source. Seasons, episodes, a main Version and
 // one Slot per episode are written at once; each Slot starts not out yet
@@ -146,6 +149,12 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 	}
 	if opt.Specials != nil {
 		defs.KeepSpecials = *opt.Specials
+	}
+	if opt.UpgradeOverServer {
+		// Only what the server holds is replaced, matched by season and
+		// episode in the aired order servers number by.
+		opt.Seasons, opt.KeepUpToDate = library.SeasonsAll, nil
+		opt.NewSeasons, opt.EpisodeOrder = "none", library.OrderAired
 	}
 	if opt.Seasons == "" {
 		opt.Seasons = defs.SeasonChoice
@@ -169,6 +178,8 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		return 0, 0, library.ErrBadSeasonChoice
 	case opt.NewSeasons != "all" && opt.NewSeasons != "none":
 		return 0, 0, library.ErrBadNewSeasons
+	case !mediafiles.ValidSeasonFolders(opt.SeasonFolders):
+		return 0, 0, library.ErrBadSeasonFolders
 	case !library.ValidOrder(opt.EpisodeOrder):
 		return 0, 0, library.ErrBadOrder
 	case !metadata.ValidShowSource(opt.Source):
@@ -183,25 +194,13 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 	// up to date: nothing is searched while its files wait to be placed.
 	keep := (opt.KeepUpToDate == nil || *opt.KeepUpToDate) && !opt.SeasonsDiffer
 
-	lf, hands, err := library.TitleFolder(ctx, s.Store, opt.LibraryFolderID, "show", by)
+	lf, hands, turn, err := library.TitleFolder(ctx, s.Store, opt.LibraryFolderID, "show", opt.PickRulesID, s.DownloadFolders(ctx), opt.WhyAdded != "by_hand", by)
 	if err != nil {
 		return 0, 0, err
 	}
+	defer library.DropTurn(turn)
 	if h := library.CheckUse(lf, s.DownloadFolders(ctx)); !hands && !h.Usable() {
 		return 0, 0, &library.FolderError{Health: h}
-	}
-	if len(opt.MoreVersions) > 5 {
-		return 0, 0, library.ErrTooManyVersions
-	}
-	for _, mv := range opt.MoreVersions {
-		if _, err := library.CleanLabel(mv.Label); err != nil {
-			return 0, 0, err
-		}
-		if mv.LibraryFolderID != 0 && mv.LibraryFolderID != lf.ID {
-			if _, err := library.CheckVersionFolder(ctx, db, mv.LibraryFolderID, "show", s.DownloadFolders(ctx)); err != nil {
-				return 0, 0, err
-			}
-		}
 	}
 	sh, err := s.LookupShow(ctx, id, opt.Source)
 	if err != nil {
@@ -213,7 +212,9 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		opt.Source = sh.Source
 	}
 	s.addAirTimes(ctx, &sh)
+	refused := copiedTMDB(sh.IDs)
 	s.fixCopiedTMDB(ctx, &sh)
+	s.fillFromTMDB(ctx, &sh, refused)
 	aliases := s.AnimeAliases(ctx, "show", sh.IDs["tmdb"], sh.Name)
 	ns, err := mediafiles.ReadNaming(ctx, db)
 	if err != nil {
@@ -221,28 +222,79 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 	}
 	var adoptFiles []library.AdoptEpisodeFile
 	if opt.Adopt != nil {
-		adoptFiles = mapEpisodeFiles(library.ListVideosN(lf.Path, opt.Adopt.FolderName, maxShowVideos), sh, opt.EpisodeOrder)
+		adoptFiles = mapEpisodeFiles(library.ListVideosN(lf.Path, opt.Adopt.FolderName, maxShowVideos, showFileNames(sh)...), sh, opt.EpisodeOrder)
 		for i := range adoptFiles {
 			if opt.SeasonsDiffer {
 				adoptFiles[i].Keys, adoptFiles[i].Episodes, adoptFiles[i].Why = nil, []string{}, "the old app numbers this show's seasons differently"
 			}
 		}
 		opt.Adopt.SeasonsDiffer = opt.SeasonsDiffer
-		opt.Adopt.inspected = inspectAdoptFiles(opt.Adopt.LibraryPath, adoptFiles)
+		opt.Adopt.inspected = inspectAdoptFiles(lf.Path, adoptFiles, sh.OriginalLanguage)
+		if opt.SeasonFolders == "" {
+			opt.SeasonFolders = library.SeasonFoldersOnDisk(opt.Adopt.FolderName, adoptFiles)
+		}
+	}
+	// A nil list takes the server's default copies; an empty one is the
+	// caller's own choice of none.
+	if opt.MoreVersions == nil {
+		c := opt.Copies
+		if c == nil {
+			d, err := library.DefaultCopies(ctx, db, "show")
+			if err != nil {
+				return 0, 0, err
+			}
+			c = &d
+		}
+		main := opt.PickRulesID
+		if main == 0 && lf.DefaultPickRules != nil {
+			main = *lf.DefaultPickRules
+		}
+		mv, fourK, ok, err := library.SecondCopy(ctx, db, "show", *c, main, opt.MainFourK || mostlyFourK(opt.Adopt), opt.MainLabel)
+		if err != nil {
+			return 0, 0, err
+		}
+		if ok {
+			opt.MainFourK, opt.MoreVersions = fourK, []library.VersionInput{mv}
+		}
+	}
+	if len(opt.MoreVersions) > 5 {
+		return 0, 0, library.ErrTooManyVersions
+	}
+	for i, mv := range opt.MoreVersions {
+		if _, err := library.CleanLabel(mv.Label); err != nil {
+			return 0, 0, err
+		}
+		if mv.LibraryFolderID == 0 {
+			mv.LibraryFolderID = library.RulesFolder(ctx, db, mv.PickRulesID, "show")
+			opt.MoreVersions[i] = mv
+		}
+		if mv.LibraryFolderID != 0 && mv.LibraryFolderID != lf.ID {
+			if _, err := library.CheckVersionFolder(ctx, db, mv.LibraryFolderID, "show", s.DownloadFolders(ctx)); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	var copies map[[2]int]mediafiles.ServerCopy
+	if opt.UpgradeOverServer {
+		if copies, err = mediafiles.ServerCopies(ctx, db, "show", mediafiles.Title{Kind: "show", SourceIDs: sh.IDs}.TrustedIDs()); err != nil {
+			return 0, 0, err
+		}
+	}
+	// Listing the Library folder can be slow, so it is done before taking
+	// the writer; which folders are taken is still checked inside the write.
+	var onDisk library.FolderList
+	if opt.Adopt == nil {
+		if err := refuseShow(ctx, db, sh.IDs); err != nil {
+			return 0, 0, err
+		}
+		onDisk = listForAdd(lf.Path, mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: sh.Name, Year: max(sh.Year, 0), TMDB: sh.IDs["tmdb"], TVDB: sh.IDs["tvdb"], TVmaze: sh.IDs["tvmaze"], IMDB: sh.IDs["imdb"]}))
 	}
 	now := s.Clock()
 	var t mediafiles.Title
 	var sync ShowSync
 	err = s.Store.Write(ctx, func(tx *sql.Tx) error {
-		if existing, err := library.ShowByIDs(ctx, tx, sh.IDs); err != nil {
+		if err := refuseShow(ctx, tx, sh.IDs); err != nil {
 			return err
-		} else if existing != 0 {
-			return &ShowAlreadyAddedError{TitleID: existing}
-		}
-		if on, err := library.ShowOnNeverAdd(ctx, tx, sh.IDs); err != nil {
-			return err
-		} else if on {
-			return ErrShowNeverAdd
 		}
 		prID := opt.PickRulesID
 		if prID == 0 && lf.DefaultPickRules != nil {
@@ -267,7 +319,7 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		}
 		t = mediafiles.Title{Kind: "show", Aliases: aliases, MetadataSource: opt.Source, EpisodeOrder: &order, KeepUpToDate: keep,
 			NewPartsPolicy: opt.NewSeasons, ReleaseGate: library.GateReleased, MusicTypes: []string{}, WhyAdded: opt.WhyAdded, Artwork: []string{},
-			State: "active", GateDriver: "none", SeasonChoice: &choice, FutureFrom: from, RefreshedAt: &now, Tags: library.TitleTags(lf, opt.Tags)}
+			SeasonFolders: opt.SeasonFolders, State: "active", GateDriver: "none", SeasonChoice: &choice, FutureFrom: from, RefreshedAt: &now, Tags: library.TitleTags(lf, opt.Tags)}
 		applyShow(&t, sh)
 		if _, err := database.Insert(tx, "titles", &t, by); err != nil {
 			return err
@@ -281,24 +333,16 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		if t.Year != nil {
 			year = *t.Year
 		}
-		folder := mediafiles.ShowFolderIn(ns, mediafiles.NameFacts{Title: t.Name, Year: year, TMDB: t.SourceIDs["tmdb"], TVDB: t.SourceIDs["tvdb"], IMDB: t.SourceIDs["imdb"]})
+		var folder string
 		if opt.Adopt != nil {
 			folder = opt.Adopt.FolderName
 		} else {
 			// A folder for this show already on disk under a slightly different
 			// name is used as is, so the scan after the add finds its files.
-			fold := library.FoldsCase(lf.Path)
-			taken := map[string]bool{}
-			if rows, err := tx.QueryContext(ctx, "SELECT folder_name FROM versions WHERE library_folder_id = ?", lf.ID); err == nil {
-				for rows.Next() {
-					var n string
-					if rows.Scan(&n) == nil {
-						taken[library.FolderKey(n, fold)] = true
-					}
-				}
-				rows.Close()
+			var err error
+			if folder, err = onDisk.FindForAdd(ctx, tx, lf.ID, &t, year, library.MainLabelFor(opt.MainFourK, opt.MainLabel), opt.MainFourK); err != nil {
+				return err
 			}
-			folder = library.FindFolder(lf.Path, folder, library.TitleFacts(&t, year), func(d string) bool { return taken[library.FolderKey(d, fold)] })
 		}
 		v := &mediafiles.Version{TitleID: t.ID, Label: library.MainLabelFor(opt.MainFourK, opt.MainLabel), PickRulesID: prID, LibraryFolderID: lf.ID, FolderName: folder, KeepUpToDate: keep, IsMain: true, FourK: opt.MainFourK, AskLine: opt.MainLine, AudioLanguages: library.NewTitleAudio(&lf, opt.Adopt != nil)}
 		if _, err := database.Insert(tx, "versions", v, by); err != nil {
@@ -332,6 +376,19 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 				}
 			}
 		}
+		if opt.UpgradeOverServer {
+			if err := mediafiles.SetUpgradeOverServer(tx, t.ID); err != nil {
+				return err
+			}
+			var rules mediafiles.PickRules
+			if err := database.Get(ctx, tx, "pick_rules", prID, &rules); err != nil {
+				return err
+			}
+			opt.KeepEpisode = func(season, episode int, _ *time.Time) bool {
+				c, ok := copies[[2]int{season, episode}]
+				return ok && !c.GoodEnough(t, rules.Body)
+			}
+		}
 		if keep && opt.KeepEpisode != nil {
 			if err := narrowEpisodesTx(ctx, tx, t.ID, opt.KeepEpisode, by); err != nil {
 				return err
@@ -346,11 +403,18 @@ func (s *Service) AddShow(ctx context.Context, id string, opt ShowAddOptions, by
 		if opt.Adopt == nil {
 			return nil
 		}
-		return adoptEpisodesTx(ctx, tx, t.ID, v.ID, prID, keep, adoptFiles, opt.Adopt, now, by)
+		if err := adoptEpisodesTx(ctx, tx, *v, keep, adoptFiles, opt.Adopt, now, by); err != nil || !opt.KeepHave || !keep {
+			return err
+		}
+		// The episodes a file was adopted for stay kept up to date, so they
+		// get better copies, and so do their seasons (Future turns off a
+		// season with nothing left to air); the other episodes stay off.
+		return keepHaveTx(tx, t.ID, v.ID, false, database.FormatTime(now), library.ActorText(by))
 	})
 	if err != nil {
 		return 0, 0, err
 	}
+	library.KeepTurn(ctx, s.Store, turn)
 	s.CachePoster(ctx, t.ID, sh.Poster, by)
 	added := map[string]any{"why_added": t.WhyAdded, "seasons": opt.Seasons, "new_seasons": opt.NewSeasons, "episode_order": opt.EpisodeOrder,
 		"details_source": opt.Source, "episodes": sync.EpisodesAdded, "wanted": countWanted(ctx, s.Store.Read(), t.ID)}
@@ -374,11 +438,25 @@ type SeasonVersion struct{ PartID, VersionID int64 }
 // episode kept up to date that is looking for a copy, in a show and
 // Version kept up to date, or with a Slot that wants its episode itself.
 func ShowSeasonsToSearch(ctx context.Context, db database.Lister, titleID int64) ([]SeasonVersion, error) {
-	rows, err := db.QueryContext(ctx, `SELECT DISTINCT p.id, s.version_id FROM parts p JOIN items i ON i.part_id = p.id JOIN slots s ON s.item_id = i.id
+	return seasonsToSearch(ctx, db, titleID, "0")
+}
+
+// ShowSeasonsByHand is ShowSeasonsToSearch for a person's search, which also
+// looks for episodes whose files are gone from disk.
+func ShowSeasonsByHand(ctx context.Context, db database.Lister, titleID int64) ([]SeasonVersion, error) {
+	return seasonsToSearch(ctx, db, titleID, mediafiles.GoneSlotSQL)
+}
+
+func seasonsToSearchSQL(also string) string {
+	return `SELECT DISTINCT p.id, s.version_id FROM parts p JOIN items i ON i.part_id = p.id JOIN slots s ON s.item_id = i.id
 		JOIN titles t ON t.id = p.title_id JOIN versions v ON v.id = s.version_id
 		WHERE p.title_id = ? AND t.keep_up_to_date = 1 AND COALESCE(s.keep_up_to_date, v.keep_up_to_date = 1 AND p.keep_up_to_date = 1 AND i.keep_up_to_date = 1) = 1
 		AND i.dropped_at IS NULL
-		AND s.state IN ('wanted', 'better_wanted', 'failed', 'rejected', 'stalled') ORDER BY p.number, s.version_id`, titleID)
+		AND (+s.state IN ('wanted', 'better_wanted', 'failed', 'rejected', 'stalled') OR ` + also + `) ORDER BY p.number, s.version_id`
+}
+
+func seasonsToSearch(ctx context.Context, db database.Lister, titleID int64, also string) ([]SeasonVersion, error) {
+	rows, err := db.QueryContext(ctx, seasonsToSearchSQL(also), titleID)
 	if err != nil {
 		return nil, err
 	}
@@ -411,16 +489,19 @@ func (s *Service) searchShow(ctx context.Context, titleID int64, by domain.Actor
 	return nil
 }
 
+// countWantedSQL starts from the title's items, not from every wanted Slot.
+const countWantedSQL = "SELECT count(*) FROM items i CROSS JOIN slots sl ON sl.item_id = i.id WHERE i.title_id = ? AND sl.state = 'wanted'"
+
 func countWanted(ctx context.Context, db database.Querier, titleID int64) int {
 	var n int
-	_ = db.QueryRowContext(ctx, "SELECT count(*) FROM slots WHERE state = 'wanted' AND item_id IN (SELECT id FROM items WHERE title_id = ?)", titleID).Scan(&n)
+	_ = db.QueryRowContext(ctx, countWantedSQL, titleID).Scan(&n)
 	return n
 }
 
 // SetSeason switches Keep up to date for one season and all its episodes.
 func (s *Service) SetSeason(ctx context.Context, titleID int64, number int, keep bool, by domain.Actor) error {
 	var t mediafiles.Title
-	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+	err := s.Store.Write(ctx, recheckAfter(ctx, &titleID, by, func(tx *sql.Tx) error {
 		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
 			return err
 		}
@@ -439,13 +520,65 @@ func (s *Service) SetSeason(ctx context.Context, titleID int64, number int, keep
 		}
 		_, err := tx.Exec("UPDATE items SET keep_up_to_date = ?, updated_at = ?, updated_by = ? WHERE part_id = ?", keep, ts, who, partID)
 		return err
-	})
+	}))
 	if err != nil {
 		return err
 	}
 	word := map[bool]string{true: "on", false: "off"}[keep]
 	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventSeasonChanged, TitleID: &titleID,
 		Summary: fmt.Sprintf("%s season %d: Keep up to date %s", t.Name, number, word), Data: map[string]any{"season": number, "keep_up_to_date": keep},
+		GroupKey: library.GroupKey(titleID)})
+	return nil
+}
+
+// keepHaveTx keeps the episodes that have a file up to date, with their
+// seasons. versionID 0 counts a file in any Version. With only set, every
+// other episode and season is switched off and Specials stay off, as the
+// old apps' "existing" choice does.
+func keepHaveTx(tx *sql.Tx, titleID, versionID int64, only bool, ts, who string) error {
+	has := "SELECT item_id FROM slots WHERE file_id IS NOT NULL AND (? = 0 OR version_id = ?)"
+	if only {
+		if _, err := tx.Exec(`UPDATE slots SET keep_up_to_date = NULL WHERE keep_up_to_date IS NOT NULL
+			AND item_id IN (SELECT id FROM items WHERE title_id = ? AND kind = 'episode')`, titleID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE items SET keep_up_to_date = CASE WHEN id IN (`+has+`)
+			AND part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season' AND number > 0) THEN 1 ELSE 0 END, updated_at = ?, updated_by = ?
+			WHERE title_id = ? AND kind = 'episode'`, versionID, versionID, titleID, ts, who, titleID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(`UPDATE parts SET keep_up_to_date = CASE WHEN id IN (SELECT part_id FROM items WHERE title_id = ? AND kind = 'episode' AND keep_up_to_date = 1) THEN 1 ELSE 0 END,
+			updated_at = ?, updated_by = ? WHERE title_id = ? AND kind = 'season'`, titleID, ts, who, titleID)
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE items SET keep_up_to_date = 1, updated_at = ?, updated_by = ? WHERE title_id = ? AND kind = 'episode' AND keep_up_to_date = 0
+		AND id IN (`+has+`) AND part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season' AND number > 0)`, ts, who, titleID, versionID, versionID, titleID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE parts SET keep_up_to_date = 1, updated_at = ?, updated_by = ? WHERE title_id = ? AND kind = 'season' AND keep_up_to_date = 0 AND number > 0
+		AND id IN (SELECT part_id FROM items WHERE id IN (`+has+`))`, ts, who, titleID, versionID, versionID)
+	return err
+}
+
+// KeepOnlyHave keeps exactly the episodes that have a file up to date,
+// and their seasons; everything else, Specials included, is switched off.
+// It is the old apps' season pass choice "existing".
+func (s *Service) KeepOnlyHave(ctx context.Context, titleID int64, by domain.Actor) error {
+	var t mediafiles.Title
+	err := s.Store.Write(ctx, recheckAfter(ctx, &titleID, by, func(tx *sql.Tx) error {
+		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
+			return err
+		}
+		if t.Kind != "show" {
+			return library.ErrNotShow
+		}
+		return keepHaveTx(tx, titleID, 0, true, database.FormatTime(s.Clock()), library.ActorText(by))
+	}))
+	if err != nil {
+		return err
+	}
+	s.Emit(ctx, &domain.Event{Actor: by, Kind: domain.EventSeasonChanged, TitleID: &titleID,
+		Summary: t.Name + ": Keep up to date only episodes you have", Data: map[string]any{"keep_up_to_date": "existing"},
 		GroupKey: library.GroupKey(titleID)})
 	return nil
 }
@@ -458,7 +591,7 @@ func (s *Service) KeepEpisodes(ctx context.Context, titleID int64, number int, e
 		return nil
 	}
 	var t mediafiles.Title
-	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+	err := s.Store.Write(ctx, recheckAfter(ctx, &titleID, by, func(tx *sql.Tx) error {
 		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
 			return err
 		}
@@ -488,7 +621,7 @@ func (s *Service) KeepEpisodes(ctx context.Context, titleID int64, number int, e
 		_, err := tx.Exec("UPDATE items SET keep_up_to_date = 1, updated_at = ?, updated_by = ? WHERE part_id = ? AND kind = 'episode' AND json_extract(numbers, '$.episode') IN ("+
 			strings.TrimSuffix(strings.Repeat("?,", len(episodes)), ",")+")", args...)
 		return err
-	})
+	}))
 	if err != nil {
 		return err
 	}
@@ -503,7 +636,7 @@ func (s *Service) KeepEpisodes(ctx context.Context, titleID int64, number int, e
 // to date, and seasons found later are wanted.
 func (s *Service) KeepFuture(ctx context.Context, titleID int64, by domain.Actor) error {
 	var t mediafiles.Title
-	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+	err := s.Store.Write(ctx, recheckAfter(ctx, &titleID, by, func(tx *sql.Tx) error {
 		if err := database.Get(ctx, tx, "titles", titleID, &t); err != nil {
 			return err
 		}
@@ -525,7 +658,7 @@ func (s *Service) KeepFuture(ctx context.Context, titleID int64, by domain.Actor
 		_, err := tx.Exec(`UPDATE parts SET keep_up_to_date = 1, updated_at = ?, updated_by = ? WHERE title_id = ? AND kind = 'season' AND number > 0 AND keep_up_to_date = 0
 			AND id IN (SELECT part_id FROM items WHERE title_id = ? AND kind = 'episode' AND `+ahead+`)`, ts, who, titleID, titleID, ts)
 		return err
-	})
+	}))
 	if err != nil {
 		return err
 	}
@@ -537,7 +670,7 @@ func (s *Service) KeepFuture(ctx context.Context, titleID int64, by domain.Actor
 // SetEpisode switches Keep up to date for one episode.
 func (s *Service) SetEpisode(ctx context.Context, itemID int64, keep bool, by domain.Actor) (mediafiles.Item, error) {
 	var it mediafiles.Item
-	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+	err := s.Store.Write(ctx, recheckAfter(ctx, &it.TitleID, by, func(tx *sql.Tx) error {
 		if err := database.Get(ctx, tx, "items", itemID, &it); err != nil {
 			return err
 		}
@@ -546,7 +679,7 @@ func (s *Service) SetEpisode(ctx context.Context, itemID int64, keep bool, by do
 		}
 		it.KeepUpToDate = keep
 		return database.Update(tx, "items", &it, by)
-	})
+	}))
 	if err != nil {
 		return it, err
 	}
@@ -569,7 +702,7 @@ func (s *Service) SetEpisodeInVersion(ctx context.Context, itemID, versionID int
 	var it mediafiles.Item
 	var sl mediafiles.Slot
 	var v mediafiles.Version
-	err := s.Store.Write(ctx, func(tx *sql.Tx) error {
+	err := s.Store.Write(ctx, recheckAfter(ctx, &it.TitleID, by, func(tx *sql.Tx) error {
 		if err := database.Get(ctx, tx, "items", itemID, &it); err != nil {
 			return err
 		}
@@ -589,7 +722,7 @@ func (s *Service) SetEpisodeInVersion(ctx context.Context, itemID, versionID int
 		sl = slots[0]
 		sl.KeepUpToDate = keep
 		return database.Update(tx, "slots", &sl, by)
-	})
+	}))
 	if err != nil {
 		return it, sl, v, err
 	}
@@ -602,135 +735,6 @@ func (s *Service) SetEpisodeInVersion(ctx context.Context, itemID, versionID int
 		Summary: fmt.Sprintf("%s %s: Keep up to date %s", name, label, word), Data: map[string]any{"item_id": it.ID, "version_id": v.ID, "keep_up_to_date": keep},
 		GroupKey: library.GroupKey(it.TitleID)})
 	return it, sl, v, nil
-}
-
-// SeasonSummary is one season of a show with its episode counts.
-type SeasonSummary struct {
-	Issues       []StatusIssue `json:"-"`
-	Number       int           `json:"number"`
-	Name         string        `json:"name"`
-	KeepUpToDate bool          `json:"keep_up_to_date"`
-	Episodes     int           `json:"episodes"`
-	Aired        int           `json:"aired"`
-	InLibrary    int           `json:"in_library"`    // episodes with a file in the main Version
-	Missing      int           `json:"missing"`       // aired, kept up to date, no file yet
-	BetterWanted int           `json:"better_wanted"` // in the Library, a better copy is sought
-	NotOutYet    int           `json:"not_out_yet"`
-	Kept         int           `json:"kept"`        // episodes whose own Keep up to date switch is on
-	Downloading  int           `json:"downloading"` // a Downloader took a copy (downloading, stalled, importing)
-	Failed       int           `json:"failed"`      // the download failed or its import needs a decision
-	NextAirDate  *time.Time    `json:"next_air_date,omitempty"`
-	NextAirDay   string        `json:"next_air_day,omitempty"` // the show's own air day of that episode
-	Dropped      bool          `json:"dropped,omitempty"`
-}
-
-// Seasons summarises a show's seasons from its episodes and the main
-// Version's Slots.
-func Seasons(ctx context.Context, db database.Lister, titleID int64, now time.Time) ([]SeasonSummary, error) {
-	parts, err := database.Select[mediafiles.Part](ctx, db, "parts", "title_id = ? AND kind = 'season' ORDER BY number", titleID)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]SeasonSummary, 0, len(parts))
-	index := map[int64]int{}
-	for i, p := range parts {
-		out = append(out, SeasonSummary{Number: library.Deref(p.Number), Name: p.Name, KeepUpToDate: p.KeepUpToDate, Dropped: p.DroppedAt != nil})
-		index[p.ID] = i
-	}
-	if len(parts) == 0 {
-		return out, nil
-	}
-	if grouped, err := library.HasEpisodeGroup(ctx, db, titleID); err != nil || grouped {
-		if err != nil {
-			return nil, err
-		}
-		return groupSeasons(ctx, db, titleID, now, parts)
-	}
-	// One query for every season of the show instead of one per season. The
-	// main Version is looked up once (by the show's id), not once per episode.
-	rows, err := db.QueryContext(ctx, `SELECT i.part_id, i.air_date, COALESCE(i.air_day, ''), i.keep_up_to_date, COALESCE(s.state, ''), s.file_id IS NOT NULL, COALESCE(s.last_reason, '') FROM items i
-		LEFT JOIN slots s ON s.item_id = i.id AND s.version_id = (SELECT id FROM versions WHERE title_id = ? ORDER BY is_main DESC, id LIMIT 1)
-		WHERE i.part_id IN (SELECT id FROM parts WHERE title_id = ? AND kind = 'season')`, titleID, titleID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var part int64
-		var air sql.NullString
-		var day string
-		var keep bool
-		var state, reason string
-		var hasFile bool
-		if err := rows.Scan(&part, &air, &day, &keep, &state, &hasFile, &reason); err != nil {
-			return nil, err
-		}
-		idx, ok := index[part]
-		if !ok {
-			continue
-		}
-		out[idx].tally(air, day, keep, state, hasFile, now)
-		out[idx].Issues = addStatusIssue(out[idx].Issues, state, reason)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// tally counts one episode of a season: its air date, its Keep up to date
-// switch, the main Version's Slot state and whether the Slot holds a File.
-// An episode with a File is in the Library whatever its state or air time
-// says (a search or a better copy on the way, an air time later today).
-func (ss *SeasonSummary) tally(air sql.NullString, day string, keep bool, state string, hasFile bool, now time.Time) {
-	ss.Episodes++
-	if keep {
-		ss.Kept++
-	}
-	aired := false
-	if air.Valid {
-		if at, err := time.Parse(database.TimeLayout, air.String); err == nil {
-			if !at.After(now) {
-				aired = true
-				ss.Aired++
-			} else if ss.NextAirDate == nil || at.Before(*ss.NextAirDate) {
-				a := at
-				ss.NextAirDate, ss.NextAirDay = &a, day
-			}
-		}
-	}
-	st := mediafiles.SlotState(state)
-	if hasFile && st != mediafiles.SlotInLibrary && st != mediafiles.SlotBetterWanted {
-		ss.InLibrary++
-		switch st {
-		case mediafiles.SlotNotOutYet, mediafiles.SlotWanted, mediafiles.SlotChosen:
-			return
-		}
-	}
-	switch st {
-	case mediafiles.SlotInLibrary:
-		ss.InLibrary++
-	case mediafiles.SlotBetterWanted:
-		ss.InLibrary++
-		ss.BetterWanted++
-	case mediafiles.SlotNotOutYet:
-		ss.NotOutYet++
-	case mediafiles.SlotDownloading, mediafiles.SlotStalled, mediafiles.SlotImporting:
-		// Only a copy a Downloader took counts as on the way. A chosen Release not
-		// yet confirmed by a Downloader still counts as missing.
-		ss.Downloading++
-	case mediafiles.SlotFailed, mediafiles.SlotNeedsADecision:
-		ss.Failed++
-	case mediafiles.SlotWanted, mediafiles.SlotChosen:
-		// Missing means aired and still without a file, as in Sonarr; a
-		// wanted episode whose air time has not passed is not out yet.
-		switch {
-		case !aired:
-			ss.NotOutYet++
-		case keep:
-			ss.Missing++
-		}
-	}
 }
 
 // narrowEpisodesTx stops keeping up to date every kept episode of a show

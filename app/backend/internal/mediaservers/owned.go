@@ -27,6 +27,8 @@ type ownedRun struct {
 	reading sync.Mutex
 	mu      sync.Mutex
 	stop    context.CancelFunc
+	// copies remembers each server's last quality read (under reading).
+	copies map[int64]copiesRead
 }
 
 // cancel ends a background read, if one is going.
@@ -40,13 +42,14 @@ func (o *ownedRun) cancel() {
 
 // ownsKind says the server kind has libraries that can count as owned.
 func ownsKind(kind string) bool {
-	return kind == "plex" || kind == "jellyfin" || kind == "emby"
+	return kind == "plex" || kind == "jellyfin" || kind == "emby" || kind == "silo"
 }
 
 // ReadOwned reads the owned libraries of every switched-on server and keeps
 // their titles, a whole pass per server: a server that fails keeps the
 // titles of its last whole pass.
 func (l *Linker) ReadOwned(ctx context.Context) error {
+	ctx = background(ctx)
 	l.owned.reading.Lock()
 	defer l.owned.reading.Unlock()
 	ms, err := enabledServers(ctx, l.Store.Read())
@@ -69,6 +72,18 @@ func (l *Linker) ReadOwned(ctx context.Context) error {
 			}
 			log.Printf("media servers: %s: owned titles: %v", m.Name, err)
 			errs = append(errs, fmt.Errorf("%s: %w", m.Name, err))
+			continue
+		}
+		// The qualities are an extra: without them the titles still count,
+		// and the last read ones are kept.
+		if !l.copiesDue(ctx, m, keys) {
+			continue
+		}
+		if err := l.saveCopies(ctx, m, keys); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("media servers: %s: owned qualities: %v", m.Name, err)
 		}
 	}
 	return errors.Join(errs...)
@@ -92,7 +107,7 @@ func (l *Linker) ownedPass(ctx context.Context, m domain.MediaServer, keys []str
 			if !slices.Contains(keys, s.Key) {
 				continue
 			}
-			if err := l.plexWalk(ctx, m, s, func(kind, _, ratingKey string, ids []string) { add(kind, ratingKey, ids) }); err != nil {
+			if err := l.plexWalk(ctx, m, s, func(kind string, it plexItem, ids []string) { add(kind, it.ratingKey, ids) }); err != nil {
 				return nil, err
 			}
 		}
@@ -101,6 +116,19 @@ func (l *Linker) ownedPass(ctx context.Context, m domain.MediaServer, keys []str
 	libs, err := l.Libraries(ctx, m)
 	if err != nil {
 		return nil, err
+	}
+	if m.Kind == "silo" {
+		for _, lib := range libs {
+			typ := map[string]string{"movie": "movie", "show": "series"}[lib.Kind]
+			if typ == "" || !slices.Contains(keys, lib.Key) {
+				continue
+			}
+			kind := lib.Kind
+			if err := l.siloWalk(ctx, m, lib.Key, typ, func(item string, ids []string) { add(kind, item, ids) }); err != nil {
+				return nil, err
+			}
+		}
+		return rows, nil
 	}
 	for _, lib := range libs {
 		itemType := map[string]string{"movie": "Movie", "show": "Series"}[lib.Kind]
@@ -119,6 +147,12 @@ func (l *Linker) ownedPass(ctx context.Context, m domain.MediaServer, keys []str
 // a library on does not wait for the next scheduled read.
 func (l *Linker) ReadOwnedSoon() {
 	if l.Paused {
+		return
+	}
+	l.mu.Lock()
+	stopped := l.stopped
+	l.mu.Unlock()
+	if stopped { // shutting down: Wait would wait for it
 		return
 	}
 	l.owned.mu.Lock()
@@ -163,7 +197,7 @@ func (h *Handlers) pickOwned(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ownsKind(m.Kind) {
-		webserver.Fail(w, http.StatusBadRequest, "only Plex, Jellyfin and Emby libraries can count as owned")
+		webserver.Fail(w, http.StatusBadRequest, "only Plex, Jellyfin, Emby and Silo libraries can count as owned")
 		return
 	}
 	keys := []string{}

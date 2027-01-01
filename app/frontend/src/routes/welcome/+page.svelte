@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
-	import { SetupBar, firstOpen, stepsFor, phaseOf, phasesFor, stepFromName, resumeStep, nextStep, prevStep, type Plan, type Step } from '#lib/setup/index.ts';
+	import { SetupBar, firstOpen, stepsFor, phaseOf, phasesFor, stepFromName, resumeStep, nextStep, prevStep, type Phase, type Plan, type Step } from '#lib/setup/index.ts';
 	import { LinkServers, type Library, type ServerKind } from '#lib/setup/index.ts';
 	import { trailButtons } from '#lib/setup/index.ts';
 	import { createWelcomeParts } from '#lib/setup/index.ts';
@@ -13,7 +13,8 @@
 	import Icon from '#lib/ui/Icon.svelte';
 	import Confirm from '#lib/ui/Confirm.svelte';
 	import PageLoader from '#lib/ui/PageLoader.svelte';
-	import { ConnectBridge } from '#lib/sources/index.ts';
+	import { partOff } from '#lib/mediafiles/index.ts';
+	import { ConnectBridge, SuggestedSites } from '#lib/sources/index.ts';
 	import MoveFlow from '../settings/move/+page.svelte';
 	import { refreshParts } from '#lib/mediafiles/index.ts';
 	import { applyParts } from '#lib/setup/index.ts';
@@ -381,6 +382,8 @@
 	});
 	let linkOpen = $state<ServerKind | null>(null); // Hands-off needs no folders, so that to-do is neither counted nor shown.
 	const todoLeft = $derived(sourcesStep.todo.filter((i) => !(handsOff && i.path === '/settings/library-folders')));
+	// Steps left unset show an empty circle in the step bar, not a tick.
+	const skippedPhases = $derived<Phase[]>(todoLeft.flatMap((i) => (i.path === '/settings/library-folders' ? ['folders'] : i.path === '/settings/downloaders' ? ['downloads'] : i.path === '/settings/sources' ? ['sources'] : [])));
 	const head = $derived(welcomeHead({ firstRun, step, linkOpen, linkSub, chooseSub, importing: bring.importing, importName: bring.headKind ? appName(bring.headKind as AppKind) : '', readOpen: sourcesStep.moveStep === 'read', todo: todoLeft.length, bringFolders: !!bring.pending }));
 </script>
 <svelte:head><title>{head.h} · HolyArrs</title></svelte:head>
@@ -395,7 +398,7 @@
 		<span class="corner"><IconButton icon="chevronLeft" variant="glass" label={t('welcome.back')} onclick={back} disabled={busy} /></span>
 	{/if}
 	{#if firstRun}
-		<SetupBar current={phaseOf(step)} phases={phasesFor(plan)} reach={phaseOf(reached)} onpick={(p) => !busy && go(p as Step)} />
+		<SetupBar current={phaseOf(step)} phases={phasesFor(plan)} reach={phaseOf(reached)} skipped={skippedPhases} onpick={(p) => !busy && go(p as Step)} />
 	{/if}
 	<header class="head">
 		<h1 id="welcome-title" tabindex="-1">{head.h}</h1>
@@ -475,6 +478,7 @@
 				<div class="source"><ConnectBridge onchange={finish.loadBridges} compact kind={tools.srcOpen} imported={tools.srcOpen === 'prowlarr' && sourcesStep.viaProwlarr ? { address: sourcesStep.prowlarrAddr, n: sourcesStep.sources, names: sourcesStep.prowlarrNames, from: (['radarr', 'sonarr', 'lidarr'] as const).filter((k) => (bring.reads[k] ?? []).length).map((k) => appName(k)) } : undefined} /></div>
 			{:else}
 				<BringApps {appName} view="rows" rows={tools.sourceRows} {bring} {busy} />
+				{#if !bring.importBusy && !bring.didImport && !sourcesStep.viaProwlarr && !partOff('sources')}<SuggestedSites compact onadded={sourcesStep.loadSources} />{/if}
 			{/if}
 			{#if error}<p class="form-error" role="alert">{error}</p>{/if}
 			<div class="acts">
@@ -578,10 +582,11 @@
 	.sheet.glass {
 		--pad: clamp(22px, 4vw, 34px);
 		padding: var(--pad);
-		border-radius: 28px;
+		border-radius: calc(28px * var(--radius-scale, 1));
 		background: rgb(14 14 18 / 0.46);
-		-webkit-backdrop-filter: blur(40px) saturate(1.7) brightness(0.72);
-		backdrop-filter: blur(40px) saturate(1.7) brightness(0.72);
+		/* Darker than the sign-in page's: this card has small grey words on it, not just white ones, and they must stay readable over a bright picture. Setup's first steps use the same. */
+		-webkit-backdrop-filter: blur(40px) saturate(1.7) brightness(0.45);
+		backdrop-filter: blur(40px) saturate(1.7) brightness(0.45);
 		border: 1px solid rgb(255 255 255 / 0.07);
 		box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 30px 90px rgb(0 0 0 / 0.55), 0 6px 18px rgb(0 0 0 / 0.35);
 	}
@@ -608,7 +613,7 @@
 	.sheet.glass :global(.ui-settings) { background: transparent; box-shadow: none; border-radius: 0; overflow: visible; } .sheet.glass :global(.ui-settings > header), .sheet.glass :global(.ui-settings > .body) { padding-left: 0; padding-right: 0; }
 	.sheet.glass :global(.ui-settings > header) { padding-top: 0; }
 	/* Its text follows the card's ink, so light mode reads dark. */
-	.sheet.glass :global(.ui-settings) { color: var(--ink); --text: var(--ink); --text-muted: rgb(var(--ink-rgb) / 0.72); --text-faint: rgb(var(--ink-rgb) / 0.55); } .sheet.glass :global(.ui-settings :is(h2, h3, label, legend, .label)) { color: var(--ink); }
+	.sheet.glass :global(.ui-settings) { color: var(--ink); --text: var(--ink); --text-muted: var(--ink-2); --text-faint: rgb(var(--ink-rgb) / 0.55); } .sheet.glass :global(.ui-settings :is(h2, h3, label, legend, .label)) { color: var(--ink); }
 	.sect { display: grid; gap: var(--s-3); min-width: 0; }
 	/* Desktop: no scrolling inside setup. The long steps widen the card and lay their parts side by side. */
 	@media (min-width: 1100px) {
@@ -621,7 +626,7 @@
 	.sheet > :global(.card) {
 		position: relative;
 		border: 0;
-		border-radius: 24px;
+		border-radius: calc(24px * var(--radius-scale, 1));
 		background: var(--surface-1);
 		box-shadow: var(--shadow-card), 0 0 0 1px var(--line);
 		padding: clamp(18px, 4vw, 28px);
@@ -665,7 +670,7 @@
 	.head h1:focus { outline: none; }
 	/* Done with steps left: each one a row that opens its Settings page. */
 	.todo { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-	.todo a, .todo-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 0 16px; border-radius: 14px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: 600 15px/1.2 var(--font-ui); text-decoration: none; }
+	.todo a, .todo-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 0 16px; border-radius: calc(14px * var(--radius-scale, 1)); background: var(--surface-2); border: 1px solid var(--line); color: var(--text); font: 600 15px/1.2 var(--font-ui); text-decoration: none; }
 	@media (hover: hover) { .todo a:hover { border-color: var(--line-strong); } }
 	.todo a:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.todo :global(svg) { color: var(--text-muted); }
@@ -723,7 +728,7 @@
 	/* Labels and hints centre over their fields on every step; typing stays left. */
 	.sheet.glass :global(.field) { text-align: center; }
 	.sheet.glass :global(.field .input) { text-align: start; }
-	.glass :global(.hint), .glass :global(.muted), .glass .hint { color: rgb(var(--ink-rgb) / 0.55); }
+	.glass :global(.hint), .glass :global(.muted), .glass .hint { color: var(--ink-2); }
 	/* Rows: flat, white hairlines. */
 	.glass .todo { border-color: rgb(var(--ink-rgb) / 0.1); }
 	.glass .todo > li { border-color: rgb(var(--ink-rgb) / 0.1); }
@@ -747,9 +752,9 @@
 		/* The one setup card (setup-glass.css): the same box as the sign-in page's setup steps, centred inside the frame. The step's own content scrolls inside it if it ever runs long; the page never does. */
 		.welcome.over-art { width: 100%; min-height: 100dvh; padding: 0; display: grid; place-items: center; }
 		:global(main:has(> .welcome.over-art)) { padding: 0; }
-		/* Title at the same spot as the sign-in page's setup steps: 56 px under the step bar's 20 px margin. */
-		.glass .head { margin: clamp(24px, 4vh, 56px) 0 18px; }
-		.sheet.glass { box-sizing: border-box; width: var(--setup-w); height: var(--setup-h); display: flex; flex-direction: column; overflow: hidden; }
+		/* Title at the same spot as the sign-in page's setup steps (setup-glass.css). */
+		.glass .head { margin: var(--setup-top) 0 18px; }
+		.glass .corner { top: calc(var(--setup-pad) - 2px); } .sheet.glass { box-sizing: border-box; padding-block: var(--setup-pad); width: var(--setup-w); height: var(--setup-h); display: flex; flex-direction: column; overflow: hidden; }
 		.sheet.glass > :global(.card) { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 		/* No big gaps: each step's content is one centred group in the card, at a size that fills it (scales with the window height so 900 px still fits). */
 		.sheet.glass > :global(.card) { display: flex; flex-direction: column; justify-content: flex-start; }

@@ -13,6 +13,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/sources"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/subtitles"
 )
 
 // EpisodeSlot is one episode in one Version.
@@ -24,6 +25,8 @@ type EpisodeSlot struct {
 	StateLabel string `json:"state_label"`
 	Reason     string `json:"reason,omitempty"`
 	FileID     *int64 `json:"file_id,omitempty"`
+	// FileMissing says the disk check recorded that file as missing.
+	FileMissing bool `json:"file_missing,omitempty"`
 	// GoodEnough is the saved flag that stops the search for a better copy.
 	GoodEnough bool `json:"good_enough"`
 	// KeepUpToDate is this Version's own choice for the episode, absent
@@ -37,6 +40,9 @@ type EpisodeSlot struct {
 	// PluginFile is where a plugin finds the file: the folder the owner gave
 	// it and the path inside. Only for a plugin, only when it holds the file.
 	PluginFile *PluginFile `json:"plugin_file,omitempty"`
+	// PluginFileUnknown says the file could not be found on its disk (in
+	// time), which may be away, so it is not known whether the plugin holds it.
+	PluginFileUnknown bool `json:"plugin_file_unknown,omitempty"`
 }
 
 // PluginFile is a file as a plugin finds it: under
@@ -183,9 +189,24 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 			webserver.Internal(w, "api", err)
 			return
 		}
+		shown := make([]*mediafiles.File, len(fs))
 		for i := range fs {
-			files[fs[i].ID] = &fs[i]
+			files[fs[i].ID], shown[i] = &fs[i], &fs[i]
+			if wantFiles {
+				mediafiles.NameAudio(&fs[i])
+			}
 		}
+		if wantFiles {
+			if err := subtitles.AddPresent(r.Context(), db, shown...); err != nil {
+				webserver.Internal(w, "api", err)
+				return
+			}
+		}
+	}
+	gone, err := mediafiles.MissingFileIDs(r.Context(), db, t.ID)
+	if err != nil {
+		webserver.Internal(w, "api", err)
+		return
 	}
 	score := slotScorer(r.Context(), db, t, vs)
 	listed := map[int64]bool{}
@@ -197,11 +218,16 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 	for _, s := range slots {
 		es := EpisodeSlot{ID: s.ID, Version: label[s.VersionID], VersionID: s.VersionID, State: string(s.State), StateLabel: h.StateLabels[s.State], FileID: s.FileID, GoodEnough: s.GoodEnough, KeepUpToDate: s.KeepUpToDate}
 		if s.FileID != nil {
+			es.FileMissing = gone[*s.FileID]
 			f := files[*s.FileID]
 			if wantPoints && f != nil && listed[s.ItemID] {
 				es.Points, es.GoodEnoughPoints = score(*f, s.VersionID)
 			}
 			if wantFiles {
+				if f != nil && f.Group != nil {
+					g := f.ReleaseGroup()
+					f.Group = &g
+				}
 				es.File = f
 			}
 		}
@@ -209,7 +235,7 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 			es.Reason = *s.LastReason
 		}
 		if sources.StuckChoice(s, now) {
-			es.Reason = sources.StuckChoiceReason
+			es.Reason = sources.StuckReason(r.Context(), db, s)
 		}
 		byItem[s.ItemID] = append(byItem[s.ItemID], es)
 	}
@@ -228,7 +254,7 @@ func (h *EpisodeHandlers) listEpisodes(w http.ResponseWriter, r *http.Request) {
 	// Names in the page language. Seasons are asked a few at a time and the
 	// page waits at most seasonWait; a late season is cached for next time.
 	if t.MetadataSource == "tmdb" {
-		localizeEpisodes(r.Context(), h.Metadata, r, t.SourceIDs["tmdb"], out)
+		localizeEpisodes(r.Context(), h.Metadata, r, t.TrustedTMDB(), out)
 	}
 	webserver.WriteJSON(w, http.StatusOK, map[string]any{"episodes": out, "episode_order": t.EpisodeOrder})
 }
@@ -261,7 +287,8 @@ func (h *EpisodeHandlers) setEpisode(w http.ResponseWriter, r *http.Request) {
 		it, one, ver, err = New(h.Lib).SetEpisodeInVersion(r.Context(), id, *body.VersionID, body.KeepUpToDate, actor(r))
 		sl = &one
 	} else {
-		it, err = New(h.Lib).SetEpisode(r.Context(), id, *body.KeepUpToDate, actor(r))
+		// The season and show follow the tick (keep_ticks.go).
+		it, err = New(h.Lib).TickEpisode(r.Context(), id, *body.KeepUpToDate, actor(r))
 	}
 	if errors.Is(err, database.ErrNotFound) {
 		webserver.Fail(w, http.StatusNotFound, "no such episode")
@@ -273,8 +300,13 @@ func (h *EpisodeHandlers) setEpisode(w http.ResponseWriter, r *http.Request) {
 	}
 	v := EpisodeViewOf(it)
 	if sl != nil {
+		gone, err := mediafiles.MissingFileIDs(r.Context(), h.Store.Read(), it.TitleID)
+		if err != nil {
+			webserver.Internal(w, "api", err)
+			return
+		}
 		v.Slots = append(v.Slots, EpisodeSlot{ID: sl.ID, Version: ver.Label, VersionID: sl.VersionID, State: string(sl.State), StateLabel: h.StateLabels[sl.State], FileID: sl.FileID,
-			GoodEnough: sl.GoodEnough, KeepUpToDate: sl.KeepUpToDate})
+			GoodEnough: sl.GoodEnough, KeepUpToDate: sl.KeepUpToDate, FileMissing: sl.FileID != nil && gone[*sl.FileID]})
 	}
 	webserver.WriteJSON(w, http.StatusOK, v)
 }

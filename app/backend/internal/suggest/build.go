@@ -16,7 +16,7 @@ import (
 const MemberBudget = 30
 
 // PoolVersion is the row set a pool was built with; an older pool is rebuilt.
-const PoolVersion = 2
+const PoolVersion = 3
 
 // maxCollections caps how many collections one pool looks up.
 const maxCollections = 8
@@ -101,6 +101,13 @@ type Input struct {
 	// OwnedDecadeGenre counts Library titles per "1990s|Drama".
 	OwnedDecadeGenre map[string]int
 	Household        []HouseholdTitle
+	// Watching says the member's watch history is a signal: the personal view
+	// is on and history is on. Watched holds the kind:tmdb keys they watched.
+	Watching bool
+	Watched  map[string]bool
+	// Ready are Library titles the member has not watched, for the Ready to
+	// watch row (only with Watching).
+	Ready []Item
 	// MyAsks are the member's open asks, newest first.
 	MyAsks           []Item
 	Members          int
@@ -160,6 +167,7 @@ func Build(ctx context.Context, src Source, in Input) (Pool, error) {
 				continue
 			}
 			it.Owned = in.Owned[it.Key()]
+			it.Ready = in.Watching && it.Owned && !in.Watched[it.Key()]
 			out = append(out, it)
 		}
 		return out
@@ -308,6 +316,9 @@ func Build(ctx context.Context, src Source, in Input) (Pool, error) {
 		addRow(Row{ID: TypeNewSeasons, Type: TypeNewSeasons, Items: seasons})
 		addRow(Row{ID: TypeReturning, Type: TypeReturning, Items: allow(in.Returning)})
 	}
+	if in.Watching {
+		addRow(Row{ID: TypeReady, Type: TypeReady, Items: allow(in.Ready)})
+	}
 	best, err := fetch(Request{List: "best", Scope: ScopeShared})
 	soft(err)
 	addRow(Row{ID: TypeBest, Type: TypeBest, Items: best})
@@ -376,7 +387,7 @@ func Build(ctx context.Context, src Source, in Input) (Pool, error) {
 		if nSeedRows == 10 || s.Weight <= 0 {
 			break
 		}
-		if !s.Recent {
+		if !s.Recent || s.NoSimilar {
 			continue
 		}
 		f := Item{TMDBID: s.TMDBID, Kind: s.Kind, Name: s.Name}.Franchise()

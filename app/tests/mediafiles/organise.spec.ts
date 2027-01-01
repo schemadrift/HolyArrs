@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Browser, type Page } from '@playwright/test';
-import { existsSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { makeOldLibrary } from '../fakes/index.mjs';
 import { noSidewaysScroll, owner, signIn, titleAction, libraryTool, openAdvanced } from '../helpers/helpers.ts';
@@ -107,6 +107,21 @@ test('rename: the whole Library preview lists each movie, and skipped files say 
 	await noSidewaysScroll(page);
 });
 
+test('rename: a big plan draws its rows in steps and still renames every file', async () => {
+	const steps = Array.from({ length: 1000 }, (_, i) => ({ file_id: i + 1, title_id: 1, title_name: `Movie ${i}`, origin: 'library', from: `/m/old ${i}.mkv`, to: `/m/New ${i}.mkv` }));
+	const skipped = Array.from({ length: 500 }, (_, i) => ({ file_id: 5000 + i, title_id: 1, title_name: `Skip ${i}`, origin: 'library', from: `/m/skip ${i}.mkv`, skip: 'in use' }));
+	await page.route('**/api/v1/rename', (r) => (r.request().method() === 'GET' ? r.fulfill({ json: { steps: [...steps, ...skipped], plan_hash: 'h' } }) : r.fallback()));
+	await page.goto('/library/rename');
+	const rows = page.getByTestId('rename-step');
+	await expect(rows).toHaveCount(200);
+	await expect(page.getByRole('button', { name: 'Rename 1000 files' })).toBeVisible();
+	await page.getByRole('button', { name: 'Show more (200 of 1000)' }).click();
+	await expect(rows).toHaveCount(400);
+	await page.getByText('500 skipped').click();
+	await expect(page.getByTestId('rename-skip')).toHaveCount(200);
+	await page.unroute('**/api/v1/rename');
+});
+
 test('rename: a plan that changed since the preview renames nothing and says to look again', async () => {
 	// The preview this page shows is made stale, as if a file arrived after it.
 	await page.route('**/api/v1/rename', async (route) => {
@@ -158,40 +173,35 @@ test('delete: the plan shows first, changes with each choice, and files go to th
 test('settings: patterns show a live example, a bad word is caught, and the choices save', async () => {
 	await page.goto('/settings');
 	await page.getByTestId('settings-group').filter({ hasText: 'Library' }).click();
-	await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Naming and files', exact: true }).click();
-	await expect(page.getByRole('heading', { level: 1, name: 'Naming and files' })).toBeVisible();
+	await page.locator('main').getByRole('link', { name: /^Naming/ }).first().click();
+	await expect(page.getByRole('heading', { level: 1, name: 'Naming' })).toBeVisible();
 	const ex = page.getByTestId('naming-example');
 	await expect(ex).toContainText('Dune - Part Two (2024)/Dune - Part Two (2024) 1080p BluRay.mkv');
+	// The "?" at the end of a pattern box opens the words list for it.
+	await page.getByTestId('file-pattern-help').click();
+	await expect(page.locator('details.words').first()).toHaveAttribute('open', '');
 	await page.getByLabel('File name pattern', { exact: true }).fill('{title} [{year}]');
 	await expect(ex).toContainText('Dune - Part Two [2024].mkv');
 	await openAdvanced(page);
-	await page.getByRole('region', { name: 'Movie names' }).getByLabel('A colon in a name becomes').selectOption('remove');
+	await page.getByLabel('A colon in a name becomes').selectOption('remove');
 	await expect(ex).toContainText('Dune Part Two [2024].mkv');
 	await page.getByLabel('File name pattern', { exact: true }).fill('{title} {nope}');
 	await expect(ex.getByRole('alert')).toBeVisible();
 	await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
 	await page.getByLabel('File name pattern', { exact: true }).fill('{title} ({year}) {quality}');
-	await page.getByRole('region', { name: 'Movie names' }).getByLabel('A colon in a name becomes').selectOption('smart');
-	await page.getByLabel('Keep deleted files for (days)').fill('14');
-	await page.getByLabel('Always leave this much free space (MB)').fill('250');
+	await page.getByLabel('A colon in a name becomes').selectOption('smart');
+	await page.getByLabel('Keep deleted files for').fill('14');
+	await page.getByLabel('Always leave this much free space').fill('250');
 	await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
 	await page.getByRole('button', { name: 'Save' }).click();
 	await expect(page.getByText('Naming settings saved')).toBeVisible();
 	await page.reload();
-	await expect(page.getByLabel('Keep deleted files for (days)')).toHaveValue('14');
-	await expect(page.getByLabel('Always leave this much free space (MB)')).toHaveValue('250');
-	// 5.1.7: the folders one Import a library scan reads.
-	await expect(page.getByLabel('Folders read per library scan')).toHaveValue('5000');
-	await page.getByLabel('Folders read per library scan').fill('5');
-	await page.getByRole('button', { name: 'Save' }).click();
-	// The browser holds the form back: under 10 is not a valid number here.
-	expect(await page.getByLabel('Folders read per library scan').evaluate((e) => (e as HTMLInputElement).validity.valid)).toBe(false);
-	// Nothing was saved; put the change back so leaving does not ask first.
-	await page.getByTestId('savebar').getByRole('button', { name: 'Discard' }).click();
-	await page.reload();
-	await expect(page.getByLabel('Folders read per library scan')).toHaveValue('5000');
+	await expect(page.getByLabel('Keep deleted files for')).toHaveValue('14');
+	await expect(page.getByLabel('Always leave this much free space')).toHaveValue('250');
+	// The folders a library scan reads is a fixed default now, not a setting.
+	await expect(page.getByLabel('Folders read per library scan')).toHaveCount(0);
 	await page.getByRole('button', { name: 'Clear', exact: true }).click();
-	await expect(page.getByText('Removing held files')).toBeVisible();
+	await expect(page.getByText('Clearing old files')).toBeVisible();
 });
 
 test('the new screens fit a phone and pass the accessibility scan', async ({ browser }) => {
@@ -274,4 +284,55 @@ test('members see none of it', async ({ browser }) => {
 	const res = await sam.request.get('/api/v1/rename');
 	expect(res.status()).toBe(403);
 	await sam.context().close();
+});
+
+test('import: a folder can be pointed at a movie already in the Library, a single file or an empty folder cannot (#2968)', async ({ browser }) => {
+	const drive = join(tmp, 'second-drive');
+	rmSync(drive, { recursive: true, force: true });
+	mkdirSync(join(drive, 'Quarry copy'), { recursive: true });
+	writeFileSync(join(drive, 'Quarry copy', 'film.mkv'), 'copy');
+	writeFileSync(join(drive, 'Quarry file.mkv'), 'file');
+	mkdirSync(join(drive, 'Quarry notes'));
+	writeFileSync(join(drive, 'Quarry notes', 'film.srt'), 'text');
+	const p = await fresh(browser);
+	await signIn(p, owner());
+	await p.goto('/settings/library-folders');
+	await p.getByRole('button', { name: 'Add a folder' }).click();
+	await p.getByLabel('Folder path').fill(drive);
+	await p.getByRole('textbox', { name: /^Name/ }).fill('Second drive');
+	await p.getByRole('button', { name: 'Add', exact: true }).click();
+	await expect(p.locator('#main .folder').filter({ hasText: 'Second drive' })).toBeVisible();
+
+	await p.goto('/library/import');
+	await p.getByLabel('Library folder').selectOption({ label: `Second drive (${drive})` });
+	await p.getByRole('button', { name: 'Scan', exact: true }).click();
+	const row = (folder: string) => p.getByTestId('import-item').filter({ hasText: folder });
+	const look = p.getByTestId('import-lookup');
+	const found = p.locator('.found li', { hasText: 'Marble Comet (2014)' });
+	const lookUp = async (folder: string) => {
+		await row(folder).getByTestId('import-pick').selectOption({ label: 'Not this one? Look up' });
+		await look.getByRole('textbox').fill('Marble Comet');
+		await look.getByRole('button', { name: 'Look up', exact: true }).click();
+		await expect(found).toContainText('Already in the Library');
+	};
+	await expect(row('Quarry file.mkv')).toBeVisible({ timeout: 30_000 });
+	// Neither a single file nor a folder without a video can be a copy.
+	for (const none of ['Quarry file.mkv', 'Quarry notes']) {
+		await lookUp(none);
+		await expect(found.getByRole('button', { name: 'Use this' })).toHaveCount(0);
+		await p.keyboard.press('Escape');
+		await expect(look).toHaveCount(0);
+	}
+
+	await lookUp('Quarry copy');
+	await found.getByRole('button', { name: 'Use this' }).click();
+	await expect(row('Quarry copy')).toContainText('Already in the Library');
+	await expect(row('Quarry copy').getByRole('checkbox')).toBeChecked();
+	await p.getByRole('button', { name: 'Adopt 1 movie' }).click();
+	await expect(p.getByTestId('adopt-results')).toContainText('1 movie is now in the Library', { timeout: 30_000 });
+	expect(readdirSync(join(drive, 'Quarry copy'))).toEqual(['film.mkv']);
+	await p.goto('/library');
+	await p.getByRole('link', { name: /Marble Comet/ }).first().click();
+	await expect(p.getByText('Second drive').first()).toBeVisible();
+	await p.context().close();
 });

@@ -23,6 +23,7 @@ func (s *Service) event(ctx context.Context, e *domain.Event) {
 		return
 	}
 	s.watchlistPush(ctx, e)
+	s.favouriteBack(ctx, e)
 	if s.Live == nil {
 		return
 	}
@@ -188,23 +189,25 @@ func (s *Service) CheckReady(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	as := []domain.Ask{}
-	own, err := ownCopyLines(ctx, s.Store.Read(), "movie")
-	if err != nil {
-		return 0, err
-	}
-	for _, a := range found {
-		vid, err := copyFor(ctx, s.Store.Read(), *a.TitleID, askTarget(a), own)
+	if len(found) > 0 {
+		own, err := ownCopyLines(ctx, s.Store.Read(), "movie")
 		if err != nil {
 			return 0, err
 		}
-		var n int
-		if vid != 0 {
-			if err := s.Store.Read().QueryRowContext(ctx, copyReadySQL, vid).Scan(&n); err != nil {
+		for _, a := range found {
+			vid, err := copyFor(ctx, s.Store.Read(), *a.TitleID, askTarget(a), own)
+			if err != nil {
 				return 0, err
 			}
-		}
-		if n > 0 {
-			as = append(as, a)
+			var n int
+			if vid != 0 {
+				if err := s.Store.Read().QueryRowContext(ctx, copyReadySQL, vid).Scan(&n); err != nil {
+					return 0, err
+				}
+			}
+			if n > 0 {
+				as = append(as, a)
+			}
 		}
 	}
 	if err := s.applySongPicks(ctx); err != nil {
@@ -255,10 +258,9 @@ func (s *Service) CheckReady(ctx context.Context) (int, error) {
 	return n, nil
 }
 
-// Wait waits for Alerts still being sent (tests and shutdown).
+// Wait waits for Alerts still being sent (tests and shutdown). It must not hold
+// sendMu: work it waits for may still have an alert to send.
 func (s *Service) Wait() {
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
 	s.sending.Wait()
 }
 
@@ -285,11 +287,12 @@ func groupKey(id int64) string { return "ask:" + strconv.FormatInt(id, 10) }
 
 // person is someone who asked, with where Alerts reach them.
 type person struct {
-	ID        int64
-	Name      string
-	Email     string
-	DiscordID string
-	AskedAt   time.Time
+	ID          int64
+	Name        string
+	Email       string
+	DiscordID   string
+	PushoverKey string
+	AskedAt     time.Time
 	// FromWatchlist: they asked (or joined) from their Plex watchlist.
 	FromWatchlist bool
 }
@@ -323,7 +326,7 @@ func (s *Service) people(ctx context.Context, askID int64) ([]person, error) {
 	for rows.Next() {
 		var p person
 		var at string
-		if err := rows.Scan(&p.ID, &p.Name, &p.Email, &p.DiscordID, &at, &p.FromWatchlist); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Email, &p.DiscordID, &p.PushoverKey, &at, &p.FromWatchlist); err != nil {
 			return nil, err
 		}
 		p.AskedAt, _ = time.Parse(database.TimeLayout, at)
@@ -348,16 +351,37 @@ func (s *Service) tell(ctx context.Context, a domain.Ask, people []person, momen
 	if err != nil {
 		log.Printf("asks: messages: %v", err)
 	}
-	m := alerts.Message{Moment: moment, Subject: subject, Text: text}
+	m := askMessage(a, moment, subject, text)
+	m.AskedBy = names(people)
 	for _, p := range people {
-		m.People = append(m.People, alerts.Person{Name: p.Name, Email: p.Email, DiscordID: p.DiscordID})
+		m.People = append(m.People, alerts.Person{Name: p.Name, Email: p.Email, DiscordID: p.DiscordID, PushoverKey: p.PushoverKey})
 	}
 	s.send(ctx, m)
 }
 
-func (s *Service) tellStaff(ctx context.Context, a domain.Ask, by Person) {
-	s.send(ctx, alerts.Message{Moment: alerts.MomentWaiting, Subject: by.Name + " asked for " + label(a),
-		Text: by.Name + " asked for " + label(a) + ". Approve or turn it down on the Requests page."})
+// tellStaff tells the staff a request waits; about is the title's
+// description, when known.
+func (s *Service) tellStaff(ctx context.Context, a domain.Ask, by Person, about string) {
+	m := askMessage(a, alerts.MomentWaiting, by.Name+" asked for "+label(a),
+		by.Name+" asked for "+label(a)+". Approve or turn it down on the Requests page.")
+	m.About = about
+	s.send(ctx, m)
+}
+
+// askMessage is an Alert message about a request, with what its picture is
+// found by.
+func askMessage(a domain.Ask, moment, subject, text string) alerts.Message {
+	m := alerts.Message{Moment: moment, Subject: subject, Text: text, Poster: a.Poster}
+	if a.TitleID != nil {
+		m.TitleID = *a.TitleID
+	}
+	if a.Kind == "artist" {
+		m.ArtistMBID = a.SourceIDs["musicbrainz"]
+		if len(a.Albums) == 1 {
+			m.AlbumMBID = a.Albums[0].MBID
+		}
+	}
+	return m
 }
 
 // send hands the message to the Alerts in the background, so a slow mail

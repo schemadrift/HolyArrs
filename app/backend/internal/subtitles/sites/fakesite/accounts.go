@@ -30,6 +30,13 @@ type OpenSubs struct {
 	Expire bool
 	// Hostile, when set, is the raw body of every search answer.
 	Hostile string
+	// Turn, when set, is the status every search and download answers with,
+	// as when the site throttles the API key or its gateway turns calls away.
+	// TurnSaid is the message sent with it.
+	Turn     int
+	TurnSaid string
+	// RefuseTokens makes every download refuse its token, even a fresh one.
+	RefuseTokens bool
 	// LinkHost, when set, is the host download links point at instead of the
 	// fake itself.
 	LinkHost string
@@ -53,7 +60,8 @@ func (o *OpenSubs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		o.Logins++
 		var in struct{ Username, Password string }
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil || in.Username != o.User || in.Password != o.Pass {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "Error, invalid username/password combination.", "status": 401})
+			// The real site answers a wrong login with 400, not 401 (#1586).
+			writeJSON(w, http.StatusBadRequest, map[string]any{"message": "invalid username/password - remember to use your username and not your email to authenticate", "status": 400})
 			return
 		}
 		o.n++
@@ -63,6 +71,11 @@ func (o *OpenSubs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		o.tokens[tok] = true
 		writeJSON(w, http.StatusOK, map[string]any{"token": tok, "status": 200, "user": map[string]any{"allowed_downloads": o.Quota, "vip": false}})
+	case o.Turn != 0 && (strings.HasSuffix(r.URL.Path, "/subtitles") || strings.HasSuffix(r.URL.Path, "/download")):
+		if strings.HasSuffix(r.URL.Path, "/subtitles") {
+			o.Searches++
+		}
+		writeJSON(w, o.Turn, map[string]any{"message": o.TurnSaid})
 	case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/subtitles"):
 		o.Searches++
 		if o.Hostile != "" {
@@ -77,7 +90,7 @@ func (o *OpenSubs) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			o.Expire = false
 			delete(o.tokens, tok)
 		}
-		if !o.tokens[tok] {
+		if !o.tokens[tok] || o.RefuseTokens {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"message": "token expired"})
 			return
 		}
@@ -161,6 +174,16 @@ type Subdl struct {
 	Downloads int
 	// Hostile, when set, is the raw body of every search answer.
 	Hostile string
+	// Turn, when set, is the status every search and download answers with,
+	// as when the site throttles the API key or its gateway turns calls away.
+	// TurnSaid is the message sent with it.
+	Turn     int
+	TurnSaid string
+	// RefuseTokens makes every download refuse its token, even a fresh one.
+	RefuseTokens bool
+	// AccountLinks makes every link longer than its number, as subdl's are, and
+	// a download need the account.
+	AccountLinks bool
 }
 
 func (s *Subdl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -179,6 +202,10 @@ func (s *Subdl) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.search(w, r)
 	case strings.HasPrefix(r.URL.Path, "/subtitle/"):
+		if s.AccountLinks && r.URL.Query().Get("api_key") != s.Key {
+			writeJSON(w, http.StatusForbidden, map[string]any{"status": false, "error": "Invalid API key"})
+			return
+		}
 		if s.Quota <= 0 {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"status": false, "error": "daily download limit reached"})
 			return
@@ -212,6 +239,10 @@ func (s *Subdl) search(w http.ResponseWriter, r *http.Request) {
 		kind = "episode"
 	}
 	subs := []any{}
+	account := ""
+	if s.AccountLinks {
+		account = "?api_key=" + s.Key
+	}
 	var title string
 	var year int
 	for _, x := range s.Subs {
@@ -226,7 +257,7 @@ func (s *Subdl) search(w http.ResponseWriter, r *http.Request) {
 		}
 		title, year = x.Title, x.Year
 		subs = append(subs, map[string]any{"release_name": x.Release, "name": "SUBDL::" + x.Release + ".zip", "lang": "english",
-			"language": strings.ToUpper(x.Language), "author": x.Uploader, "url": "/subtitle/" + x.ID + ".zip", "season": x.Season,
+			"language": strings.ToUpper(x.Language), "author": x.Uploader, "url": "/subtitle/" + x.ID + ".zip" + account, "season": x.Season,
 			"episode": x.Episode, "hi": x.HearingImpaired, "full_season": false})
 	}
 	if len(subs) == 0 {

@@ -63,6 +63,9 @@
               "never": [
                 ""
               ],
+              "keep": [
+                ""
+              ],
               "blocked_groups": [
                 ""
               ],
@@ -106,7 +109,8 @@
               ],
               "devices": [
                 ""
-              ]
+              ],
+              "release_policy": "s"
             },
             "traits": [
               {
@@ -183,6 +187,7 @@
             "gate_delay_days": 7,
             "episode_order": "s",
             "new_seasons": "s",
+            "season_folders": "s",
             "qualities": {
               "s": "s"
             },
@@ -197,7 +202,10 @@
             "releases": {
               "s": {
                 "name": "s",
-                "group": "s"
+                "group": "s",
+                "flags": [
+                  ""
+                ]
               }
             },
             "history": [
@@ -221,6 +229,15 @@
               "folder": "s",
               "pick_rules": "s",
               "keep_up_to_date": true,
+              "seasons_off": [
+                0
+              ],
+              "episodes_off": [
+                {
+                  "season": 0,
+                  "episode": 0
+                }
+              ],
               "qualities": {
                 "": ""
               },
@@ -229,7 +246,10 @@
               },
               "file": "s",
               "unresolved": "s",
-              "from": "s"
+              "from": "s",
+              "old_episodes": {
+                "": null
+              }
             },
             "file": "s"
           },
@@ -252,6 +272,15 @@
             "release_gate": "s",
             "sync_every_hours": 7
           },
+          "collection": {
+            "source_id": "s",
+            "movies": [
+              {
+                "tmdb": "s",
+                "name": "s"
+              }
+            ]
+          },
           "source": {
             "format": "s",
             "protocol": "s",
@@ -265,10 +294,30 @@
               ]
             },
             "min_seeders": 7,
+            "seed_goal": {
+              "ratio": 0,
+              "minutes": 0,
+              "pack_minutes": 0,
+              "pack_ratio": 0
+            },
             "multi_languages": [
               "s"
             ],
             "priority": 7,
+            "use_for": {
+              "feed": true,
+              "auto_search": true,
+              "hand_search": true
+            },
+            "limits": {
+              "searches_per_window": 7,
+              "grabs_per_window": 7,
+              "window_seconds": 7,
+              "gap_ms": 7,
+              "timeout_ms": 7,
+              "freeleech_only": true,
+              "seed_goal": {}
+            },
             "needs_key": true,
             "on": true,
             "same_as": [
@@ -308,12 +357,17 @@
               {
                 "language": "s",
                 "hearing_impaired": "s",
-                "forced": true
+                "forced": true,
+                "audio": "s"
               }
             ],
+            "shows": true,
             "site_kind": "s",
             "site_url": "s",
-            "needs_account": true
+            "needs_account": true,
+            "search_off": [
+              "s"
+            ]
           },
           "person": {
             "app": "s",
@@ -376,7 +430,8 @@
           },
           "file_rules": {
             "kind": "s",
-            "unkeep_deleted": true
+            "unkeep_deleted": true,
+            "look_again": true
           },
           "turn_down": {
             "kind": "s",

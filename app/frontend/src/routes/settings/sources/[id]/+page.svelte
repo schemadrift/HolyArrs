@@ -8,13 +8,16 @@
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import TestTag from '#lib/ui/TestTag.svelte';
 	import ConnectHelp from '#lib/ui/ConnectHelp.svelte';
-	import { barHeight, ms, opWords, uses, healthTone, healthWord, pausedUntil } from '#lib/sources/index.ts';
-	import type { SourceCall, SourceDay, SourceView } from '#lib/sources/index.ts';
+	import { barHeight, ms, opWords, uses, healthTone, healthWord, pausedUntil, SignInSheet } from '#lib/sources/index.ts';
+	import type { SignInAsk, SourceCall, SourceDay, SourceHealth, SourceView } from '#lib/sources/index.ts';
+	import { recheckSettingsStatus } from '#lib/alerts/index.ts';
+	import { live } from '#lib/core/live.svelte.ts';
+	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { to } from '#lib/core/paths.ts';
 	import { api } from '#lib/core/api.ts';
 	import { plainMessage as message } from '#lib/core/settings.ts';
-	import { ago, words } from '#lib/core/format.ts';
+	import { ago, protocolWord, words } from '#lib/core/format.ts';
 	import { testCount } from '#lib/core/test-tag.ts';
 
 	let src = $state<SourceView | null>(null);
@@ -25,17 +28,26 @@
 	let trying = $state(false);
 	let tried = $state<{ ok: boolean; text: string; extra?: string; hover?: string } | null>(null);
 
-	async function tryNow() {
+	// What the site asks of the person before it signs in, as on the list of Indexers.
+	let signIn = $state<{ ask: SignInAsk | null; failed: string } | null>(null);
+
+	async function tryNow(said?: { step: string; answer: string; code: string }) {
 		if (!src) return;
 		trying = true;
+		const inWindow = !!signIn;
 		try {
-			const r = await api.post<{ ok: boolean; text: string; ms: number }>(`/sources/${src.id}/try`);
+			const r = await api.post<{ ok: boolean; text: string; ms: number; sign_in?: SignInAsk }>(`/sources/${src.id}/${said ? 'test' : 'try'}`, said ? { sign_in: said } : undefined);
+			// Once closed, the window stays closed.
+			if (r.sign_in && !!signIn === inWindow) signIn = { ask: r.sign_in, failed: '' };
+			else if (signIn) signIn = r.ok ? null : { ask: null, failed: r.text };
 			tried = { ok: r.ok, text: r.text, hover: r.ok ? `${r.text} (${ms(r.ms)})` : '', extra: r.ok ? testCount(r.text) : '' };
 		} catch (e) {
 			tried = { ok: false, text: message(e) };
+			if (signIn) signIn = { ask: null, failed: message(e) };
 		} finally {
 			trying = false;
 			await load();
+			void recheckSettingsStatus('source');
 		}
 	}
 
@@ -55,6 +67,14 @@
 		load();
 	});
 
+	onMount(() => live.on('source', (data) => {
+		const event = data as { id?: number; health?: SourceHealth };
+		if (!trying && src && event?.id === src.id) {
+			if (event.health?.state === 'working' && tried && !tried.ok) tried = null;
+			void load();
+		}
+	}));
+
 	const most = $derived(Math.max(0, ...days.map((d) => d.calls)));
 	const slowest = $derived(Math.max(0, ...days.map((d) => d.avg_ms)));
 	const totals = $derived({
@@ -63,18 +83,25 @@
 		grabs: days.reduce((n, d) => n + d.grabs, 0)
 	});
 	const dayLabel = (d: string) => new Date(d + 'T12:00:00Z').toLocaleDateString(appLocale(), { month: 'short', day: 'numeric' });
+	// A failed call's kind (sources/client.go Kind*), in the app's language; an unknown kind reads as the server wrote it.
+	const kindKeys: Record<string, string> = { down: 'down', rate_limited: 'rateLimited', login_refused: 'loginRefused', broken_definition: 'brokenDefinition', blocked: 'blocked', failed: 'failed' };
+	const kindWord = (k: string) => (kindKeys[k] ? t(`settings.sourceDetail.kind.${kindKeys[k]}`) : words(k));
 </script>
+
+{#if signIn && src}
+	<SignInSheet name={src.name} ask={signIn.ask} failed={signIn.failed} busy={trying} onanswer={(step, answer, code) => tryNow({ step, answer, code })} onagain={() => tryNow()} onclose={() => (signIn = null)} />
+{/if}
 
 <svelte:head><title>{t('settings.sourceDetail.pageTitle', { name: src?.name ?? t('settings.sourceDetail.source') })} · HolyArrs</title></svelte:head>
 
 <PageHeader
 	back={{ href: to('/settings/sources'), label: t('settings.sourceDetail.sources') }}
 	title={src?.name ?? t('settings.sourceDetail.source')}
-	subtitle={src ? t('settings.sourceDetail.subtitle', { format: src.format === 'rss' ? 'RSS' : words(src.format), protocol: words(src.protocol), priority: src.priority, uses: uses(src) }) : undefined}
+	subtitle={src ? t('settings.sourceDetail.subtitle', { format: src.format === 'rss' ? 'RSS' : src.format === 'site' ? t('settings.sources.badgeBuiltIn') : words(src.format), protocol: protocolWord(src.protocol), priority: src.priority, uses: uses(src) }) : undefined}
 >
 	{#snippet actions()}
 		{#if src}
-			{#if src.state === 'paused'}<Button type="button" disabled={trying} aria-busy={trying} onclick={tryNow} data-testid="source-try">{t('settings.sourceDetail.tryNow')}</Button>{/if}
+			{#if src.state === 'paused'}<Button type="button" disabled={trying} aria-busy={trying} onclick={() => tryNow()} data-testid="source-try">{t('settings.sourceDetail.tryNow')}</Button>{/if}
 			<span class="chip {healthTone(src.health)}" data-testid="health-state">{healthWord(src.health)}</span>
 		{/if}
 	{/snippet}
@@ -91,7 +118,7 @@
 		<div class="card tile">
 			<span class="label">{t('settings.sourceDetail.state')}</span>
 			<span class="big">{healthWord(src.health)}</span>
-			<span class="xs muted">{[serverWords(src.health.text), pausedUntil(src.health) ? `${pausedUntil(src.health)}.` : ''].filter(Boolean).join(' ')}</span>
+			<span class="xs muted" data-testid="source-text">{[serverWords(src.health.text), pausedUntil(src.health) ? `${pausedUntil(src.health)}.` : ''].filter(Boolean).join(' ')}</span>
 			{#if tried}<span class="testline" data-testid="source-tried"><TestTag ok={tried.ok} text={tried.text} hover={tried.hover} extra={tried.extra} />{#if !tried.ok}<span class="xs bad-text">{serverWords(tried.text)}<ConnectHelp text={tried.text} /></span>{/if}</span>{/if}
 		</div>
 		<div class="card tile">
@@ -171,7 +198,7 @@
 							<tr data-testid="call">
 								<td>{ago(c.at)}</td>
 								<td>{opWords[c.op] ?? c.op}</td>
-								<td class:bad-text={!c.ok}>{c.ok ? t('settings.sourceDetail.answeredCell') : words(c.error_kind || 'failed')}</td>
+								<td class:bad-text={!c.ok}>{c.ok ? t('settings.sourceDetail.answeredCell') : kindWord(c.error_kind || 'failed')}</td>
 								<td>{ms(c.ms)}</td>
 							</tr>
 						{/each}
@@ -216,7 +243,7 @@
 		display: inline-block;
 		width: 10px;
 		height: 10px;
-		border-radius: 2px;
+		border-radius: calc(2px * var(--radius-scale, 1));
 		margin: 0 4px 0 8px;
 		vertical-align: middle;
 	}
@@ -288,7 +315,7 @@
 	}
 	.calls-table th,
 	.calls-table td {
-		text-align: left;
+		text-align: start;
 		padding: var(--s-2) var(--s-2);
 		overflow-wrap: anywhere;
 		border-bottom: 1px solid var(--line);

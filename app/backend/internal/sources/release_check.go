@@ -116,14 +116,13 @@ func (s *Searcher) HandleCheck(ctx context.Context, r *jobs.Run) error {
 		return fmt.Errorf("pick rules %d: %w", rulesID, err)
 	}
 	c.ti, c.ver.PickRulesID, c.listing = ti, rulesID, true
-	q := Query{Title: ti.Name, IMDb: ti.SourceIDs["imdb"], Aliases: ti.Aliases}
+	q := Query{Title: ti.SearchName(), IMDb: ti.SourceIDs["imdb"], Aliases: ti.SearchAliases()}
 	if ti.Year != nil {
 		q.Year = *ti.Year
 	}
 	q.TMDb, _ = strconv.Atoi(ti.SourceIDs["tmdb"])
 	q.other = s.nameAsk(ctx, ti, true)
-	wanted, english := wantedNames(ti, nil, s.titleLanguage(ctx))
-	withWanted(&q, wanted, english)
+	s.addNames(ctx, &q, ti, nil)
 	q.drops = &dropTally{}
 	all, failures, answered, skipped, note, err := s.askAll(ctx, r, q, true, false, ti, 0, c.pr.Body.Tags)
 	if err != nil {
@@ -154,6 +153,9 @@ func (s *Searcher) HandleCheck(ctx context.Context, r *jobs.Run) error {
 		}
 		x := domain.Release{ID: int64(i + 1), SourceID: f.src.ID, Name: f.item.Title, Protocol: f.item.Protocol, Size: f.item.Size,
 			Seeders: f.item.Seeders, Peers: f.item.Peers, State: "judged", FoundBy: "hand_search", Parsed: toMap(rels[i].Parse), Verdict: toMap(v)}
+		if rels[i].WholeMinutes > 0 {
+			x.Parsed[runtimeKey] = rels[i].WholeMinutes
+		}
 		if !f.item.Published.IsZero() {
 			p := f.item.Published
 			x.PublishedAt = &p
@@ -178,6 +180,18 @@ func (s *Searcher) CheckResult(jobID int64) ([]ReleaseView, bool) {
 		return nil, false
 	}
 	return r.views, true
+}
+
+// CheckRelease is one release a check found, as a Release that is not
+// stored: its Source, name, protocol and link. False when the check is not
+// kept or has no such release.
+func (s *Searcher) CheckRelease(jobID, releaseID int64) (domain.Release, bool) {
+	r, ok := s.checks.get(jobID)
+	if !ok || releaseID < 1 || releaseID > int64(len(r.all)) {
+		return domain.Release{}, false
+	}
+	f := r.all[releaseID-1]
+	return domain.Release{SourceID: f.src.ID, Name: f.item.Title, LinkRef: cleanLink(f.item.Link, f.keys), Protocol: f.item.Protocol}, true
 }
 
 // CheckPick stores one checked release for the added movie's Slot whose

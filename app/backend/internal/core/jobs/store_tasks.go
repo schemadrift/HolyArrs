@@ -15,12 +15,15 @@ func Schedules(ctx context.Context, db *sql.DB) ([]Schedule, error) {
 	return database.Select[Schedule](ctx, db, "schedules", "1 = 1 ORDER BY kind")
 }
 
+// lastFinishedSQL answers from the jobs_finished index.
+const lastFinishedSQL = `SELECT started_at, ended_at FROM jobs WHERE kind = ? AND state IN ('done', 'failed', 'cancelled')
+		ORDER BY id DESC LIMIT 1`
+
 // LastFinished reads the start and end of a kind's newest finished Job, as
 // the Schedules page reads it. Both are "" when it never ran.
 func LastFinished(ctx context.Context, db *sql.DB, kind string) (started, ended string, err error) {
 	var s, e sql.NullString
-	err = db.QueryRowContext(ctx, `SELECT started_at, ended_at FROM jobs WHERE kind = ? AND state IN ('done', 'failed', 'cancelled')
-		ORDER BY id DESC LIMIT 1`, kind).Scan(&s, &e)
+	err = db.QueryRowContext(ctx, lastFinishedSQL, kind).Scan(&s, &e)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", nil
 	}
@@ -68,4 +71,9 @@ func LiveOf(ctx context.Context, db *sql.DB, kind string) ([]LiveJob, error) {
 		out = append(out, j)
 	}
 	return out, rows.Err()
+}
+
+// QueuedSlotSearches lists pending searches for clients waiting for a replacement.
+func QueuedSlotSearches(ctx context.Context, db *sql.DB) ([]Job, error) {
+	return database.Select[Job](ctx, db, "jobs", "state = 'queued' AND kind = ? ORDER BY id LIMIT 500", KindSearchSlot)
 }

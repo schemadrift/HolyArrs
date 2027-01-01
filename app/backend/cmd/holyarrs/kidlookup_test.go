@@ -59,7 +59,7 @@ func kidCtx(id int64) context.Context {
 // ratings; the rest stay hidden.
 func TestKidRatingLookupsCappedPerRequest(t *testing.T) {
 	a, _ := newRatingAPI(t)
-	got := a.kidAllowed(kidCtx(5), "PG", unknownRefs(7000, 40), 0)
+	got := a.kidAllowed(kidCtx(5), metadata.View{Max: "PG"}, unknownRefs(7000, 40), 0)
 	if c := rateCalls.Load(); c != mediafiles.RatingLookupsPerRequest {
 		t.Fatalf("%d lookups in one request, want %d", c, mediafiles.RatingLookupsPerRequest)
 	}
@@ -73,16 +73,16 @@ func TestKidRatingLookupsCappedPerRequest(t *testing.T) {
 func TestKidRatingLookupBudgetPerPerson(t *testing.T) {
 	a, _ := newRatingAPI(t)
 	for i := range 5 {
-		got := a.kidAllowed(kidCtx(5), "PG", unknownRefs(10000+100*i, 24), 0)
+		got := a.kidAllowed(kidCtx(5), metadata.View{Max: "PG"}, unknownRefs(10000+100*i, 24), 0)
 		if slices.Contains(got, false) {
 			t.Fatalf("request %d: %v", i, got)
 		}
 	}
-	got := a.kidAllowed(kidCtx(5), "PG", unknownRefs(20000, 24), 0)
+	got := a.kidAllowed(kidCtx(5), metadata.View{Max: "PG"}, unknownRefs(20000, 24), 0)
 	if slices.Contains(got, true) || rateCalls.Load() != 120 {
 		t.Fatalf("over budget: %d lookups, allowed %v", rateCalls.Load(), got)
 	}
-	if got := a.kidAllowed(kidCtx(6), "PG", unknownRefs(30000, 3), 0); slices.Contains(got, false) {
+	if got := a.kidAllowed(kidCtx(6), metadata.View{Max: "PG"}, unknownRefs(30000, 3), 0); slices.Contains(got, false) {
 		t.Fatalf("another person: %v", got)
 	}
 }
@@ -92,8 +92,8 @@ func TestKidRatingLookupBudgetPerPerson(t *testing.T) {
 func TestKidRatingLightLookupsOwnCache(t *testing.T) {
 	a, l := newRatingAPI(t)
 	a.discover.Put("details|movie|1", discover.Entry{At: time.Now(), Details: &metadata.Details{}})
-	a.kidAllowed(kidCtx(5), "PG", unknownRefs(7000, 10), 0)
-	a.kidAllowed(kidCtx(5), "PG", unknownRefs(7000, 10), 0)
+	a.kidAllowed(kidCtx(5), metadata.View{Max: "PG"}, unknownRefs(7000, 10), 0)
+	a.kidAllowed(kidCtx(5), metadata.View{Max: "PG"}, unknownRefs(7000, 10), 0)
 	if c := l.calls.Load(); c != 0 {
 		t.Fatalf("%d Details lookups for ratings", c)
 	}
@@ -145,7 +145,7 @@ func TestKidExploreNotCachedForOthers(t *testing.T) {
 		who   *signedIn
 		cache string
 	}{{k.kai, "private, no-cache"}, {k.ana, ""}} {
-		for _, p := range []string{"/api/v1/discover?row=trending", "/api/v1/metadata/movie/4101"} {
+		for _, p := range []string{"/api/v1/discover?row=trending", "/api/v1/metadata/movie/4101", "/api/v1/titles/lookup?term=any", "/api/v1/shows/lookup?term=any"} {
 			resp, err := c.who.c.Get(k.srv.URL + p)
 			if err != nil {
 				t.Fatal(err)
@@ -154,7 +154,8 @@ func TestKidExploreNotCachedForOthers(t *testing.T) {
 			if resp.StatusCode != 200 || resp.Header.Get("Vary") != "Cookie, Authorization, X-HolyArrs-Language, Accept-Language" {
 				t.Errorf("%s: %d, Vary %q", p, resp.StatusCode, resp.Header.Get("Vary"))
 			}
-			if c.cache != "" && resp.Header.Get("Cache-Control") != c.cache {
+			// The name lookups only vary; they set no cache rule of their own.
+			if c.cache != "" && !strings.Contains(p, "/lookup") && resp.Header.Get("Cache-Control") != c.cache {
 				t.Errorf("kid %s: Cache-Control %q", p, resp.Header.Get("Cache-Control"))
 			}
 		}

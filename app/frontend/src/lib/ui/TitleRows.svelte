@@ -28,7 +28,8 @@
 		quickAsk: QuickAsk,
 		onasked,
 		onadded,
-		ownAsk
+		ownAsk,
+		complete = true
 	}: {
 		kind: InfoKind;
 		tmdb: string | null | undefined;
@@ -43,6 +44,8 @@
 		onadded?: (titleId: number) => void;
 		/** This page's own movie, when it is already requested by this person. */
 		ownAsk?: AskState;
+		/** False while the metadata server is down: the rows load again once it answers. */
+		complete?: boolean;
 	} = $props();
 
 	type Pair = { c: ExploreCard; item: ProviderItem };
@@ -86,26 +89,40 @@
 		return pairsOf(withLead, 'with-lead').filter((p) => !seen.has(p.c.key.replace(/^with-lead-/, '')));
 	});
 
+	// Read as values: a parent that replaces its copy of the title would otherwise rerun the loads below and blank the details.
+	const sameKind = $derived(kind);
+	const sameTmdb = $derived(tmdb);
+	const answered = $derived(complete);
+	// The page asks for its own details again after a failure; so do the rows, once.
+	const askTwice = <T,>(path: string, signal: AbortSignal): Promise<T> =>
+		api.get<T>(path, signal).catch(async (e) => {
+			if (e?.status >= 400 && e.status < 500) throw e;
+			await new Promise((r) => setTimeout(r, 1500));
+			if (signal.aborted) throw e;
+			return api.get<T>(path, signal);
+		});
 	// Details load again whenever the title changes; the old request is cancelled.
 	$effect(() => {
-		const k = kind;
-		const t = tmdb;
+		const k = sameKind;
+		const t = sameTmdb;
+		void answered;
 		info = null;
 		if (!t) return;
 		const ctl = new AbortController();
-		api.get<Record<string, unknown>>(metaPath(k, t), ctl.signal)
+		askTwice<Record<string, unknown>>(metaPath(k, t), ctl.signal)
 			.then((raw) => (info = readInfo(k, t, raw)))
 			.catch(() => {
 			});
 		return () => ctl.abort();
 	});
 	$effect(() => {
-		const k = kind;
-		const t = tmdb;
+		const k = sameKind;
+		const t = sameTmdb;
+		void answered;
 		moreFrom = null;
 		if (!t) return;
 		const ctl = new AbortController();
-		api.get<{ person?: string; items?: ProviderItem[] }>(`/metadata/${k}/${encodeURIComponent(t)}/more-from`, ctl.signal)
+		askTwice<{ person?: string; items?: ProviderItem[] }>(`/metadata/${k}/${encodeURIComponent(t)}/more-from`, ctl.signal)
 			.then((r) => (moreFrom = { person: r.person ?? '', items: r.items ?? [] }))
 			.catch(() => {
 			});
@@ -203,7 +220,7 @@
 
 <style>
 	.stream { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 6px; padding: 0; list-style: none; }
-	.stream li { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 12px 4px 4px; border-radius: 999px; background: var(--surface-2); font: var(--t-callout); font-weight: 500; }
-	.stream img { width: 32px; height: 32px; border-radius: 8px; object-fit: cover; }
+	.stream li { display: inline-flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 12px 4px 4px; border-radius: var(--r-pill); background: var(--surface-2); font: var(--t-callout); font-weight: 500; }
+	.stream img { width: 32px; height: 32px; border-radius: calc(8px * var(--radius-scale, 1)); object-fit: cover; }
 	.all-wide { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 18px 14px; margin: 0; padding: 0; list-style: none; }
 </style>

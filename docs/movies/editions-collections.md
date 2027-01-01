@@ -16,13 +16,29 @@ Each Version of a movie asks for its own edition. One movie can have a Theatrica
 
 You should see the edition on the Version. Searches for that Version look for that cut, and imports check it again before HolyArrs places the file. A Version with no edition takes any cut.
 
+An upgrade keeps the cut already in place. If the copy in place names a cut, such as Director's Cut, a new file that does not name the same cut waits under **Review**. Remastered, Theatrical and Criterion name the cut a plain release already has, so a copy named any of them does not stop an upgrade.
+
 Upgrading HolyArrs does not relabel existing Versions or files as theatrical.
+
+## Send each Version to its own downloader or category
+
+A movie or show Version can have its own Downloader, its own category, or both. For example, an HD Version and a 4K Version can go to two qBittorrent instances, or to one instance under two categories with their own save paths.
+
+1. Add your Downloaders under **Settings > Downloaders**.
+2. For a movie, open the actions menu on a Version and choose **Download settings**. For a show, press **Change** on the Version. You can also set both while adding a Version.
+3. Under **Download with**, choose a Downloader. **Automatic** uses the usual Indexer, title tags and Downloader priority.
+4. Under **Category**, type a category. Leave it empty to use the Downloader's own category.
+5. Save.
+
+A Version's Downloader takes priority over a Downloader set on the Indexer. It only applies to downloads it can handle: a torrent Downloader has no say over Usenet releases. If the chosen Downloader is down, HolyArrs waits and does not send to another one.
+
+qBittorrent makes a new category itself. In SABnzbd and NZBGet, make the category there first. A Downloader's "after import" category still applies once the download is imported.
 
 ## Keep a 3D copy with a second Version
 
 You do not need a second HolyArrs for 3D. One Version of a movie can take only 3D releases, with its own folder, searches and upgrades. Your other Versions keep blocking 3D, so they never grab it by mistake.
 
-1. Open **Settings > Pick rules**, open the rules your movies use and press **Make a copy**. Name the copy, for example 3D.
+1. Open **Settings > Quality Rules**, open the rules your movies use and press **Make a copy**. Name the copy, for example 3D.
 2. Under **Must have**, add **3D**. The built-in rules list 3D under **Never**; adding it to **Must have** takes it out of **Never**.
 3. Check **Size**. 3D releases are often bigger than normal ones, so raise the largest size if it is low. Save.
 4. Open the movie and press **Add a Version**.
@@ -37,8 +53,11 @@ A collection is a movie series, such as every Dune film. HolyArrs groups movies 
 
 1. Open **Library** and pick **Movies**.
 2. Open the sort and filter panel and turn on **Group by collection**.
+3. To see the movies you lack too, turn on **Show missing movies** in the same panel and use any view but **Posters**.
 
-You should see each collection with its movies under it. To see one collection, pick it under **Collection** in the same panel.
+You should see each collection with its movies under it, and with step 3 the movies you lack; **Add all** adds that collection's, and **Add all missing** at the top of the Library adds every collection's. To see one collection, pick it under **Collection** in the same panel.
+
+Turn on **Keep complete** next to a collection's missing movies to have HolyArrs add its released movies you don't have, once a day. They go to the folder and Quality Rules of the collection's movie you added last and are searched for at once. A movie you removed or put on the Never-add list is not added.
 
 ## Remove a collection
 
@@ -70,6 +89,8 @@ HolyArrs records your choice. It skips no other check.
 ### Names for your media server
 
 New files with a known edition get the Plex edition tag in the name, for example `{edition-Director's Cut}`. Existing files keep their names until you [rename them](organise.md#rename-files).
+
+HolyArrs reads the tag too, on a file or on its movie folder: the text inside is the edition, as written. Files already in your library get it at the next library rescan.
 
 Plex has its own rules for showing editions. Jellyfin and Emby group versions differently and may not show the tag as a separate edition.
 

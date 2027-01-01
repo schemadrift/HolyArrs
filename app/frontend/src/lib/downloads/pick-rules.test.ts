@@ -10,6 +10,7 @@ import {
 	checkBody,
 	checkOwnTrait,
 	checkSizeTrait,
+	copyBody,
 	copyName,
 	fieldKey,
 	gbPerHour,
@@ -63,6 +64,7 @@ describe('traits', () => {
 		expect(traitLabel('hardcoded_subs')).toBe('Subtitles burned into the picture');
 		expect(traitLabel('dv_no_fallback')).toBe('Dolby Vision without an HDR10 backup');
 		expect(traitLabel('sdr_4k')).toBe('4K without HDR (SDR)');
+		expect(traitLabel('h264_4k')).toBe('4K in H.264 (often upscaled)');
 		expect(traitLabel('plays_on')).toBe('Needs converting on your devices');
 		expect(traitLabel('cd_source')).toBe('Ripped from a CD');
 		expect(traitLabel('sample')).toBe('Only a short sample');
@@ -389,6 +391,12 @@ describe('server fields', () => {
 		expect(copyName('Standard')).toBe('Standard copy');
 		expect(copyName('x'.repeat(199))).toHaveLength(200);
 	});
+
+	it('unlinks a copy from the profile it was imported from', () => {
+		const from = { ...blankBody('movie'), synced: { from: 'import', app: 'radarr', profile_id: 'radarr:host:1', name: 'HD', at: '' } } satisfies PickRulesBody;
+		expect(copyBody(from).synced).toMatchObject({ from: 'import', profile_id: '' });
+		expect(from.synced?.profile_id).toBe('radarr:host:1');
+	});
 });
 
 describe('your own traits', () => {
@@ -444,6 +452,11 @@ describe('devices', () => {
 });
 
 describe('moveTrait', () => {
+	it('keeps Never and Keep apart, and leaves Must have beside Keep', () => {
+		expect(moveTrait({ must_have: [], never: ['atmos'], keep: [] }, 'keep', 'atmos')).toEqual({ must_have: [], never: [], keep: ['atmos'] });
+		expect(moveTrait({ must_have: ['atmos'], never: [], keep: ['atmos'] }, 'never', 'atmos')).toEqual({ must_have: [], never: ['atmos'], keep: [] });
+		expect(moveTrait({ must_have: ['atmos'], never: [] }, 'keep', 'atmos')).toEqual({ must_have: ['atmos'], never: [], keep: ['atmos'] });
+	});
 	it('moves a trait out of Never when it is added to Must have', () => {
 		expect(moveTrait({ must_have: [], never: ['sample', '3d'] }, 'must_have', '3d')).toEqual({ must_have: ['3d'], never: ['sample'] });
 	});

@@ -16,7 +16,7 @@
 	type Choice = PlexChoice;
 
 	let { kind, busy = $bindable(false), onnext }: { kind: ServerKind; busy?: boolean; onnext: (libs: Library[]) => void } = $props();
-	const word = $derived({ plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby' }[kind]);
+	const word = $derived({ plex: 'Plex', jellyfin: 'Jellyfin', emby: 'Emby', silo: 'Silo' }[kind]);
 
 	let server = $state<MediaServerView | null>(null);
 	// A server of this kind left from an earlier link: reused on the next save instead of a second row.
@@ -136,8 +136,8 @@
 	let looking = $state(false);
 	// The form is drawn once the saved address and name are in, so it opens filled.
 	let signReady = $state(false);
-	const wayWord = { jellyfin: 'Jellyfin', emby: 'Emby' } as const;
-	// Reconnect: Plex checks again; Jellyfin and Emby bring back Sign in and connect.
+	const wayWord = { jellyfin: 'Jellyfin', emby: 'Emby', silo: 'Silo' } as const;
+	// Reconnect: Plex checks again; Jellyfin, Emby and Silo bring back Sign in and connect.
 	async function reconnect() {
 		if (kind === 'plex') return void check();
 		checked = null;
@@ -324,7 +324,7 @@
 	{/snippet}
 	{#if kind !== 'plex'}
 		<div class="server">
-			{#if signReady}<SigninServerForm kind={kind === 'emby' ? 'emby' : 'jellyfin'} bind:address={signAddr} bind:name={signName} bind:pw={signPw} bind:showPw={signShow} foundHere={found} {looking} onrefresh={lookAround} error={signErr} waiting={0} {busy} failN={signFail} {wayWord} submitServer={signIn} focusStep={() => {}} submitLabel={t('welcome.server.signInConnect')} pair done={checked?.ok && info ? summary : undefined} />{/if}
+			{#if signReady}<SigninServerForm {kind} bind:address={signAddr} bind:name={signName} bind:pw={signPw} bind:showPw={signShow} foundHere={found} {looking} onrefresh={lookAround} error={signErr} waiting={0} {busy} failN={signFail} {wayWord} submitServer={signIn} focusStep={() => {}} submitLabel={t('welcome.server.signInConnect')} pair done={checked?.ok && info ? summary : undefined} />{/if}
 			{#if askKey}
 				<form onsubmit={check} class="keyform">
 					<div class="field">
@@ -458,12 +458,12 @@
 	.conn-tick { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: rgb(52 199 89 / 0.18); color: rgb(52 199 89); flex: none; }
 	:global(.light) .conn-tick { color: rgb(21 128 61); }
 	.conn-title { font: 600 15px/1.3 var(--font-ui); }
-	.conn-meta { margin-top: 0; font: 400 13px/1.3 var(--font-ui); opacity: 0.7; }
+	.conn-meta { margin-top: 0; font: 400 13px/1.3 var(--font-ui); opacity: 0.75; }
 	.libs-empty { display: grid; place-items: center; min-height: 160px; margin: 0; border: 1px dashed var(--g-line, var(--line)); border-radius: var(--r-card); text-align: center; }
 	.keyform { margin-top: 20px; }
 	.conn-text { flex: 1 1 auto; min-width: 0; text-align: start; }
 	.conn-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.reconnect { flex: none; min-height: 44px; padding: 0 12px; border: 0; border-radius: 10px; background: none; color: var(--accent-text, var(--accent)); font: 500 14px/1 var(--font-ui); cursor: pointer; }
+	.reconnect { flex: none; min-height: 44px; padding: 0 12px; border: 0; border-radius: var(--r-btn); background: none; color: var(--accent-text, var(--accent)); font: 500 14px/1 var(--font-ui); cursor: pointer; }
 	.reconnect:disabled { cursor: not-allowed; }
 	@media (max-width: 640px) { .addr-line { grid-template-columns: 64px minmax(0, 1fr) 64px; gap: 8px; } .addr-labels .proto-label, .addr-labels .port-label { width: 64px; } .addr-line .input.scheme { width: 64px; } }
 	@media (hover: hover) { .reconnect:hover:not(:disabled) { background: rgb(var(--ink-rgb, 255 255 255) / 0.08); } :global(.light) .reconnect:hover:not(:disabled) { background: rgb(0 0 0 / 0.06); } }

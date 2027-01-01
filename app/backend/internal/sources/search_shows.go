@@ -2,17 +2,13 @@ package sources
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 )
@@ -46,8 +42,9 @@ type epSlot struct {
 	ref mediafiles.EpisodeRef
 	it  mediafiles.Item
 	// sl is nil when the episode has no Slot in this Version.
-	sl  *mediafiles.Slot
-	cur *mediafiles.Current
+	sl      *mediafiles.Slot
+	cur     *mediafiles.Current
+	hasFile bool
 	// kept means the show is kept up to date and the Slot is wanted (mediafiles.SlotKept).
 	kept bool
 	// soon means aired, or airing within a day, when season packs may be taken.
@@ -80,6 +77,15 @@ type showSet struct {
 	// seasonNames are the show's real season names by season number, which
 	// Releases may use instead of "S02".
 	seasonNames map[int]string
+	// seasonWords are the other names a person gave the seasons.
+	seasonWords map[int][]mediafiles.SeasonWord
+	// upgrades are the Slots a release policy says the Release judged now improves, with its reason; judgeShow sets it per Release.
+	upgrades map[int64]string
+	// otherCopy is what other copies take of each episode Item, when this is
+	// the show's 4K copy (mediafiles.OtherCopies); judgeShow sets it.
+	otherCopy map[int64]int
+	// protected holds the Slots whose copy is protected; a release policy never sees or upgrades them. Read once per judging pass, and only when the profile asks a policy.
+	protected map[int64]bool
 }
 
 // packWindow is how many episodes ahead the show takes season packs, or 0
@@ -104,64 +110,6 @@ func EpisodeLabel(it mediafiles.Item) string {
 	return fmt.Sprintf("S%02dE%02d", s, e)
 }
 
-// currentOf describes the file a Slot of Title ti holds for the
-// better-than-what-we-have step, or nil when it holds none.
-func currentOf(ctx context.Context, db *sql.DB, ti mediafiles.Title, sl mediafiles.Slot, pr mediafiles.PickRules) *mediafiles.Current {
-	if sl.FileID == nil {
-		return nil
-	}
-	var f mediafiles.File
-	if err := mediafiles.LoadFile(ctx, db, *sl.FileID, &f); err != nil || f.State != "present" {
-		return nil
-	}
-	name := strings.TrimSuffix(path.Base(f.RelativePath), path.Ext(f.RelativePath))
-	if f.ReleaseName != nil && *f.ReleaseName != "" {
-		name = *f.ReleaseName
-	}
-	var ver mediafiles.Version
-	_ = database.Get(ctx, db, "versions", sl.VersionID, &ver)
-	audio := mediafiles.FileLanguages(f.MediaInfo, ver.AudioLanguages)
-	if cur := mediafiles.CurrentOfOwnedFile(f, name, audio, ti, pr.Body); cur.Step != "" {
-		return &cur
-	}
-	if mediafiles.IsMusicRules(pr.Body) {
-		if word := trackFormat(ctx, db, f); word != "" {
-			if cur := mediafiles.CurrentOf(name+" ["+word+"]", f.Size, f.AddedAt, pr.Body); cur.Step != "" {
-				cur.Protocol, _ = f.MediaInfo["protocol"].(string)
-				return &cur
-			}
-		}
-	}
-	return nil
-}
-
-// trackFormat is the format word of a track file: its extension, or for a file
-// that may hold either kind the codec read from its library folder. A lossless
-// copy must stay protected however it was named.
-func trackFormat(ctx context.Context, db *sql.DB, f mediafiles.File) string {
-	ext := strings.ToLower(path.Ext(f.RelativePath))
-	switch ext {
-	case "":
-		return ""
-	case ".m4a", ".mka", ".mp4":
-		lib, err := mediafiles.LibraryPathOfVersion(ctx, db, f.VersionID)
-		if err != nil {
-			return ""
-		}
-		info, err := mediafiles.Inspect(filepath.Join(lib, filepath.FromSlash(f.RelativePath)))
-		if err != nil {
-			return ""
-		}
-		if l, known := info.Lossless(); known && l {
-			return "LOSSLESS"
-		}
-		return info.AudioWord()
-	case ".tak":
-		return "LOSSLESS"
-	}
-	return strings.ToUpper(strings.TrimPrefix(ext, "."))
-}
-
 // loadShow reads a show's episodes with their Slots in one Version.
 func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediafiles.Version) (showSet, error) {
 	db := s.Store.Read()
@@ -173,7 +121,7 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 	if err != nil {
 		return set, err
 	}
-	set.seasonNames = mediafiles.SeasonNamesOf(parts)
+	set.nameSeasons(parts)
 	partKept, partLive := map[int64]bool{}, map[int64]bool{}
 	for _, p := range parts {
 		partKept[p.ID] = p.KeepUpToDate && p.DroppedAt == nil
@@ -191,25 +139,11 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 	for i := range slots {
 		byItem[slots[i].ItemID] = &slots[i]
 	}
+	curBatch := newSlotCurrentBatch(ctx, db, ti, ver, slots, set.pr)
 	soon := time.Now().Add(24 * time.Hour)
 	for _, it := range its {
 		e := epSlot{it: it, sl: byItem[it.ID]}
-		e.ref = mediafiles.EpisodeRef{ItemID: it.ID}
-		if it.Numbers.Season != nil {
-			e.ref.Season = *it.Numbers.Season
-		}
-		if it.Numbers.Episode != nil {
-			e.ref.Episode = *it.Numbers.Episode
-		}
-		if it.Numbers.Absolute != nil {
-			e.ref.Absolute = *it.Numbers.Absolute
-		}
-		if it.Numbers.AltSeason != nil && it.Numbers.AltEpisode != nil {
-			e.ref.AltSeason, e.ref.AltEpisode = *it.Numbers.AltSeason, *it.Numbers.AltEpisode
-		}
-		if it.AirDay != nil {
-			e.ref.AirDay = *it.AirDay
-		}
+		e.ref = mediafiles.RefOf(it)
 		if it.Runtime != nil {
 			e.runtime = *it.Runtime
 		}
@@ -220,9 +154,24 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 			e.kept = ti.KeepUpToDate && (it.PartID == nil || partLive[*it.PartID]) && mediafiles.SlotKept(*e.sl, itemKept, ver.KeepUpToDate)
 		}
 		if e.sl != nil {
-			e.cur = currentOf(ctx, db, ti, *e.sl, set.pr)
+			e.cur, e.hasFile = curBatch.of(ctx, db, it, *e.sl)
 		}
 		set.eps = append(set.eps, e)
+	}
+	// A leftover file in the folder may be an empty episode: no copy is
+	// looked for beside it until a person matches or dismisses it.
+	refs := make([]mediafiles.EpisodeRef, len(set.eps))
+	for i, e := range set.eps {
+		refs[i] = e.ref
+	}
+	held, err := mediafiles.LeftoverEpisodes(ctx, db, ver.ID, set.order(), func() ([]mediafiles.EpisodeRef, error) { return refs, nil })
+	if err != nil {
+		return set, err
+	}
+	for i := range set.eps {
+		if e := &set.eps[i]; e.sl != nil && e.sl.FileID == nil && held[e.it.ID] {
+			e.kept = false
+		}
 	}
 	// The last dated episode of each season, to spot placeholders after it.
 	last := map[int]epSlot{}
@@ -249,7 +198,7 @@ func (s *Searcher) loadShow(ctx context.Context, ti mediafiles.Title, ver mediaf
 }
 
 func (set showSet) ref() mediafiles.TitleRef {
-	r := mediafiles.TitleRef{ID: set.ti.ID, Name: set.ti.Name, Aliases: set.ti.Aliases, Kind: "show", SeasonNames: set.seasonNames}
+	r := mediafiles.TitleRef{ID: set.ti.ID, Name: set.ti.SearchName(), Aliases: set.ti.SearchAliases(), Kind: "show", SourceIDs: set.ti.SourceIDs, SeasonNames: set.seasonNames, SeasonWords: set.seasonWords}
 	if set.ti.Year != nil {
 		r.Year = *set.ti.Year
 	}
@@ -260,14 +209,18 @@ func (set showSet) ref() mediafiles.TitleRef {
 }
 
 // sourceIDRule marks a Release matched by the id its Source gave.
-const sourceIDRule = "source_id"
+const sourceIDRule = mediafiles.SourceIDRule
 
 // sameID says the ids a Source gives for a release are this show's (TVDB
 // or IMDb), so the release is the show's even when its name or year is not.
+// The TMDB id decides only for a show with neither: TMDB can list as one show
+// what TVDB lists as two.
 func (set showSet) sameID(it Item) bool {
-	tvdb, _ := strconv.Atoi(set.ti.SourceIDs["tvdb"])
-	imdb := strings.TrimLeft(strings.TrimPrefix(set.ti.SourceIDs["imdb"], "tt"), "0")
-	return it.TVDB > 0 && it.TVDB == tvdb || it.IMDb != "" && it.IMDb == imdb
+	if tvdbOf(set.ti.SourceIDs) == 0 && imdbOf(set.ti.SourceIDs) == "" {
+		tmdb, _ := strconv.Atoi(set.ti.TrustedTMDB())
+		return it.TMDb > 0 && it.TMDb == tmdb
+	}
+	return idsAre(set.ti.SourceIDs, it)
 }
 
 // labels names each episode Slot, like S01E02.
@@ -321,61 +274,105 @@ func (s *Searcher) judgeShow(ctx context.Context, set showSet, all []found, hand
 		refs[i] = set.eps[i].ref
 		byItem[set.eps[i].it.ID] = &set.eps[i]
 	}
-	turned := map[int64][]string{}
-	turnedFor := func(slotID int64) []string {
-		if l, ok := turned[slotID]; ok {
-			return l
+	slotIDs := make([]int64, 0, len(set.eps))
+	for i := range set.eps {
+		if set.eps[i].sl != nil {
+			slotIDs = append(slotIDs, set.eps[i].sl.ID)
 		}
-		l, _ := s.turnedDown(ctx, slotID)
-		turned[slotID] = l
-		return l
 	}
+	turnedFor := s.turnedDownFor(ctx, slotIDs)
 	if set.window > 0 {
 		rules.packAny = false // every episode of the window must gain
 	}
 	tref := set.ref()
 	checks := Checks(ctx, s.Store.Read())
 	body := withVersionAudio(set.pr.Body, set.ver.AudioLanguages)
+	var err error
+	if set.otherCopy, err = mediafiles.OtherCopies(ctx, s.Store.Read(), set.ver); err != nil {
+		return nil, nil, err
+	}
 	rels := make([]mediafiles.ReleaseFacts, len(all))
 	vs := make([]mediafiles.Verdict, len(all))
+	ms := make([]mediafiles.Match, len(all))
+	byIDs := make([]bool, len(all))
+	namesake, doubts := s.namesakes(ctx, tref), make([]doubt, len(all))
+	var asks []policyAsk
+	if body.ReleasePolicy != "" && s.ReleasePolicy != nil {
+		set.protected = map[int64]bool{}
+		for _, e := range set.eps {
+			if e.sl != nil && e.cur != nil && slotHasProtectedCopy(ctx, s.Store.Read(), e.sl.ID) {
+				set.protected[e.sl.ID] = true
+			}
+		}
+	}
 	for i, f := range all {
 		p := parseItem(f.item, releasename.Hints{Size: f.item.Size, Show: true, MultiLanguages: f.src.MultiLanguages, NoLanguage: f.src.NoLanguageLanguages}, tref)
 		rels[i] = mediafiles.ReleaseFacts{Name: f.item.Title, Parse: p, Size: f.item.Size, Protocol: f.item.Protocol, Seeders: f.item.Seeders, ClaimedSeeders: f.item.ClaimedSeeders,
-			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
+			PublishedAt: f.item.Published, InfoHash: f.item.InfoHash, SourcePriority: f.src.Priority, Freeleech: f.item.Freeleech, Dangerous: bad.has(listingHash(f.item.InfoHash, f.item.Link), f.item.Title)}
 		m := mediafiles.MatchRelease(p, []mediafiles.TitleRef{tref})
-		byID := m.Title == nil && (f.byID || set.sameID(f.item))
-		if byID {
+		sameID := f.byID || set.sameID(f.item)
+		doubts[i] = namesake(f, p, sameID)
+		byID := sameID // kept with the Release even when the name says it too: a show of the same name may be added while it waits
+		if byID && m.Title == nil {
 			m = mediafiles.Match{Title: &tref, Conf: releasename.Sure, Detail: tref.Name + " by the id the Source gives"}
 		}
-		ss := mediafiles.SlotSet{Match: m, MinSeeders: f.src.MinSeeders, HandSearch: hand, Listing: set.listing, SkipGate: skipGate, Out: true,
+		ms[i], byIDs[i] = m, byID
+		if m.Title != nil && body.ReleasePolicy != "" {
+			// The slots the name's episodes match, before any per-Slot gain filter.
+			if slots := set.policySlots(p, refs, byItem); len(slots) > 0 {
+				asks = append(asks, policyAsk{idx: i, slots: slots})
+			}
+		}
+	}
+	var pv *policyView
+	if len(asks) > 0 {
+		current := map[int64]string{}
+		for _, a := range asks {
+			for _, id := range a.slots {
+				for k := range set.eps {
+					if e := &set.eps[k]; e.sl != nil && e.sl.ID == id && e.cur != nil {
+						current[id] = s.currentReleaseName(ctx, *e.sl)
+					}
+				}
+			}
+		}
+		pv = s.policyEvaluate(ctx, body.ReleasePolicy, all, asks, current)
+	}
+	for i, f := range all {
+		m, byID := ms[i], byIDs[i]
+		pv.prepare(i, &rels[i])
+		set.upgrades = pv.upgradesOf(i)
+		ss := mediafiles.SlotSet{Match: m, MinSeeders: f.src.MinSeeders, FreeleechOnly: f.src.Limits.FreeleechOnly, HandSearch: hand, Listing: set.listing, SkipGate: skipGate, Out: true,
 			Checks: checks}
 		if byID {
 			// Kept with the Release, so it stays matched when it is judged again while it waits.
-			ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: sourceIDRule, Effect: "pass", Detail: "the Source's id for it is this show's"})
+			ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: mediafiles.SourceIDRule, Effect: "pass", Detail: "the Source's id for it is this show's"})
 		}
 		if ss.Match.Title != nil {
 			set.lines(&ss, rels[i], refs, byItem, rules, turnedFor)
 		}
-		vs[i] = copyChoiceVerdict(set.ti, set.ver, rels[i], mediafiles.Judge(rels[i], ss, body))
+		if len(ss.SlotIDs) == 1 && ss.Current != nil {
+			// Judge compares one Slot's copy: the advice for that Slot.
+			rels[i].PolicyUpgrade = set.upgrades[ss.SlotIDs[0]]
+		}
+		rels[i].WholeMinutes = ss.WholeMinutes
+		rels[i].Parse.Languages = mediafiles.AudioNamed(rels[i], ss)
+		vs[i] = copyChoiceVerdict(set.ti, set.ver, body.Language, "", rels[i], mediafiles.Judge(rels[i], ss, body), checks.NameShowsAudio)
+		if doubts[i].why != "" { // after the other reasons, which a person picking by hand needs to see
+			vs[i].Passed, vs[i].Outcome, vs[i].HoldUntil = false, "refused", nil
+			vs[i].Reasons = append(vs[i].Reasons, matchFail(doubts[i].rule, doubts[i].why))
+		}
 	}
+	s.refuseLive(ctx, all, vs)
+	s.refuseFake(ctx, set.ti, all, vs)
 	if set.window > 0 {
-		// A pack is taken only when no single episode passes for its episodes.
-		single := map[int64]bool{}
-		for i := range vs {
-			if vs[i].Passed && !mediafiles.IsPack(rels[i].Parse) {
-				for _, id := range vs[i].SlotIDs {
-					single[id] = true
-				}
-			}
-		}
-		for i := range vs {
-			if vs[i].Passed && mediafiles.IsPack(rels[i].Parse) && slices.ContainsFunc(vs[i].SlotIDs, func(id int64) bool { return single[id] }) {
-				vs[i].Passed, vs[i].Outcome = false, "refused"
-				vs[i].Reasons = append(vs[i].Reasons, matchFail("pack_window", "a season pack; a single episode passed, so it is taken instead"))
-			}
-		}
+		packWindow(rels, vs)
 	}
+	s.refuseOverLimits(ctx, rels, vs, time.Now())
 	s.holdStalled(ctx, rels, vs, hand, time.Now())
+	for i := range vs {
+		pv.finish(i, &vs[i])
+	}
 	if rules.packsFirst {
 		mediafiles.RankPacksFirst(rels, vs, body)
 	} else {
@@ -393,7 +390,7 @@ func matchFail(rule, detail string) mediafiles.Reason {
 func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, refs []mediafiles.EpisodeRef, byItem map[int64]*epSlot, rules showRules,
 	turnedFor func(int64) []string) {
 	p := rel.Parse
-	found, why := mediafiles.MatchEpisodes(p, set.order(), refs)
+	found, past, why := mediafiles.MatchRun(p, set.order(), refs)
 	if why != "" {
 		ss.MatchReasons = append(ss.MatchReasons, matchFail("episode", why))
 		return
@@ -407,7 +404,15 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 			ss.EpisodeTitles = append(ss.EpisodeTitles, *e.it.Name)
 		}
 	}
-	ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: "episode", Effect: "pass", Detail: "holds " + coverLabel(covered)})
+	held := "holds " + coverLabel(covered)
+	if len(found) == 1 && mediafiles.ByName(p, found[0]) {
+		held += fmt.Sprintf(" (its name says %s; its number says S%02dE%02d)", p.Show.Name, p.Show.Seasons[0], p.Show.Episodes[0])
+	}
+	ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: "episode", Effect: "pass", Detail: held})
+	if past != "" {
+		ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "match", Rule: "episode_past_end", Effect: "warn",
+			Detail: "the name also lists " + past + ", which the show does not have; the rest is matched"})
+	}
 	pack := mediafiles.IsPack(p)
 	if !set.listing && set.ti.SeasonChoice != nil && *set.ti.SeasonChoice == "pilot" && (pack || len(found) > 1) && !allKept(covered) {
 		ss.MatchReasons = append(ss.MatchReasons, matchFail("pilot_only", "only the pilot is selected; takes a single episode release"))
@@ -434,11 +439,15 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 		ss.MatchReasons = append(ss.MatchReasons, matchFail("not_asked", "holds "+coverLabel(covered)+", not what was searched for"))
 		return
 	}
-	runtime := 0
+	runtime, whole := 0, past == ""
 	for _, e := range covered {
 		runtime += e.runtime
+		whole = whole && e.runtime > 0
 	}
 	ss.RuntimeMinutes = runtime
+	if whole {
+		ss.WholeMinutes = runtime
+	}
 	// No length known: count the episodes instead.
 	if runtime == 0 {
 		ss.FloorEpisodes = len(covered)
@@ -457,6 +466,7 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 		e := covered[0]
 		ss.SlotIDs = []int64{e.sl.ID}
 		ss.Current = e.cur
+		ss.OtherCopy = set.otherCopy[e.it.ID]
 		ss.TurnedDown = turnedFor(e.sl.ID)
 		ss.Out = !set.notOut[e.sl.ID]
 		if ss.Out {
@@ -480,6 +490,7 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 		}
 	}
 	var noGain, turnedSome []string
+	var left []int64 // listed for a person, and left to the other copy
 	targetTurned := false
 	for _, e := range covered {
 		if e.sl == nil {
@@ -492,14 +503,21 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 			}
 			continue
 		}
-		if l := turnedFor(e.sl.ID); slices.Contains(l, rel.Name) || rel.InfoHash != "" && slices.Contains(l, rel.InfoHash) {
+		if rel.TurnedDownIn(turnedFor(e.sl.ID)) {
 			turnedSome = append(turnedSome, e.ref.Label())
 			targetTurned = targetTurned || isTarget
 			continue
 		}
-		if !mediafiles.Gains(rel, set.pr.Body, e.cur) {
-			noGain = append(noGain, e.ref.Label()+" already has a copy as good")
+		if set.listing && set.leftToOther(rel, e) != "" {
+			left = append(left, e.sl.ID)
+		}
+		ok, used := set.gains(rel, e)
+		if !ok {
+			noGain = append(noGain, e.ref.Label()+" "+set.noGainWhy(rel, e))
 			continue
+		}
+		if used {
+			ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "better", Rule: "policy_upgrade", Effect: "pass", Detail: e.ref.Label() + ": " + set.upgrades[e.sl.ID]})
 		}
 		if isTarget && set.notOut[e.sl.ID] {
 			ss.Out = false
@@ -519,6 +537,13 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 		}
 		ss.MatchReasons = append(ss.MatchReasons, r)
 	}
+	if len(left) > 0 && (!rules.packAny || len(ss.SlotIDs) == 0) {
+		// Refused, but still these episodes', so a person can pick it with force.
+		if rules.packAny {
+			ss.MatchReasons = append(ss.MatchReasons, matchFail("no_gain", "every episode is left to the other copy or has a copy as good"))
+		}
+		ss.SlotIDs = append(ss.SlotIDs, left...)
+	}
 	hasTarget := false
 	for _, id := range ss.SlotIDs {
 		hasTarget = hasTarget || set.target[id]
@@ -529,6 +554,61 @@ func (set showSet) lines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFacts, re
 	case !hasTarget:
 		ss.MatchReasons = append(ss.MatchReasons, matchFail("no_gain", "not better than the copies in place of what was searched for"))
 	}
+}
+
+// gains says the Release improves on the Slot's copy, and used says it does only because a release policy advised the upgrade. A Slot with advice is compared under the Version's effective rules, as Judge reads them; every other Slot keeps the stock comparison.
+func (set showSet) gains(rel mediafiles.ReleaseFacts, e *epSlot) (gains, used bool) {
+	if set.leftToOther(rel, e) != "" {
+		return false, false
+	}
+	up := set.upgrades[e.sl.ID]
+	if up == "" || set.protected[e.sl.ID] {
+		return mediafiles.Gains(rel, set.pr.Body, e.cur), false
+	}
+	rel.PolicyUpgrade = up
+	return mediafiles.GainsWithPolicy(rel, withVersionAudio(set.pr.Body, set.ver.AudioLanguages), e.cur)
+}
+
+// leftToOther says why the 4K copy leaves the Release's step for this episode
+// to the show's other copy, or "".
+func (set showSet) leftToOther(rel mediafiles.ReleaseFacts, e *epSlot) string {
+	return mediafiles.LeftToOtherCopy(rel, set.pr.Body, set.otherCopy[e.it.ID])
+}
+
+// noGainWhy says why a Release that does not gain was left out; a policy
+// refusal with no kept trait to name reads as a copy as good.
+func (set showSet) noGainWhy(rel mediafiles.ReleaseFacts, e *epSlot) string {
+	if why := set.leftToOther(rel, e); why != "" {
+		return why
+	}
+	if why := mediafiles.GainsWhy(rel, set.pr.Body, e.cur); why != "" {
+		return why
+	}
+	return "already has a copy as good"
+}
+
+// policySlots lists the Slots a show Release's episodes match that this search could fill: with several episodes, only those asked for or kept and looking. Advice never widens this set.
+func (set showSet) policySlots(p releasename.Result, refs []mediafiles.EpisodeRef, byItem map[int64]*epSlot) []int64 {
+	found, why := mediafiles.MatchEpisodes(p, set.order(), refs)
+	if why != "" {
+		return nil
+	}
+	var out []int64
+	asked := false
+	for _, r := range found {
+		e := byItem[r.ItemID]
+		if e == nil || e.sl == nil || set.protected[e.sl.ID] {
+			continue
+		}
+		asked = asked || set.target[e.sl.ID]
+		if len(found) == 1 || set.target[e.sl.ID] || e.kept && slices.Contains(lookingNow, e.sl.State) {
+			out = append(out, e.sl.ID)
+		}
+	}
+	if !asked {
+		return nil
+	}
+	return out
 }
 
 // showPick is one release chosen or held for some Slots of a show search.
@@ -547,26 +627,22 @@ func (s *Searcher) pickShow(ctx context.Context, all []found, vs []mediafiles.Ve
 			order = append(order, i)
 		}
 	}
-	sort.SliceStable(order, func(a, b int) bool { return vs[order[a]].Rank < vs[order[b]].Rank })
+	// A Release held for stalling (its own or its route's) goes after every other one while its hold
+	// lasts, as in pickWinner: the next best one takes its episodes meanwhile.
+	sort.SliceStable(order, func(a, b int) bool {
+		x, y := vs[order[a]], vs[order[b]]
+		if hx, hy := givesWay(x, now), givesWay(y, now); hx != hy {
+			return hy
+		}
+		return x.Rank < y.Rank
+	})
 	taken := map[int64]bool{}
+	picked := map[int64]int{} // by Source, those not held: a held one is not sent yet
 	var out []showPick
-	for _, i := range order {
-		clash := false
-		for _, id := range vs[i].SlotIDs {
-			clash = clash || taken[id]
-		}
-		if clash {
-			continue
-		}
-		if s.noDownloader(ctx, all[i].item.Protocol, &vs[i]) {
-			continue
-		}
-		if over, why := s.overGrabLimit(ctx, all[i].src, now); over {
-			vs[i].Outcome = "passed_over"
-			vs[i].Reasons = append(vs[i].Reasons, mediafiles.Reason{Step: "rank", Rule: "source_limit", Effect: "rank", Detail: why})
-			continue
-		}
-		held := vs[i].HoldUntil != nil && now.Before(*vs[i].HoldUntil)
+	clashes := func(i int) bool { return slices.ContainsFunc(vs[i].SlotIDs, func(id int64) bool { return taken[id] }) }
+	var full []int // over their Source's limit: they wait for what no other Release fills
+	var room []*sourceFullError
+	take := func(i int, held bool) {
 		vs[i].Outcome = "chosen"
 		if held {
 			vs[i].Outcome = "held"
@@ -575,6 +651,47 @@ func (s *Searcher) pickShow(ctx context.Context, all []found, vs []mediafiles.Ve
 			taken[id] = true
 		}
 		out = append(out, showPick{idx: i, slots: vs[i].SlotIDs, held: held})
+	}
+	var later []int // held longer than a better Release of the same Slots waits for room
+	for _, i := range order {
+		if clashes(i) {
+			continue
+		}
+		if s.noDownloader(ctx, all[i].item.Protocol, &vs[i]) {
+			continue
+		}
+		if f := limitReached(ctx, s.Store.Read(), all[i].src, now, picked[all[i].src.ID]); f != nil && !all[i].taken && !counted(ctx, s.Store.Read(), all[i].src, all[i].relID, now) {
+			full, room = append(full, i), append(room, f)
+			continue
+		}
+		waits := false
+		for k, j := range full {
+			waits = waits || sentLater(vs[i], room[k].until, now) && slices.ContainsFunc(vs[i].SlotIDs, func(id int64) bool { return slices.Contains(vs[j].SlotIDs, id) })
+		}
+		if waits {
+			later = append(later, i)
+			continue
+		}
+		held := vs[i].PolicyHold || vs[i].HoldUntil != nil && now.Before(*vs[i].HoldUntil)
+		if !held && !all[i].taken { // a taken one is counted in the store already
+			picked[all[i].src.ID]++
+		}
+		take(i, held)
+	}
+	for k, i := range full {
+		if clashes(i) || s.followsDownload(ctx, vs[i].SlotIDs) {
+			passOverForLimit(&vs[i], room[k].why)
+			continue
+		}
+		holdForLimit(&vs[i], room[k], now)
+		take(i, true)
+	}
+	for _, i := range later {
+		if clashes(i) {
+			vs[i].Outcome = "passed_over"
+			continue
+		}
+		take(i, true)
 	}
 	return out
 }
@@ -619,8 +736,11 @@ func (set showSet) windowLines(ss *mediafiles.SlotSet, rel mediafiles.ReleaseFac
 	for i, e := range win {
 		ss.SlotIDs = append(ss.SlotIDs, e.sl.ID)
 		labels[i] = e.ref.Label()
-		if !mediafiles.Gains(rel, set.pr.Body, e.cur) {
-			ss.MatchReasons = append(ss.MatchReasons, matchFail("no_gain", e.ref.Label()+" already has a copy as good"))
+		ok, used := set.gains(rel, e)
+		if !ok {
+			ss.MatchReasons = append(ss.MatchReasons, matchFail("no_gain", e.ref.Label()+" "+set.noGainWhy(rel, e)))
+		} else if used {
+			ss.MatchReasons = append(ss.MatchReasons, mediafiles.Reason{Step: "better", Rule: "policy_upgrade", Effect: "pass", Detail: e.ref.Label() + ": " + set.upgrades[e.sl.ID]})
 		}
 	}
 	ss.GateDetail = "season pack, " + strings.Join(labels, ", ") + " only"
@@ -635,4 +755,30 @@ func allKept(covered []*epSlot) bool {
 		}
 	}
 	return true
+}
+
+// packWindow refuses a season pack when a single episode passes for one of its
+// episodes. A single whose name may lack the Version's audio language (MULTI,
+// DUAL) does not push out a pack whose name shows it: ranking prefers that pack
+// (#2541).
+func packWindow(rels []mediafiles.ReleaseFacts, vs []mediafiles.Verdict) {
+	sure, seen := map[int64]bool{}, map[int64]bool{}
+	for i := range vs {
+		if vs[i].Passed && !mediafiles.IsPack(rels[i].Parse) {
+			for _, id := range vs[i].SlotIDs {
+				seen[id] = true
+				sure[id] = sure[id] || !vs[i].AudioUnsure
+			}
+		}
+	}
+	for i := range vs {
+		single := sure
+		if vs[i].AudioUnsure {
+			single = seen
+		}
+		if vs[i].Passed && mediafiles.IsPack(rels[i].Parse) && slices.ContainsFunc(vs[i].SlotIDs, func(id int64) bool { return single[id] }) {
+			vs[i].Passed, vs[i].Outcome = false, "refused"
+			vs[i].Reasons = append(vs[i].Reasons, matchFail("pack_window", "a season pack; a single episode passed, so it is taken instead"))
+		}
+	}
 }

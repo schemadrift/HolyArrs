@@ -67,7 +67,7 @@ export function limitLine(l: AskLimit | null, kind: LimitKind, now = Date.now())
 	if (!l || l.no_limit) return '';
 	const k = l[kind];
 	if (!k || k.no_limit) return '';
-	if (k.left > 0) return t('requests.limit.left', { asks: kindAsks(kind, k.left), limit: k.per_week });
+	if (k.left > 0) return t('requests.limit.leftAll', { list: kindAsks(kind, k.left) });
 	const wait = k.retry_at ? waitWords(Date.parse(k.retry_at) - now) : t('requests.wait.fewDays');
 	return t('requests.limit.used', { asks: kindAsks(kind, k.per_week), wait });
 }
@@ -75,6 +75,19 @@ export function limitLine(l: AskLimit | null, kind: LimitKind, now = Date.now())
 /** limitLine for each of the kinds, leaving out kinds with no limit. */
 export function limitLines(l: AskLimit | null, kinds: LimitKind[] = limitKinds, now = Date.now()): { kind: LimitKind; text: string }[] {
 	return kinds.map((kind) => ({ kind, text: limitLine(l, kind, now) })).filter((x) => x.text);
+}
+
+/** The limits on as few lines as possible: what is left on one line ("9 movie requests · 10 show requests left this week"), then each used-up kind. */
+export function limitSummary(l: AskLimit | null, kinds: LimitKind[] = limitKinds, now = Date.now()): string[] {
+	const left: string[] = [];
+	const used: string[] = [];
+	for (const kind of kinds) {
+		const k = l && !l.no_limit ? l[kind] : null;
+		if (!k || k.no_limit) continue;
+		if (k.left > 0) left.push(kindAsks(kind, k.left));
+		else used.push(limitLine(l, kind, now));
+	}
+	return [...(left.length ? [t('requests.limit.leftAll', { list: left.join(' · ') })] : []), ...used];
 }
 
 export const momentWords: Record<string, [string, string]> = {
@@ -97,13 +110,14 @@ export const momentWords: Record<string, [string, string]> = {
 	get health() { return [t('requests.moment.health.title'), t('requests.moment.health.body')] as [string, string]; },
 	get needs_decision() { return [t('requests.moment.needs_decision.title'), t('requests.moment.needs_decision.body')] as [string, string]; },
 	get plugin_message() { return [t('requests.moment.plugin_message.title'), t('requests.moment.plugin_message.body')] as [string, string]; },
+	get daily_summary() { return [t('requests.moment.daily_summary.title'), t('requests.moment.daily_summary.body')] as [string, string]; },
 };
 
 /** Go to the people who asked (and the staff for a new ask). */
 export const askMoments = ['ask_waiting', 'ask_approved', 'ask_turned_down', 'ask_ready', 'new_episodes', 'new_albums', 'report_made', 'report_fixed'] as const;
 
 /** Go to the staff. */
-export const libraryMoments = ['grab', 'downloaded', 'download_failed', 'import', 'rename', 'add', 'delete', 'artwork', 'health', 'needs_decision', 'plugin_message'] as const;
+export const libraryMoments = ['grab', 'downloaded', 'download_failed', 'import', 'rename', 'add', 'delete', 'artwork', 'health', 'needs_decision', 'plugin_message', 'daily_summary'] as const;
 
 export const askTabs: { tab: AskTab; label: string }[] = [
 	{ tab: 'waiting', get label() { return t('requests.tab.ask.waiting'); } },
@@ -165,14 +179,6 @@ export function totalCounts(server: Counts, viewed: Counts, listed: Counts): Cou
 	return { pending: at('pending'), processing: at('processing'), done: at('done'), failed: at('failed') };
 }
 
-const TAB_STATES: Record<ApproverTab, Ask['state'][]> = { pending: ['asked'], processing: ['approved'], done: ['available', 'turned_down'] };
-
-/** The request states to read for a tab that the server says holds requests (`total`) but none of which the list read carries; none when the tab already shows some. */
-export function statesToFill(tab: ApproverTab, total: number, listed: Pick<Ask, 'state'>[]): Ask['state'][] {
-	const states = TAB_STATES[tab];
-	return total > 0 && !listed.some((a) => states.includes(a.state)) ? states : [];
-}
-
 const when = (iso?: string) => (iso ? Date.parse(iso) || 0 : 0);
 
 /** Orders one approver tab: Pending newest ask first; Processing failed first, then newest approved; Done newest decision first. */
@@ -182,4 +188,20 @@ export function approverSort<T extends Pick<Ask, 'state' | 'title_id' | 'asked_a
 	const decidedAt = (a: T) => when(a.decided_at) || when(a.available_at) || when(a.asked_at);
 	if (tab === 'processing') return out.sort((x, y) => Number(askTab(y) === 'failed') - Number(askTab(x) === 'failed') || decidedAt(y) - decidedAt(x));
 	return out.sort((x, y) => decidedAt(y) - decidedAt(x));
+}
+
+/** Reads one weekly limit box: '' is the default (null), otherwise 0 to 1000; anything else is undefined. */
+export function limitValue(v: string | number): number | null | undefined {
+	const s = String(v ?? '').trim();
+	if (s === '') return null;
+	const n = Number(s);
+	return Number.isInteger(n) && n >= 0 && n <= 1000 ? n : undefined;
+}
+
+/** What a person's Save sends to their weekly limits; undefined when a box holds no number. People who approve have no limit to edit: their stored values go back as they are, beside the qualities. */
+export function limitBody(row: { no_limit?: boolean; movies_per_week?: number | null; shows_per_week?: number | null; music_per_week?: number | null }, typed: Record<LimitKind, string | number>, qualities: object, folders: object): Record<string, unknown> | undefined {
+	const own = row.no_limit
+		? { movies_per_week: row.movies_per_week, shows_per_week: row.shows_per_week, music_per_week: row.music_per_week, qualities, folders }
+		: { movies_per_week: limitValue(typed.movies), shows_per_week: limitValue(typed.shows), music_per_week: limitValue(typed.music), qualities, folders };
+	return !row.no_limit && Object.values(own).includes(undefined) ? undefined : own;
 }

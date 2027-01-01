@@ -1,5 +1,5 @@
 import { episodeCode } from '../core/episodes.ts';
-import { t } from '#lib/core/i18n/i18n.svelte.ts';
+import { appLocale, lang, t } from '#lib/core/i18n/i18n.svelte.ts';
 
 export type HI = 'normal' | 'hi' | 'either';
 
@@ -9,6 +9,8 @@ export interface Want {
 	forced: boolean;
 	// When nothing is found, translate one from this language with the owner's translator.
 	translate_from?: string;
+	// Search only for files without, or only with, audio in this language. Left out: always.
+	audio?: 'missing' | 'present';
 }
 
 export interface Language {
@@ -18,6 +20,10 @@ export interface Language {
 
 export interface SubtitleSettings {
 	languages: Want[];
+	/** Null means shows use `languages` too. */
+	show_languages: Want[] | null;
+	search_movies: boolean;
+	search_shows: boolean;
 	pass_mark_movie: number;
 	pass_mark_episode: number;
 	use_built_in: boolean;
@@ -63,6 +69,8 @@ export interface SiteView {
 	state: 'enabled' | 'paused' | 'disabled';
 	pause_reason: string | null;
 	paused_until: string | null;
+	// What the site answered to the call that paused it; missing when it said nothing.
+	pause_said?: string | null;
 	failures: number;
 	limits: SiteLimits;
 	downloads_today: number;
@@ -89,6 +97,8 @@ export interface ScorePart {
 	name: string;
 	points: number;
 	matched: boolean;
+	// Scores saved by older versions have no state.
+	state?: 'match' | 'mismatch' | 'unknown';
 }
 
 export interface SubtitleRow {
@@ -215,6 +225,7 @@ export interface MissingTitle {
 	name: string;
 	kind: string;
 	count: number;
+	year?: number;
 }
 
 export interface SiteForm {
@@ -241,6 +252,7 @@ export const hiWords: Record<HI, string> = {
 export const pauseWords: Record<string, string> = {
 	get down() { return t('subtitles.pause.down'); },
 	get rate_limited() { return t('subtitles.pause.rateLimited'); },
+	get refused() { return t('subtitles.pause.refused'); },
 	get download_limit() { return t('subtitles.pause.downloadLimit'); },
 	get login_refused() { return t('subtitles.pause.loginRefused'); },
 	get blocked() { return t('subtitles.pause.blocked'); },
@@ -269,8 +281,107 @@ export const partWords: Record<string, string> = {
 	get sync() { return t('subtitles.part.sync'); }
 };
 
+// Codes Intl does not read as they are ("zh-yue" is Cantonese).
+const intlCode: Record<string, string> = { 'zh-yue': 'yue' };
+
+/** A subtitle language's name in the app's language; English keeps the server's own name. */
 export function langName(code: string, langs: Language[]): string {
-	return langs.find((l) => l.code === code)?.name ?? code;
+	const server = langs.find((l) => l.code === code)?.name ?? code;
+	if (lang.value === 'en' || !code) return server;
+	try {
+		const c = intlCode[code.toLowerCase()] ?? code;
+		const name = new Intl.DisplayNames([appLocale() ?? 'en'], { type: 'language' }).of(c);
+		return name && name.toLowerCase() !== c.toLowerCase() ? name : server;
+	} catch {
+		return server;
+	}
+}
+
+/** The languages of a list to pick from, by their names in the app's language; English keeps the server's order. */
+export function langChoices(langs: Language[]): Language[] {
+	if (lang.value === 'en') return langs;
+	return langs.map((l) => ({ code: l.code, name: langName(l.code, langs) })).sort((a, b) => a.name.localeCompare(b.name, appLocale()));
+}
+
+/** Titles to filter by, by the names shown; English keeps the server's order. */
+export function titleChoices<T extends { name: string }>(titles: T[]): T[] {
+	return lang.value === 'en' ? titles : titles.toSorted((a, b) => a.name.localeCompare(b.name, appLocale()));
+}
+
+// The title filter lists at most this many matches, so a page never holds every title.
+export const TITLE_MATCHES = 50;
+
+// Case, accents and punctuation aside, with & read as "and": "paperkite" finds
+// Paper-Kite, "adas" finds Ada's Garden and "salt and stone" finds Salt & Stone.
+const fold = (s: string) =>
+	s
+		.normalize('NFD')
+		.replace(/\p{M}/gu, '')
+		.toLowerCase()
+		.replace(/&/g, ' and ')
+		.replace(/[\p{P}\p{S}]/gu, '');
+
+// The filter's titles in choice order, each with its folded name and year, as
+// the options show them. Built once per list or language, so a keystroke only
+// compares strings.
+export type TitleIndex<T> = { title: T; key: string }[];
+export function titleIndex<T extends { name: string; year?: number }>(titles: T[]): TitleIndex<T> {
+	return titleChoices(titles).map((title) => ({ title, key: fold(title.year ? `${title.name} ${title.year}` : title.name) }));
+}
+
+// Titles whose name or year holds every typed word, folded as above (so the
+// year's brackets do not count), in choice order; more says some were left out past max.
+export function matchTitles<T>(index: TitleIndex<T>, q: string, max = TITLE_MATCHES): { shown: T[]; more: boolean } {
+	const words = fold(q).split(/\s+/).filter(Boolean);
+	const shown: T[] = [];
+	for (const { title, key } of index) {
+		if (!words.every((w) => key.includes(w))) continue;
+		if (shown.length === max) return { shown, more: true };
+		shown.push(title);
+	}
+	return { shown, more: false };
+}
+
+// soon runs run once, wait ms after the first call; calls while it waits join
+// that run instead of putting it off, so a steady stream of calls still gets a
+// run every wait.
+export function oncePer(run: () => void, wait: number): { soon: () => void; stop: () => void } {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	return {
+		soon() {
+			if (timer !== undefined) return;
+			timer = setTimeout(() => {
+				timer = undefined;
+				run();
+			}, wait);
+		},
+		stop() {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+	};
+}
+
+// Whether typed text holds anything to search for once folded: punctuation
+// alone matches every title, so it picks none.
+export function hasSearch(q: string): boolean {
+	return fold(q).trim() !== '';
+}
+
+// The filter's options are All of them (0) and then the matches. When the
+// matches change under the arrow keys, the place follows its title, and
+// clears when that title has left the list.
+export function followOption(active: number, before: { id: number }[], after: { id: number }[]): number {
+	if (active <= 0) return active;
+	const id = before[active - 1]?.id;
+	const at = id === undefined ? -1 : after.findIndex((t) => t.id === id);
+	return at < 0 ? -1 : at + 1;
+}
+
+// The title id at an option, 0 for All of them; undefined past the end.
+export function optionTitle(active: number, shown: { id: number }[]): number | undefined {
+	if (active < 0) return undefined;
+	return active === 0 ? 0 : shown[active - 1]?.id;
 }
 
 export function wantLabel(w: Want, langs: Language[]): string {
@@ -278,6 +389,8 @@ export function wantLabel(w: Want, langs: Language[]): string {
 	if (w.hearing_impaired === 'hi') parts.push(t('subtitles.want.hiOnly'));
 	if (w.hearing_impaired === 'either') parts.push(t('subtitles.want.either'));
 	if (w.forced) parts.push(t('subtitles.want.forcedOnly'));
+	if (w.audio === 'missing') parts.push(t('subtitles.want.audioMissing', { name: parts[0] }));
+	if (w.audio === 'present') parts.push(t('subtitles.want.audioPresent', { name: parts[0] }));
 	return parts.join(', ');
 }
 
@@ -293,6 +406,8 @@ export function fromWords(from: string, movie: boolean): string {
 			return t('subtitles.from.version');
 		case 'title':
 			return movie ? t('subtitles.from.movie') : t('subtitles.from.show');
+		case 'off':
+			return movie ? t('subtitles.from.offMovies') : t('subtitles.from.offShows');
 		default:
 			return t('subtitles.from.default');
 	}
@@ -370,12 +485,14 @@ export function missingQuery(f: { language?: string; kind?: string; title?: numb
 	return q.toString();
 }
 
-export function siteState(s: Pick<SiteView, 'state' | 'pause_reason' | 'paused_until' | 'has_account'>, k: SiteKind | undefined, when: (s: string) => string): { label: string; text: string; tone: 'ok' | 'wait' | 'fail' | 'idle' } {
+export function siteState(s: Pick<SiteView, 'state' | 'pause_reason' | 'paused_until' | 'pause_said' | 'has_account'>, k: SiteKind | undefined, when: (s: string) => string): { label: string; text: string; tone: 'ok' | 'wait' | 'fail' | 'idle' } {
 	if (k?.needs_account && !s.has_account) return { label: t('subtitles.site.needsAccount'), text: t('subtitles.site.needsAccountText'), tone: 'fail' };
 	if (s.state === 'disabled') return { label: t('subtitles.site.paused'), text: t('subtitles.site.pausedText'), tone: 'idle' };
 	if (s.state === 'paused') {
 		const why = (s.pause_reason && pauseWords[s.pause_reason]) || t('subtitles.pause.failed');
-		return { label: t('subtitles.site.resting'), text: s.paused_until ? t('subtitles.site.restingUntil', { when: when(s.paused_until), why }) : t('subtitles.site.restingText', { why }), tone: 'wait' };
+		let text = s.paused_until ? t('subtitles.site.restingUntil', { when: when(s.paused_until), why }) : t('subtitles.site.restingText', { why });
+		if (s.pause_said) text += ' ' + t('subtitles.site.siteSaid', { said: s.pause_said });
+		return { label: t('subtitles.site.resting'), text, tone: 'wait' };
 	}
 	return { label: t('subtitles.site.on'), text: t('subtitles.site.onText'), tone: 'ok' };
 }
@@ -431,13 +548,16 @@ export function accountMissing(k: SiteKind, f: SiteForm, hasAccount: boolean): s
 }
 
 export function scoreLines(parts: ScorePart[]): { text: string; matched: boolean }[] {
-	const out = parts.map((p) => ({
-		text: p.matched ? t('subtitles.score.matches', { points: p.points, part: partWords[p.name] ?? p.name }) : t('subtitles.score.noMatch', { part: partWords[p.name] ?? p.name }),
-		matched: p.matched
-	}));
+	const line = (p: ScorePart) => {
+		if (p.name === 'hash') return t('subtitles.score.hash');
+		const part = partWords[p.name] ?? p.name;
+		if (p.matched) return t('subtitles.score.matches', { points: p.points, part });
+		if (p.state !== 'unknown') return t('subtitles.score.noMatch', { part });
+		return p.points ? t('subtitles.score.unknownPoints', { points: p.points, part }) : t('subtitles.score.unknown', { part });
+	};
+	const out = parts.map((p) => ({ text: line(p), matched: p.matched }));
 	return out.sort((a, b) => Number(b.matched) - Number(a.matched));
 }
-
 export function passes(score: number, passMark: number): boolean {
 	return score >= passMark;
 }

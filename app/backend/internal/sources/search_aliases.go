@@ -2,9 +2,9 @@ package sources
 
 import (
 	"context"
-	"errors"
 	"hash/fnv"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -28,7 +28,8 @@ var romanised = map[string]bool{
 	"ml": true, "kn": true, "bn": true, "mr": true, "pa": true, "gu": true, "ur": true, "ar": true,
 	"fa": true, "he": true, "ru": true, "uk": true, "be": true, "bg": true, "sr": true, "mk": true,
 	"el": true, "ka": true, "hy": true, "km": true, "lo": true, "my": true, "ne": true, "si": true,
-	"am": true, "mn": true, "kk": true,
+	"am": true, "mn": true, "kk": true, "ky": true, "tg": true, "as": true, "or": true,
+	"ku": true, "ps": true, "sd": true,
 }
 
 // nameSearches is how many other names a search of the title asks a
@@ -72,7 +73,7 @@ type nameAsk struct {
 // a profile's wanted languages to every search: a French copy is released
 // under the French name. english says the list starts with the English name.
 func wantedNames(ti mediafiles.Title, langs []string, titleLang string) (names []string, english bool) {
-	tmdb := ti.SourceIDs["tmdb"]
+	tmdb := ti.TrustedTMDB()
 	if mediafiles.TitleNamer == nil || tmdb == "" || (ti.Kind != "movie" && ti.Kind != "show") {
 		return nil, false
 	}
@@ -136,6 +137,70 @@ func withWanted(q *Query, wanted []string, english bool) {
 	if english {
 		q.other.n = max(q.other.n, q.other.wanted-1) + 1
 		return
+	}
+	q.other.n = max(q.other.n, q.other.wanted)
+}
+
+// addNames puts the names a search of the title asks first into q: the
+// wanted-language names and the original name.
+func (s *Searcher) addNames(ctx context.Context, q *Query, ti mediafiles.Title, langs []string) {
+	wanted, english := wantedNames(ti, langs, s.titleLanguage(ctx))
+	withWanted(q, wanted, english)
+	withOriginalName(q, originalName(ti), english)
+}
+
+// originalName is the title's name in its original language ("" when that is
+// English or not known, or the name is the title's own).
+func originalName(ti mediafiles.Title) string {
+	tmdb := ti.TrustedTMDB()
+	if mediafiles.TitleNamer == nil || tmdb == "" || ti.OriginalLanguage == nil || (ti.Kind != "movie" && ti.Kind != "show") {
+		return ""
+	}
+	lang := strings.ToLower(*ti.OriginalLanguage)
+	switch lang {
+	case "", "en", "und":
+		return ""
+	case "pt":
+		lang = "pt-pt"
+	case "zh", "cn":
+		lang = "zh-cn"
+	case "no":
+		lang = "nb"
+	}
+	// Texts kept before they held the original name have it under its
+	// language.
+	for _, key := range []string{"original", lang} {
+		if n := strings.TrimSpace(mediafiles.TitleNamer(ti.Kind, tmdb, key)); n != "" {
+			if strings.EqualFold(n, ti.Name) {
+				return ""
+			}
+			return n
+		}
+	}
+	return ""
+}
+
+// withOriginalName asks the original name too, as written, after the English
+// one. The older movie app sends it with every search. It takes no wanted
+// language's place.
+func withOriginalName(q *Query, name string, english bool) {
+	if name == "" || q.other.script[strings.ToLower(name)] {
+		return
+	}
+	at := 0
+	if english {
+		at = 1
+	}
+	q.Aliases = slices.Insert(slices.Clone(q.Aliases), at, name)
+	if q.other.script == nil {
+		q.other.script = map[string]bool{}
+	}
+	q.other.script[strings.ToLower(name)] = true
+	q.other.wanted++
+	// A name in plain Latin letters was already among the names asked; one in
+	// another script was left out, so it is asked on top.
+	if plainName(name) == "" {
+		q.other.n++
 	}
 	q.other.n = max(q.other.n, q.other.wanted)
 }
@@ -236,6 +301,11 @@ func newSharedNames(shows []mediafiles.ShowName) *sharedNames {
 		o := nameOwner{id: int32(sh.ID), year: int16(sh.Year)}
 		for _, f := range releasename.NameForms(sh.Name) {
 			add(nameKey(f, false), o)
+		}
+		if short := yearEnd.ReplaceAllString(sh.Name, ""); short != sh.Name {
+			for _, f := range releasename.NameForms(short) {
+				add(nameKey(f, false), o)
+			}
 		}
 		if strings.ToUpper(sh.Name) == sh.Name && strings.ToLower(sh.Name) != sh.Name {
 			add(nameKey(releasename.CleanName(sh.Name), true), o)
@@ -344,6 +414,7 @@ func searchOtherNames(ctx context.Context, c *Client, q Query, items []Item, max
 	}
 	for _, text := range otherNameTextsScript(q.Title, names, max, q.other.script) {
 		if ctx.Err() != nil || !c.hasRoom() {
+			q.cutShort()
 			break
 		}
 		by := q
@@ -351,8 +422,10 @@ func searchOtherNames(ctx context.Context, c *Client, q Query, items []Item, max
 		by.IMDb, by.TMDb, by.TVDB, by.TVMaze = "", 0, 0, 0
 		more, err := c.Search(ctx, by)
 		if err != nil {
-			var se *Error
-			if errors.As(err, &se) && (se.Kind == KindRateLimited || se.Kind == KindBlocked) {
+			if slowsDown(err) || failWhy(err) == KindDown {
+				q.cutShort()
+			}
+			if slowsDown(err) {
 				return items, err
 			}
 			break

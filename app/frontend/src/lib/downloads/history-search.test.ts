@@ -68,11 +68,23 @@ describe('search look rows', () => {
 		expect(rowStep(one(ev('ask_made'))).label).toBe('Asked');
 		expect(rowStep(one(ev('media_server_told'))).label).toBe('In media server');
 		expect(rowStep(one(ev('file_replaced'))).label).toBe('Upgraded');
+		// Left in the download app is never shown as Deleted, in the row or its details (#3360).
+		expect(rowStep(one(ev('download_removed', { Data: { delete_files: false, left: true } }))).label).toBe('Left in the download app');
+		expect(filterVerb(one(ev('download_removed', { Data: { delete_files: false, left: true } })), { word: 'x', icon: 'info', tone: 'ok' }).word).toBe('Left in the download app');
+		expect(rowStep(one(ev('download_removed'))).label).toBe('Deleted');
 		expect(rowStep(one(ev('title_added')), 'Added').label).toBe('Added');
 		expect(rowStep(dl(ev('import_done'), ev('download_finished'), ev('download_sent'))).label).toBe('Imported');
 		expect(rowStep(dl(ev('download_downloading'), ev('download_sent'))).label).toBe('Downloading');
 		const f = rowStep(dl(ev('download_failed'), ev('download_sent')));
 		expect(f).toEqual({ label: 'Failed', icon: 'x', failed: true });
+		// #1554: a warning (a newer release out, low space) reads Warning as on the Health page, never Failed; an error still fails.
+		const update = one(ev('health_broken', { Data: { check: 'update', state: 'warning', subject: 'HolyArrs 1.3.23', message: 'HolyArrs 1.3.27 is out (this is 1.3.23)' } }));
+		expect(rowStep(update)).toEqual({ label: 'Warning', icon: 'alert', failed: false });
+		expect(rowStep(one(ev('free_space_low', { Data: { reason: 'Only 900 MB are free on Movies' } })))).toEqual({ label: 'Warning', icon: 'alert', failed: false });
+		expect(rowStep(one(ev('health_broken', { Data: { state: 'error' } })))).toEqual({ label: 'Failed', icon: 'x', failed: true });
+		expect(rowStep(one(ev('health_broken')))).toEqual({ label: 'Failed', icon: 'x', failed: true });
+		// The list, the panel and the day's tally read the same word.
+		expect(filterVerb(update, { word: 'Warning', icon: 'alert', tone: 'wait' })).toEqual({ word: 'Warning', icon: 'alert', tone: 'wait' });
 		expect(isProblem('library_folder_gone')).toBe(true);
 		expect(isProblem('import_done')).toBe(false);
 	});
@@ -114,10 +126,13 @@ describe('search look rows', () => {
 		expect(rowExtra(passed, rowStep(passed))).toBe(`1080p · ${note}`);
 		const decide = one(ev('needs_decision', { Data: { reason: 'nothing could be placed; look at the import plan' } }));
 		expect(rowExtra(decide, rowStep(decide))).toBe('Nothing could be placed');
+		// It waits for a choice (amber); only a real failure is red.
+		expect(rowStep(decide)).toMatchObject({ failed: true, needs: true });
 		const gone = one(ev('file_missing', { Data: {} }));
 		expect(rowExtra(gone, rowStep(gone))).toBe('File missing');
 		const placed = one(ev('import_failed', { Data: {} }));
 		expect(rowExtra(placed, rowStep(placed))).toBe('Nothing could be placed');
+		expect(rowStep(placed).needs).toBeUndefined();
 		const imp = dl(ev('import_done', { Data: { size_bytes: 2_000_000_000 } }), ev('download_sent'));
 		expect(rowExtra(imp, rowStep(imp))).toMatch(/GB/);
 		// A past download brought from an old app says where it came from.
@@ -153,6 +168,16 @@ describe('search look rows', () => {
 		expect(rowStep(one(ev('library_folder_health', { Data: { health: 'gone' } }))).failed).toBe(true);
 	});
 
+	it('every step picked at once stays within what the server takes', () => {
+		expect(stepKinds(searchSteps.map((s) => s.key)).length).toBeLessThanOrEqual(128);
+	});
+
+	it('offers Stalled on its own, and names a stalled row by it', () => {
+		expect(stepKinds(['stalled'])).toEqual(['download_stalled']);
+		const row = groupDownloads([{ ID: 1, At: '2026-10-01T10:00:00Z', Kind: 'download_stalled', Data: {} } as unknown as EventRecord])[0];
+		expect(filterVerb(row, { word: 'Stalled', icon: 'waiting', tone: 'wait' }).word).toBe('Stalled');
+	});
+
 	it('gives a row with no title its own line, and the details the same step', () => {
 		const sign = one(ev('signed_in'));
 		expect(rowExtra(sign, rowStep(sign), undefined, 'Maya signed in')).toBe('Maya signed in');
@@ -167,7 +192,7 @@ describe('search look rows', () => {
 		expect(whoMatches(ai, 'holyarrs')).toBe(false);
 		expect(whoMatches(ai, 'people')).toBe(false);
 		expect(rowStep(one(ai)).label).toBe('Asked');
-		expect(rowStep(one(ev('ai_ask_approved'))).label).toBe('Approved');
+		expect(rowStep(one(ev('ai_ask_approved'))).label).toBe('Request approved');
 		expect(rowStep(one(ev('ai_ask_turned_down'))).label).toBe('Turned down');
 		const bad = one(ev('ai_action_failed', { Data: { error: 'not allowed for this key' } }));
 		expect(rowStep(bad).failed).toBe(true);

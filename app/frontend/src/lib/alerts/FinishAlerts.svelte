@@ -7,11 +7,13 @@
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import Button from '#lib/ui/Button.svelte';
 	import Field from '#lib/ui/Field.svelte';
+	import LoadError from '#lib/ui/LoadError.svelte';
 	import type { AlertView } from '#lib/core/types.ts';
 	import { alertForm, alertMissing, missingFields, missingWords } from './finish.ts';
 
 	type Typed = Record<string, string>;
 	let waiting = $state<AlertView[]>([]);
+	let loadError = $state('');
 	let typed = $state<Record<number, Typed>>({});
 	let busy = $state(0);
 	let result = $state<Record<number, { ok: boolean; text: string }>>({});
@@ -19,10 +21,11 @@
 	async function load() {
 		try {
 			const all = (await api.get<{ alerts: AlertView[] }>('/alerts')).alerts ?? [];
+			loadError = '';
 			// One that was turned on here stays in the list, so its "is on" line shows.
 			waiting = all.filter((a) => (!a.enabled && alertMissing(a)) || waiting.some((w) => w.id === a.id));
-		} catch {
-			waiting = [];
+		} catch (e) {
+			loadError = message(e);
 		}
 	}
 	onMount(load);
@@ -91,7 +94,9 @@
 	}
 </script>
 
-{#if waiting.length}
+{#if loadError && !waiting.length}
+	<LoadError hasData={false} message={loadError} onretry={load} />
+{:else if waiting.length}
 	<SettingsCard id="finish-alerts" title={t('settings.alerts.finishTitle')} description={t('settings.alerts.finishLead')}>
 		<ul class="fa" data-testid="finish-alerts">
 			{#each waiting as a (a.id)}
@@ -119,7 +124,7 @@
 
 <style>
 	.fa { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-	.fa-row { padding: 14px 16px; border-radius: 16px; background: var(--surface-2); border: 1px solid var(--line); }
+	.fa-row { padding: 14px 16px; border-radius: var(--r-panel); background: var(--surface-2); border: 1px solid var(--line); }
 	.fa-head { margin: 0; display: flex; flex-wrap: wrap; gap: 4px 10px; font: var(--t-callout); color: var(--text); }
 	.fa-sub { color: var(--text-muted); font: var(--t-footnote); align-self: center; }
 	.fa-acts { margin-top: var(--s-3); flex-wrap: wrap; }

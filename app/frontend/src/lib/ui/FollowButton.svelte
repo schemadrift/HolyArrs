@@ -2,7 +2,7 @@
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	// Follow toggle for a title or artist, synced with the server.
 	import ActionButton from './ActionButton.svelte';
-	import { followHint, followLabel, followPath, setFollow, type FollowTarget } from './follow.ts';
+	import { followLabel, followPath, setFollow, type FollowTarget } from './follow.ts';
 	import { api, message } from '../core/api.ts';
 	import { toasts } from '../core/toasts.svelte.ts';
 
@@ -14,17 +14,27 @@
 	// A local title id wins; otherwise the tmdb id is used, and artists have no target.
 	const target = $derived<FollowTarget | null>(titleId ? { titleId } : tmdb ? { tmdb, kind: kind === 'movie' ? 'movie' : 'show' } : null);
 
-	// Reset to off, then load the real state; a failed lookup stays off.
+	// Another title starts off until its real state is in; a live update asks again for the same one, and the bell stays as it is until then.
+	let shownFor = '';
+	// Only the newest answer counts: not one asked for before another read or before the bell was pressed.
+	let turn = 0;
 	$effect(() => {
-		const t = target;
-		on = false;
-		if (t) api.get<{ following: boolean }>(followPath(t)).then((r) => (on = r.following), () => {});
+		const path = target ? followPath(target) : '';
+		const mine = ++turn;
+		if (path !== shownFor) on = false;
+		shownFor = path;
+		if (path) api.get<{ following: boolean }>(path).then((r) => mine === turn && (on = r.following), () => {});
 	});
 
 	async function flip() {
 		busy = true;
 		try {
-			if (target) on = await setFollow(api, target, !on);
+			if (!target) return;
+			const path = followPath(target);
+			const now = await setFollow(api, target, !on);
+			if (!target || followPath(target) !== path) return;
+			on = now;
+			turn++;
 		} catch (err) {
 			toasts.push(t('ui.followButton.couldntUpdate'), 'fail', { body: message(err) });
 		} finally {
@@ -33,4 +43,4 @@
 	}
 </script>
 
-<ActionButton icon="bell" pill label={followLabel(on)} title={followHint(kind, on, !titleId)} pressed={on} {busy} onclick={flip} data-testid="follow" />
+<ActionButton icon={on ? 'bellOn' : 'bell'} label={followLabel(on)} pressed={on} {busy} onclick={flip} data-testid="follow" />

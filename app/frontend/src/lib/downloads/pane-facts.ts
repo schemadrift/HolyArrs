@@ -10,10 +10,11 @@ import type { UsenetView } from './usenet.ts';
 import { ago, dateTime, duration, percent } from '../core/format.ts';
 import type { DownloadRow } from '../core/types.ts';
 import { historyStatus } from './sections.ts';
-import { stageOf } from './status-tabs.ts';
+import { didFail, stageOf } from './status-tabs.ts';
 
 // A failed download's whole reason: the row cuts it to fit and a tooltip is out of reach on touch.
-const failedFact = (r: DownloadRow, im: ImportRecord | undefined): Fact | null => (stageOf(r) === 'failed' ? { k: say('downloads.fact.status'), v: historyStatus(r, im).text, tid: 'dl-info-status', wrap: true } : null);
+const failed = (r: DownloadRow) => stageOf(r) === 'failed' || didFail(r);
+const failedFact = (r: DownloadRow, im: ImportRecord | undefined): Fact | null => (failed(r) ? { k: say('downloads.fact.status'), v: historyStatus(r, im).text, tid: 'dl-info-status', wrap: true } : null);
 
 export type PaneTab = (typeof TORRENT_TABS)[number] | (typeof USENET_TABS)[number];
 
@@ -25,11 +26,15 @@ export type Peer = { address: string; client: string; progress: number; speed: n
 export type Det = { id: number; detail?: Detail; files?: TFile[]; filesErr?: string; trackers?: Tracker[]; peers?: Peer[]; swarmErr?: string; usenet?: UsenetView; usenetErr?: string };
 export type Fact = { k: string; v: string; tid?: string; path?: boolean; wrap?: boolean };
 
-// The detail tabs follow the download's kind: a torrent has peers and trackers, a Usenet job its servers. Usenet steps sit at the top of its Log.
+// The detail tabs follow the download's kind: a torrent has peers and trackers, a Usenet job its servers, any other network neither. Usenet steps sit at the top of its Log.
 export const TORRENT_TABS = ['Info', 'Files', 'Peers', 'Trackers', 'Log'] as const;
 
 export const USENET_TABS = ['Info', 'Servers', 'Log'] as const;
-export const tabsOf = (r: DownloadRow): readonly PaneTab[] => (protocolOf(r) === 'torrent' ? TORRENT_TABS : USENET_TABS);
+const OTHER_TABS = ['Info', 'Log'] as const;
+export function tabsOf(r: DownloadRow): readonly PaneTab[] {
+	const p = protocolOf(r);
+	return p === 'torrent' ? TORRENT_TABS : p === 'usenet' ? USENET_TABS : OTHER_TABS;
+}
 
 export const mmss = (n: number) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 export const PRIOS: { v: number; label: string }[] = [{ v: 0, get label() { return say('downloads.prio.skip'); } }, { v: 1, get label() { return say('downloads.prio.normal'); } }, { v: 6, get label() { return say('downloads.prio.high'); } }, { v: 7, get label() { return say('downloads.prio.max'); } }];
@@ -60,9 +65,11 @@ export const calmErr = () => say('downloads.pf.calm');
 
 export function infoGroups(r: DownloadRow, d: Detail | undefined, im?: ImportRecord): { cap: string; rows: Fact[] }[] {
 	const t = d?.torrent;
-	const speed = t?.speed ?? r.speed ?? 0;
-	const up = t?.up_speed ?? r.up_speed ?? 0;
-	const eta = t?.eta ?? r.eta ?? 0;
+	// A failed download is not moving: the last speed and time left it had would say it still is.
+	const still = failed(r);
+	const speed = still ? 0 : (t?.speed ?? r.speed ?? 0);
+	const up = still ? 0 : (t?.up_speed ?? r.up_speed ?? 0);
+	const eta = still ? 0 : (t?.eta ?? r.eta ?? 0);
 	const size = t?.size || r.size || 0;
 	const seeding = (t ? t.downloaded >= t.size && t.size > 0 : false) || r.progress >= 1;
 	const got = t ? say('downloads.pf.of', { a: bytes(t.downloaded), b: bytes(t.size) }) : r.size ? say('downloads.pf.of', { a: bytes((r.size * percent(r.progress)) / 100), b: bytes(r.size) }) : '';
@@ -106,7 +113,8 @@ export function usenetGroups(r: DownloadRow, d: Detail | undefined, im: ImportRe
 	const f = (k: string, v: string | false | undefined | null, tid?: string, path?: boolean): Fact | null => (v ? { k, v, tid, path } : null);
 	const done = r.progress >= 1;
 	const got = r.size ? (done ? bytes(r.size) : say('downloads.pf.of', { a: bytes((r.size * percent(r.progress)) / 100), b: bytes(r.size) })) : '';
-	const transfer = [failedFact(r, im), f(done ? say('downloads.pf.size') : say('downloads.pf.downloaded'), got), f(say('downloads.pf.down'), r.speed ? `${bytes(r.speed)}/s` : ''), f(say('downloads.pf.timeLeft'), !done && r.eta ? duration(r.eta) : '')];
+	const still = failed(r);
+	const transfer = [failedFact(r, im), f(done ? say('downloads.pf.size') : say('downloads.pf.downloaded'), got), f(say('downloads.pf.down'), !still && r.speed ? `${bytes(r.speed)}/s` : ''), f(say('downloads.pf.timeLeft'), !still && !done && r.eta ? duration(r.eta) : '')];
 	const dates = [f(say('downloads.pf.posted'), r.posted_at ? say('downloads.pf.ago', { age: shortAge(r.posted_at) }) : ''), f(say('downloads.pf.added'), dateTime(r.started_at)), f(say('downloads.pf.done'), dateTime(r.finished_at))];
 	const folder = placedFolder(im) || r.path;
 	const where = [f(say('downloads.pf.release'), r.name, 'dl-info-release', true), f(say('downloads.col.proto'), d?.downloader || r.downloader), f(say('downloads.col.category'), r.category), f(say('downloads.pf.folder'), folder, undefined, true), f(say('downloads.col.requested'), shownPerson(d?.requested_by || r.requested_by), 'dl-info-asker')];

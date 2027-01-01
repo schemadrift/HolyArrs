@@ -3,7 +3,9 @@ package discover
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/parts"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/mediaservers"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
@@ -33,7 +36,7 @@ func (h *Handlers) LoadedDetails(kind, id string) *metadata.Details {
 // KidLimited counts one TMDB search, lookup or details page of a Kid
 // against the Explore minute limit; true when it answered 429.
 func (h *Handlers) KidLimited(w http.ResponseWriter, r *http.Request) bool {
-	if h.KidMax(r) == "" || h.Cache.Allow(h.UserID(r), time.Now()) {
+	if h.KidMax(r).Max == "" || h.Cache.Allow(h.UserID(r), time.Now()) {
 		return false
 	}
 	w.Header().Set("Retry-After", "60")
@@ -45,7 +48,7 @@ func (h *Handlers) KidLimited(w http.ResponseWriter, r *http.Request) bool {
 // sign-in, and a Kid's is never reused without asking again. Others get
 // cache ("" for none).
 func (h *Handlers) Caching(w http.ResponseWriter, r *http.Request, cache string) {
-	webserver.CacheHeaders(w, cache, h.KidMax(r) != "")
+	webserver.CacheHeaders(w, cache, h.KidMax(r).Limited())
 }
 
 // KindsOn are the asked kinds whose part is on.
@@ -89,7 +92,19 @@ func (h *Handlers) LibraryJoin(ctx context.Context, it metadata.DiscoverItem, me
 		v.Genres = []string{}
 	}
 	db := h.Store.Read()
-	err := db.QueryRowContext(ctx, "SELECT id FROM titles WHERE kind = ? AND state != 'removed' AND json_extract(source_ids, '$.tmdb') = ?",
+	if id, ok := metadata.LibraryCard(it.TMDBID); ok {
+		// Built from the Library: when its title is gone, so is the card.
+		err := db.QueryRowContext(ctx, "SELECT id FROM titles WHERE kind = ? AND state != 'removed' AND id = ?", it.Kind, id).Scan(&v.TitleID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return v, true, nil
+		}
+		if err == nil {
+			v.InLibrary = true
+			v.Fresh, err = h.CardFresh(ctx, it, id)
+		}
+		return v, false, err
+	}
+	err := db.QueryRowContext(ctx, "SELECT id FROM titles WHERE kind = ? AND state != 'removed' AND json_extract(source_ids, '$.tmdb') = ? AND "+mediafiles.TrustedTMDBSQL,
 		it.Kind, it.TMDBID).Scan(&v.TitleID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return v, false, err
@@ -102,7 +117,7 @@ func (h *Handlers) LibraryJoin(ctx context.Context, it metadata.DiscoverItem, me
 		return v, false, err
 	}
 	var never int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM never_add WHERE kind = ? AND json_extract(source_ids, '$.tmdb') = ?",
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM never_add WHERE kind = ? AND json_extract(source_ids, '$.tmdb') = ? AND NOT "+mediafiles.CopiedTMDB(""),
 		it.Kind, it.TMDBID).Scan(&never); err != nil {
 		return v, false, err
 	}
@@ -121,7 +136,7 @@ func (h *Handlers) DropNeverAdd(ctx context.Context, items []metadata.DiscoverIt
 	if err != nil {
 		return nil, err
 	}
-	rows, err := h.Store.Read().QueryContext(ctx, "SELECT kind, json_extract(source_ids, '$.tmdb') FROM never_add WHERE kind IN ('movie', 'show') AND json_extract(source_ids, '$.tmdb') IS NOT NULL")
+	rows, err := h.Store.Read().QueryContext(ctx, "SELECT kind, json_extract(source_ids, '$.tmdb') FROM never_add WHERE kind IN ('movie', 'show') AND json_extract(source_ids, '$.tmdb') IS NOT NULL AND NOT "+mediafiles.CopiedTMDB(""))
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +235,7 @@ func (h *Handlers) discoverRow(w http.ResponseWriter, r *http.Request) {
 			webserver.Fail(w, http.StatusNotFound, "no such Title")
 			return
 		}
-		ref = t.SourceIDs["tmdb"]
+		ref = t.TrustedTMDB()
 		kinds = h.KindsOn(t.Kind)
 		if (t.Kind != "movie" && t.Kind != "show") || (kind != "" && kind != t.Kind) || ref == "" {
 			kinds = nil
@@ -304,6 +319,7 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 	// Details kept before titles carried their texts are read again now
 	// for a person who reads another language than English.
 	lang := metadata.TextLanguage(r)
+	var fromPlugin bool
 	text, textKnown := keptText(r.Context(), h.Metadata, kind, id, lang)
 	if cached && e.Details != nil && time.Since(e.At) >= DetailsTTL(e) && textKnown {
 		// Stale but kept: served now, refreshed in the background.
@@ -323,17 +339,27 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 			text, _ = keptText(r.Context(), h.Metadata, kind, id, lang)
 		// A kept page asked again only for its texts stays, in English.
 		case !(cached && (e.Details != nil || StaleOK(err))):
-			Fail(w, err)
-			return
+			fb, ok := h.libraryDetails(r.Context(), kind, id)
+			if !ok {
+				Fail(w, err)
+				return
+			}
+			// Not kept, and marked partial: the page asks again once the
+			// metadata server is back.
+			e, fromPlugin = Entry{At: time.Now(), Details: fb}, true
 		}
 	}
 	max := h.KidMax(r)
-	if max != "" {
+	if max.Hides(kind) {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	if max.Limited() {
 		rating, inLibrary := h.LibraryRating(r.Context(), kind, id)
 		if !inLibrary {
 			rating = e.Details.Rating
 		}
-		if !metadata.RatingAllows(max, kind, rating) {
+		if !max.Allows(kind, rating) {
 			webserver.Fail(w, http.StatusForbidden, metadata.AboveLimit)
 			return
 		}
@@ -343,6 +369,12 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		webserver.Internal(w, "discover", err)
 		return
+	}
+	if !never && kind == "show" && head.TitleID != 0 {
+		if never, err = ownedShowNeverAdd(r.Context(), h.Store.Read(), head.TitleID); err != nil {
+			webserver.Internal(w, "discover", err)
+			return
+		}
 	}
 	similar, err := h.JoinItems(r.Context(), h.KidItems(r.Context(), max, e.Details.Similar, 0), me, len(e.Details.Similar))
 	if err != nil {
@@ -356,7 +388,7 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 	if det.People == nil {
 		det.People = []metadata.DetailPerson{}
 	}
-	if src, ok := metadata.TitleLogoerFor(r.Context(), h.Metadata); ok && readerLogo(r.Context(), src, &det, kind, id, lang) {
+	if src, ok := metadata.TitleLogoerFor(r.Context(), h.Metadata); ok && !fromPlugin && readerLogo(r.Context(), src, &det, kind, id, lang) {
 		kept := *e.Details
 		kept.Logos = det.Logos
 		h.Cache.Put(key, Entry{At: e.At, Details: &kept})
@@ -401,6 +433,13 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 		}
 		quality = QualityWord(res.Int64)
 	}
+	var held *serverCopyView
+	if head.TitleID == 0 && len(head.OwnedOn) > 0 {
+		if held, err = h.serverCopy(r.Context(), kind, id); err != nil {
+			webserver.Internal(w, "discover", err)
+			return
+		}
+	}
 	hidden, hides, err := h.titleHides(r, e.Details.DiscoverItem)
 	if err != nil {
 		webserver.Internal(w, "discover", err)
@@ -419,9 +458,11 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 		InLibrary  bool                    `json:"in_library"`
 		TitleID    int64                   `json:"title_id,omitempty"`
 		OwnedOn    []string                `json:"owned_on,omitempty"`
+		ServerCopy *serverCopyView         `json:"server_copy,omitempty"`
 		Ask        *requests.AskBrief      `json:"ask"`
 		NeverAdd   bool                    `json:"never_add"`
-	}{Details: det, Hidden: hidden, Hides: hides, Quality: quality, Streaming: streaming, Collection: coll, Similar: similar, InLibrary: head.InLibrary, TitleID: head.TitleID, OwnedOn: head.OwnedOn, Ask: head.Ask, NeverAdd: never})
+		Partial    bool                    `json:"partial,omitempty"`
+	}{Details: det, Hidden: hidden, Hides: hides, Quality: quality, Streaming: streaming, Collection: coll, Similar: similar, InLibrary: head.InLibrary, TitleID: head.TitleID, OwnedOn: head.OwnedOn, ServerCopy: held, Ask: head.Ask, NeverAdd: never, Partial: fromPlugin})
 }
 
 // rowCardArt gives a title page row its card pictures and logos from the
@@ -429,9 +470,16 @@ func (h *Handlers) metadataDetails(w http.ResponseWriter, r *http.Request) {
 // titles without a pick for the paced filler.
 func (h *Handlers) rowCardArt(r *http.Request, items []ItemView) {
 	h.FillCardArt(r, items)
+	lang := metadata.TextLanguage(r)
 	var missing []engine.Item
 	for _, v := range items {
-		if v.CardArt.Logo == "" && v.CardArt.Art == "" {
+		// For non-English requests, FillCardArt may have served an English fallback;
+		// QueueCardItems skips rows that already have a fresh pick in lang.
+		if lang != "en" {
+			if (v.Kind == "movie" || v.Kind == "show") && v.TMDBID != "" {
+				missing = append(missing, engine.Item{Kind: v.Kind, TMDBID: v.TMDBID, Backdrop: v.Backdrop})
+			}
+		} else if v.CardArt.Logo == "" && v.CardArt.Art == "" {
 			missing = append(missing, engine.Item{Kind: v.Kind, TMDBID: v.TMDBID, Backdrop: v.Backdrop})
 		}
 	}
@@ -516,12 +564,16 @@ func (h *Handlers) metadataMoreFrom(w http.ResponseWriter, r *http.Request) {
 		h.Cache.Put(key, e)
 	}
 	max := h.KidMax(r)
-	if max != "" {
+	if max.Hides(kind) {
+		webserver.Fail(w, http.StatusNotFound, "not found")
+		return
+	}
+	if max.Limited() {
 		rating, inLibrary := h.LibraryRating(r.Context(), kind, id)
 		if !inLibrary {
 			rating = e.Details.Rating
 		}
-		if !metadata.RatingAllows(max, kind, rating) {
+		if !max.Allows(kind, rating) {
 			webserver.Fail(w, http.StatusForbidden, metadata.AboveLimit)
 			return
 		}
@@ -569,7 +621,7 @@ func (h *Handlers) metadataSeason(w http.ResponseWriter, r *http.Request) {
 		webserver.Fail(w, http.StatusNotImplemented, "Explore is not available here")
 		return
 	}
-	if max := h.KidMax(r); max != "" {
+	if max := h.KidMax(r); max.Limited() {
 		rating, inLibrary := h.LibraryRating(r.Context(), "show", id)
 		if !inLibrary {
 			d, ok := metadata.DiscovererFor(r.Context(), h.Metadata)
@@ -590,7 +642,7 @@ func (h *Handlers) metadataSeason(w http.ResponseWriter, r *http.Request) {
 			}
 			rating = e.Details.Rating
 		}
-		if !metadata.RatingAllows(max, "show", rating) {
+		if !max.Allows("show", rating) {
 			webserver.Fail(w, http.StatusForbidden, metadata.AboveLimit)
 			return
 		}
@@ -719,4 +771,26 @@ func (c *reviewCache) GetReviews(key string) (*metadata.ReviewPage, time.Time, b
 
 func (c *reviewCache) PutReviews(key string, p *metadata.ReviewPage) {
 	c.Cache.Put(key, Entry{At: time.Now(), Reviews: p})
+}
+
+// ownedShowNeverAdd says whether a show in the Library is on the Never-add
+// list by any of its ids, as adding and asking check: an entry brought over
+// from an old app may hold only a TVDB id (#2258). Only the title page asks,
+// so rows of cards keep their one TMDB lookup.
+func ownedShowNeverAdd(ctx context.Context, db database.Querier, titleID int64) (bool, error) {
+	var raw string
+	if err := db.QueryRowContext(ctx, "SELECT source_ids FROM titles WHERE id = ?", titleID).Scan(&raw); err != nil {
+		return false, err
+	}
+	var all map[string]any
+	if err := json.Unmarshal([]byte(raw), &all); err != nil {
+		return false, nil
+	}
+	ids := map[string]string{}
+	for k, v := range all {
+		if v != nil {
+			ids[k] = fmt.Sprint(v)
+		}
+	}
+	return library.ShowOnNeverAdd(ctx, db, ids)
 }

@@ -5,6 +5,7 @@
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import AdminLinkButton from '#lib/ui/AdminLinkButton.svelte';
 	import { MoveSkeleton, MoveSteps, PasswordCheck, StepFoot, ReadSheet, type ReadAnswer, type SavedKey, ItemsSheet, type SheetRow, type ShowList, ReadStep, ChooseStep, BeforeSheet, MoveStep, DoneStep, createFollower, appName, bringDownloaders, readSnapshots, BroughtList, type Brought, asStep, leaveFolders, latestPerInstance, buckets, countWords, extraProblems, folderProblem, moveTotal, plural, rulesFrom, running, seasonsShows, stepGate, usedByMoves, type AppKind, type Line, type Move, type Names, type PathRule, type PersonChoice, type Plan, type Report, type Snapshot, type Step } from '#lib/migrate/index.ts';
@@ -51,9 +52,8 @@
 		window.addEventListener('holyarrs:reauth', onReauth);
 		return () => window.removeEventListener('holyarrs:reauth', onReauth);
 	});
-	$effect(() => {
-		passwordFlow.settle();
-	});
+	onMount(() => passwordFlow.watchClosed(() => readOpen));
+	$effect(() => passwordFlow.settle());
 	let loaded = $state(false);
 	let loadError = $state('');
 	let movesError = $state('');
@@ -568,7 +568,8 @@
 		const m = current;
 		if (!m) return;
 		picked = m.snapshots.filter((id) => snapshots.some((s) => s.id === id));
-		people = { ...people, ...((m.choices?.people ?? {}) as Record<string, PersonChoice>) };
+		const before = Object.entries((m.choices?.people ?? {}) as Record<string, PersonChoice>);
+		people = { ...people, ...Object.fromEntries(before.filter(([, v]) => v !== 'admin' || session.s.role !== 'admin')) }; // only the owner makes admins
 		// The move's other choices too: the groups it left out and its folders.
 		skip = [...(m.choices?.skip ?? skip)];
 		noFormats = !!m.choices?.no_formats; names = m.choices?.names ?? 'keep';
@@ -620,10 +621,10 @@
 	const railFill = $derived(step === 'move' && moveRunning ? progress : 0.5);
 </script>
 
-<svelte:head>{#if !embedded}<title>{t('settings.move.title')} · HolyArrs</title>{/if}</svelte:head>
+<svelte:head>{#if !embedded}<title>{t('core.settings.move.label')} · HolyArrs</title>{/if}</svelte:head>
 
 {#if !embedded}
-	<PageHeader title={t('settings.move.title')} subtitle={t('settings.move.subtitle')} />
+	<PageHeader title={t('core.settings.move.label')} subtitle={t('settings.move.subtitle')} />
 {/if}
 
 {#if !loaded}
@@ -631,6 +632,7 @@
 {:else if loadError}
 	<LoadError hasData={false} message={loadError} onretry={load} />
 {:else}
+	{#if step === 'choose'}<span hidden data-unsaved></span>{/if}
 	{#if !embedded}<MoveSteps {step} busy={railBusy} fill={railFill} locked={moveRunning && step === 'move'} onpick={back} />{/if}
 	{#if passwordFlow.mustSetPw && !passwordFlow.pwSheet}
 		<SettingsCard id="move-password" title={passwordFlow.pwStale ? t('ui.confirm.confirmItSYou') : t('settings.move.setPasswordFirst')} icon="shield">
@@ -748,12 +750,11 @@
 		{#if forgetError}<p class="form-error" role="alert">{forgetError}</p>{/if}
 	</form>
 	{#snippet footer()}
-		<Button onclick={() => (forgetOpen = false)}>{t('settings.move.cancel')}</Button>
-		<Button variant="destructive" type="submit" form="move-forget-form" busy={forgetBusy}>{t('settings.move.remove')}</Button>
+		<FormActions save={t('settings.move.remove')} danger form="move-forget-form" busy={forgetBusy} oncancel={() => (forgetOpen = false)} cancelLabel={t('settings.move.cancel')} />
 	{/snippet}
 </Sheet>
 
-<Sheet bind:open={passwordFlow.pwSheet} title={passwordFlow.pwStale ? t('ui.confirm.confirmItSYou') : t('settings.move.setPasswordFirst')} size="sm">
+<Sheet bind:open={passwordFlow.pwSheet} onclose={() => (passwordFlow.resumeMove = false)} title={passwordFlow.pwStale ? t('ui.confirm.confirmItSYou') : t('settings.move.setPasswordFirst')} size="sm">
 	<PasswordCheck flow={passwordFlow} submit={t('settings.move.setPasswordMove')} oneCol />
 </Sheet>
 
@@ -780,8 +781,7 @@
 		<p class="small muted">{fromApps ? t('settings.move.from', { apps: fromApps }) + ' ' : ''}{embedded ? t('settings.move.undoLaterEmbedded') : t('settings.move.undoLaterPage')}</p>
 	</form>
 	{#snippet footer()}
-		<Button onclick={() => (confirmMove = false)}>{t('settings.move.cancel')}</Button>
-		<Button variant="primary" type="submit" form="move-confirm-form">{t('settings.move.move')}</Button>
+		<FormActions save={t('settings.move.move')} form="move-confirm-form" oncancel={() => (confirmMove = false)} cancelLabel={t('settings.move.cancel')} />
 	{/snippet}
 </Sheet>
 
@@ -790,8 +790,7 @@
 		<p class="small muted">{t('settings.move.undoNote')}</p>
 	</form>
 	{#snippet footer()}
-		<Button onclick={() => (confirmUndo = false)}>{t('settings.move.cancel')}</Button>
-		<Button variant="destructive" type="submit" form="move-undo-form" disabled={undoing}>{t('settings.move.undoMove')}</Button>
+		<FormActions save={t('settings.move.undoMove')} danger form="move-undo-form" disabled={undoing} oncancel={() => (confirmUndo = false)} cancelLabel={t('settings.move.cancel')} />
 	{/snippet}
 </Sheet>
 

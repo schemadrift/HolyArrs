@@ -25,6 +25,10 @@ type rig struct {
 func newRig(t *testing.T, grants map[string][]string) *rig {
 	b := newTestBroker(grants)
 	h := &Handlers{Reg: NewRegistry(b), ValidScope: func(s string) bool { return strings.Contains(s, ".") }}
+	h.Viewer = func(r *http.Request) func() (webserver.Caller, bool) {
+		who, ok := webserver.From(r.Context())
+		return func() (webserver.Caller, bool) { return who, ok }
+	}
 	alive := map[string]context.CancelFunc{}
 	ctxs := map[string]context.Context{}
 	h.Reg.Alive = func(p string) context.Context {
@@ -109,6 +113,61 @@ func TestWidgetDeclareAndShowTable(t *testing.T) {
 	}
 }
 
+func TestWidgetLinksRecheckedOnServe(t *testing.T) {
+	g := newRig(t, map[string][]string{"server": {"pages.home-widget"}})
+	approved := true
+	g.h.HostOK = func(plugin, host string) bool { return approved && host == "fs.home.arpa:8191" }
+	body := `{"title":"Server","rows":[{"value":"1","text":"Now on","sub":"media server","link":"http://fs.home.arpa:8191/"},{"text":"Library","link":"/library/movies"}]}`
+	if w := g.do(plug("server"), "PUT", "/api/v1/plugin-hooks/home-widget", body); w.Code != http.StatusNoContent {
+		t.Fatal(w.Code, w.Body)
+	}
+	get := func() []Widget {
+		w := g.do(owner, "GET", "/api/v1/plugin-widgets", "")
+		var out struct{ Widgets []Widget }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &out) != nil {
+			t.Fatalf("widgets: %d %s", w.Code, w.Body)
+		}
+		return out.Widgets
+	}
+	// The owner approves the website: the external link survives, the
+	// internal link untouched.
+	ws := get()
+	if len(ws) != 1 || len(ws[0].Rows) != 2 || ws[0].Rows[0].Link != "http://fs.home.arpa:8191/" || ws[0].Rows[1].Link != "/library/movies" {
+		t.Fatalf("approved: %d widgets, %+v", len(ws), ws)
+	}
+	// The owner removes the website after the widget was sent: the row
+	// stays on Home, only its link is blanked.
+	approved = false
+	ws = get()
+	if len(ws) != 1 || len(ws[0].Rows) != 2 {
+		t.Fatalf("refused: %+v", ws)
+	}
+	if ws[0].Rows[0].Link != "" {
+		t.Errorf("a removed website still links: %q", ws[0].Rows[0].Link)
+	}
+	if ws[0].Rows[0].Text != "Now on" || ws[0].Rows[0].Value != "1" || ws[0].Rows[0].Sub != "media server" {
+		t.Errorf("the row lost its other fields: %+v", ws[0].Rows[0])
+	}
+	if ws[0].Rows[1].Link != "/library/movies" {
+		t.Errorf("the internal link changed: %q", ws[0].Rows[1].Link)
+	}
+	// The blanking is only what is shown: the stored link stays, so the row
+	// links again when the owner approves the website again.
+	approved = true
+	ws = get()
+	if ws[0].Rows[0].Link != "http://fs.home.arpa:8191/" {
+		t.Errorf("the stored link was lost by the re-check: %+v", ws[0].Rows[0])
+	}
+	// A link that is neither a page nor a parseable website is blanked too,
+	// even while the owner approves hosts.
+	approved = true
+	g.h.Reg.setWidget("server", Card{Title: "Server", Rows: []CardRow{{Text: "Weird", Link: "not a link"}}})
+	ws = get()
+	if len(ws) != 1 || ws[0].Rows[0].Link != "" {
+		t.Errorf("an unparseable link survived: %+v", ws)
+	}
+}
+
 func TestUsersNamesOnly(t *testing.T) {
 	g := newRig(t, map[string][]string{"bot": {"requests.users.read"}})
 	g.h.Users = func(context.Context) ([]User, error) { return []User{{ID: 2, Name: "Ann"}}, nil }
@@ -153,6 +212,12 @@ func TestStreamLinkTable(t *testing.T) {
 	if rec.Code != http.StatusPartialContent || rec.Body.String() != "234" {
 		t.Fatalf("range: %d %q", rec.Code, rec.Body)
 	}
+	if corp := rec.Header().Get("Cross-Origin-Resource-Policy"); corp != "same-origin" {
+		t.Errorf("a stream left same-origin: %q", corp)
+	}
+	if aco := rec.Header().Get("Access-Control-Allow-Origin"); aco != "" {
+		t.Errorf("a stream is open to other origins: %q", aco)
+	}
 	g.h.Reg.Drop("player")
 	rec = httptest.NewRecorder()
 	g.mux.ServeHTTP(rec, asViewer(httptest.NewRequest("GET", out.URL, nil)))
@@ -182,6 +247,9 @@ func TestPluginPageSandboxedAndBridged(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "text/html; charset=utf-8" {
 		t.Errorf("type %q", ct)
 	}
+	if corp := rec.Header().Get("Cross-Origin-Resource-Policy"); corp != "cross-origin" {
+		t.Errorf("page CORP %q", corp)
+	}
 	for _, bad := range []string{"/api/v1/plugin-page-files/nope/index.html", strings.Replace(out.URL, "index.html", "../x.html", 1)} {
 		rec = httptest.NewRecorder()
 		g.mux.ServeHTTP(rec, httptest.NewRequest("GET", bad, nil))
@@ -196,6 +264,7 @@ func TestPluginPageSandboxedAndBridged(t *testing.T) {
 		}
 		return nil
 	}
+	g.h.Access = func(string, string) (string, bool) { return "everyone", false }
 	var ran []string
 	g.h.AsPlugin = func(pl string, r *http.Request) (*http.Response, error) {
 		ran = append(ran, pl+" "+r.Method+" "+r.URL.Path)

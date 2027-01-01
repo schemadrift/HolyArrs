@@ -1,13 +1,16 @@
 <script lang="ts">
 	import Words from '#lib/ui/Words.svelte';
+	import { copyText } from '#lib/ui/clipboard.ts';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { SkSettings } from '#lib/ui/sk/index.ts';
 	import SettingsCard from '#lib/ui/SettingsCard.svelte';
 	import PageHeader from '#lib/ui/PageHeader.svelte';
 	import Button from '#lib/ui/Button.svelte';
+	import FormActions from '#lib/ui/FormActions.svelte';
 	import LoadError from '#lib/ui/LoadError.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
+	import { formOpenings } from '#lib/ui/sheet-form.ts';
 	import { DEFAULT_MCP_GROUPS, MCP_GROUPS, aiKeyBody, aiKeyGroupsBody, aiURL, isAIKey, type McpGroup } from '#lib/ai/index.ts';
 	import { onMount, tick } from 'svelte';
 	import { api, ApiError } from '#lib/core/api.ts';
@@ -35,16 +38,16 @@
 	let revokeBusy = $state(false);
 	let editing = $state<ApiKey | null>(null);
 	let editOpen = $state(false);
+	const edits = formOpenings(() => editOpen, () => editGroups);
 	let editGroups = $state<string[]>([]);
 	let editBusy = $state(false);
 
 	const isOwner = $derived(session.s.role === 'owner');
-	const canEdit = $derived(session.s.role === 'owner' || session.s.role === 'admin');
 	const url = $derived(typeof window === 'undefined' ? '/api/v1/mcp' : aiURL(window.location.origin, getBase()));
 	const aiKeys = $derived(keys.filter(isAIKey));
 
 	function keyNote(e: unknown): string {
-		return e instanceof ApiError && e.status === 403 ? t('settings.ai.signInKeys') : message(e);
+		return e instanceof ApiError && e.status === 403 && e.body?.code === 'reauth' ? t('settings.ai.signInKeys') : message(e);
 	}
 
 	async function load() {
@@ -129,6 +132,8 @@
 	}
 
 	function askEdit(k: ApiKey) {
+		edits.opened();
+		editBusy = false;
 		editing = k;
 		editGroups = [...(k.mcp_groups ?? [])];
 		editOpen = true;
@@ -139,21 +144,24 @@
 		const k = editing;
 		if (!k || editBusy) return;
 		editBusy = true;
+		const sent = edits.sent();
 		try {
 			const r = await api.put<{ mcp_groups: string[] }>(`/auth/keys/${k.id}`, aiKeyGroupsBody(editGroups));
 			keys = keys.map((x) => (x.id === k.id ? { ...x, mcp_groups: r.mcp_groups } : x));
-			editOpen = false;
+			if (sent.shown()) editOpen = false;
+			// The same one opened again before the answer: show what was saved, not what was there before.
+			else if (!editBusy && editing?.id === k.id && sent.reopened()) askEdit({ ...k, mcp_groups: r.mcp_groups });
 			toasts.push(t('settings.ai.groupsSaved', { name: k.label }), 'ok');
 		} catch (err) {
 			toasts.push(t('settings.ai.groupsSaveFailed', { name: k.label }), 'fail', { body: keyNote(err) });
 		} finally {
-			editBusy = false;
+			if (sent.latest()) editBusy = false;
 		}
 	}
 
 	async function copy(text: string) {
 		try {
-			await navigator.clipboard.writeText(text);
+			if (!(await copyText(text))) throw new Error('copy');
 			toasts.push(t('settings.ai.textCopied'), 'ok');
 		} catch {
 			toasts.push(t('settings.ai.copyFailed'), 'fail', { body: t('settings.ai.selectInstead') });
@@ -181,7 +189,7 @@
 	{/if}
 {/snippet}
 
-<svelte:head><title>{t('settings.ai.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.ai.label')} · HolyArrs</title></svelte:head>
 
 <PageHeader title={t('settings.ai.title')} />
 
@@ -230,11 +238,11 @@
 					{#each aiKeys as k (k.id)}
 						<li>
 							<div class="grow">
-								<div class="name">{k.label} <span class="mono xs muted">{k.hint}</span></div>
-								{#if k.mcp_groups}<div class="xs muted" data-testid="ai-key-groups">{t('settings.ai.canDo', { list: groupShort(k) || t('settings.ai.groupNone') })}</div>{/if}
+								<div class="name">{k.label} <span class="mono xs muted">{k.hint}</span>{#if k.owner}{' '}<span class="xs muted">· {t('arrapi.keys.of', { owner: k.owner })}</span>{/if}</div>
+								<div class="xs muted" data-testid="ai-key-groups">{t('settings.ai.canDo', { list: groupShort(k) || t('settings.ai.groupNone') })}</div>
 								<div class="xs muted">{t('settings.ai.made', { date: date(k.created_at) })} · {k.last_used_at ? t('settings.ai.lastUsed', { ago: ago(k.last_used_at) }) : t('settings.ai.neverUsed')}</div>
 							</div>
-							{#if canEdit && k.mcp_groups}<Button variant="plain" type="button" data-testid="ai-key-edit" aria-label={t('settings.ai.editName', { name: k.label })} onclick={() => askEdit(k)}>{t('settings.ai.edit')}</Button>{/if}
+							<Button variant="plain" type="button" data-testid="ai-key-edit" aria-label={t('settings.ai.editName', { name: k.label })} onclick={() => askEdit(k)}>{t('settings.ai.edit')}</Button>
 							<Button variant="destructive" type="button" onclick={() => askRevoke(k)}>{t('settings.ai.revoke')}</Button>
 						</li>
 					{/each}
@@ -263,8 +271,8 @@
 		{/if}
 	</SettingsCard>
 
-	<Sheet bind:open={editOpen} size="sm" title={editing ? t('settings.ai.editName', { name: editing.label }) : t('settings.ai.edit')} description={t('settings.ai.editDesc')}>
-		<form onsubmit={saveEdit}>
+	<Sheet bind:open={editOpen} placement="center" size="lg" title={editing ? t('settings.ai.editName', { name: editing.label }) : t('settings.ai.edit')} description={t('settings.ai.editDesc')}>
+		<form id="ai-key-edit" onsubmit={saveEdit}>
 			<fieldset class="groups" data-testid="ai-key-edit-form">
 				<legend>{t('settings.ai.groupsLegend')}</legend>
 				{#each MCP_GROUPS as g (g)}
@@ -274,18 +282,19 @@
 					</label>
 				{/each}
 			</fieldset>
-			<div class="confirm-actions">
-				<Button variant="plain" type="button" onclick={() => (editOpen = false)}>{t('settings.ai.keepIt')}</Button>
-				<Button type="submit" disabled={editBusy} aria-busy={editBusy}>{t('settings.ai.saveGroups')}</Button>
-			</div>
 		</form>
+		{#snippet footer()}<FormActions save={t('settings.ai.saveGroups')} form="ai-key-edit" busy={editBusy} oncancel={() => (editOpen = false)} cancelLabel={t('settings.ai.keepIt')} />{/snippet}
 	</Sheet>
 
-	<Sheet bind:open={revokeOpen} size="sm" title={revoking ? t('settings.ai.revokeName', { name: revoking.label }) : t('settings.ai.revoke')} description={t('settings.ai.revokeDesc')}>
-		<div class="confirm-actions">
-			<Button variant="plain" type="button" onclick={() => (revokeOpen = false)}>{t('settings.ai.keepIt')}</Button>
-			<Button variant="destructive" type="button" disabled={revokeBusy} onclick={() => revoking && void revoke(revoking)}>{t('settings.ai.revoke')}</Button>
-		</div>
+	<Sheet bind:open={revokeOpen} size="sm" title={revoking ? t('settings.ai.revokeName', { name: revoking.label }) : t('settings.ai.revoke')}>
+		{#if revoking}
+			<p>
+				<span class="mono">{revoking.hint}</span>
+				{#if revoking.owner}{' · '}{t('arrapi.keys.of', { owner: revoking.owner })}{/if}
+			</p>
+		{/if}
+		<p class="hint">{t('settings.ai.revokeDesc')}</p>
+		{#snippet footer()}<FormActions oncancel={() => (revokeOpen = false)} cancelLabel={t('settings.ai.keepIt')}>{#snippet primary()}<Button variant="destructive" type="button" disabled={revokeBusy} onclick={() => revoking && void revoke(revoking)}>{t('settings.ai.revoke')}</Button>{/snippet}</FormActions>{/snippet}
 	</Sheet>
 {/if}
 
@@ -302,7 +311,7 @@
 <style>
 	.facts {
 		margin: var(--s-3) 0 0;
-		padding-left: 1.2em;
+		padding-inline-start: 1.2em;
 		display: grid;
 		gap: 4px;
 	}
@@ -352,18 +361,11 @@
 		flex-wrap: wrap;
 		margin-top: var(--s-2);
 	}
-	.confirm-actions {
-		display: flex;
-		justify-content: flex-end;
-		flex-wrap: wrap;
-		gap: 8px;
-		margin-top: 6px;
-	}
 	/* AI address card: no divider between a label and its value. */
 	:global(#ai-connect > .body) { gap: 8px !important; padding-top: 16px !important; padding-bottom: 18px !important; }
 	:global(#ai-connect > .body > :not(.notice)) { box-shadow: none !important; padding-block: 0 !important; }
 	/* The notice keeps the house notice box: its own padding, a gap above, the info icon. */
 	:global(#ai-connect > .body > .notice) { margin: 4px 18px 0 !important; align-items: center; }
 	.addr-label { margin-top: 0; font: 600 15px/1.3 var(--font-ui); }
-	.addr { flex: 1; padding: 10px 14px; border-radius: 12px; font-size: 14px; }
+	.addr { flex: 1; padding: 10px 14px; border-radius: var(--r-card); font-size: 14px; }
 </style>

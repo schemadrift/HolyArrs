@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { editForm, withoutEditing } from '#lib/ui/edit-in-place.ts';
+	import Sheet from '#lib/ui/Sheet.svelte';
+	import { firstField, formOpenings } from '#lib/ui/sheet-form.ts';
 	import { ask } from '#lib/ui/ask.svelte.ts';
 	import { t } from '#lib/core/i18n/i18n.svelte.ts';
 	import { SkSettings } from '#lib/ui/sk/index.ts';
@@ -13,7 +14,7 @@
 	import TestTag from '#lib/ui/TestTag.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
 	import EmptyState from '#lib/ui/EmptyState.svelte';
-	import { LanguageWants as WishEditor, langName, type CleanSteps, accountMissing, accountWords, kindCovers, siteBody, siteForm, siteState, translatorBody, wishProblem, type Language, type Translator, type TranslatorForm, type SiteForm, type SiteKind, type SiteView, type SubtitleSettings } from '#lib/subtitles/index.ts';
+	import { LanguageWants as WishEditor, langChoices, langName, type CleanSteps, accountMissing, accountWords, kindCovers, siteBody, siteForm, siteState, translatorBody, wishProblem, type Language, type Translator, type TranslatorForm, type SiteForm, type SiteKind, type SiteView, type SubtitleSettings } from '#lib/subtitles/index.ts';
 	import { onMount } from 'svelte';
 	import { testCount } from '#lib/core/test-tag.ts';
 	import { api } from '#lib/core/api.ts';
@@ -76,6 +77,8 @@
 	}
 
 	let editing = $state<SiteView | null>(null);
+	let formOpen = $state(false); // `editing` is let go only once the sheet has closed
+	const forms = formOpenings(() => formOpen, () => form);
 	let isNew = $state(false);
 	let form = $state<SiteForm | null>(null);
 	let formError = $state('');
@@ -127,7 +130,7 @@
 	async function saveSettings(e: SubmitEvent) {
 		e.preventDefault();
 		if (!settings) return;
-		setError = wishProblem(settings.languages);
+		setError = wishProblem(settings.languages) || wishProblem(settings.show_languages ?? []);
 		if (setError) return;
 		setBusy = true;
 		try {
@@ -195,7 +198,9 @@
 	function startAdd() {
 		const k = kinds.find((x) => !x.needs_account && !x.later && !x.default_off) ?? kinds.find((x) => !x.later);
 		if (!k) return;
-		isNew = true;
+		forms.opened();
+		busy = false;
+		isNew = formOpen = true;
 		editing = { ID: 0 } as SiteView;
 		form = siteForm(k);
 		formError = '';
@@ -208,14 +213,18 @@
 	function startChange(s: SiteView) {
 		const k = kindOf(s.kind);
 		if (!k) return;
+		forms.opened();
+		busy = false;
 		isNew = false;
 		editing = s;
 		form = siteForm(k, s);
 		formError = '';
+		formOpen = true;
 	}
 
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!formOpen) return;
 		if (!form) return;
 		if (needs.length) {
 			formError = t('settings.subtitles.needsAccount', { fields: needs.map((n) => accountWords[n].toLowerCase()).join(t('settings.subtitles.and')) });
@@ -223,18 +232,23 @@
 		}
 		busy = true;
 		formError = '';
+		const sent = forms.sent();
+		const name = form.name.trim();
 		try {
 			const body = siteBody(form);
 			const saved = isNew ? await api.post<SiteView>('/subtitle-sites', body) : await api.put<SiteView>(`/subtitle-sites/${editing!.ID}`, body);
 			toasts.push(t('settings.subtitles.siteSaved', { name: saved.name }), 'ok');
-			editing = null;
-			form = null;
+			if (sent.shown()) formOpen = false;
 			await loadSites();
+			// The same one opened again before the answer: show what was saved, not what was there before.
+			const now = sites.find((s) => s.ID === saved.ID);
+			if (now && !busy && editing?.ID === now.ID && sent.reopened()) startChange(now);
 			await test(saved);
 		} catch (err) {
-			formError = message(err);
+			if (sent.shown()) formError = message(err);
+			else toasts.push(t('ui.form.saveFailed', { name }), 'fail', { body: message(err) });
 		} finally {
-			busy = false;
+			if (sent.latest()) busy = false;
 		}
 	}
 
@@ -274,7 +288,7 @@
 	}
 </script>
 
-<svelte:head><title>{t('settings.subtitles.title')} · HolyArrs</title></svelte:head>
+<svelte:head><title>{t('core.settings.subtitles.label')} · HolyArrs</title></svelte:head>
 
 <PageHeader title={t('settings.subtitles.title')} />
 
@@ -285,9 +299,32 @@
 {:else if settings}
 	{#if error}<LoadError hasData message={error} onretry={load} />{/if}
 	<form class="sc-form" id="subtitle-form" onsubmit={saveSettings} aria-label={t('settings.subtitles.defaultLangs')}>
-		<SettingsCard id="lang-card" title={t('settings.subtitles.defaultLangs')} description={t('settings.subtitles.defaultLangsDesc')}>
-			<WishEditor bind:wants={settings.languages} {langs} id="def" translate={trReady} />
-			{#if settings.languages.length}<p class="xs muted hint-block">
+		<SettingsCard id="lang-card" title={t('settings.subtitles.defaultLangs')} description={t('settings.subtitles.defaultLangsDesc')} advancedName={t('settings.subtitles.defaultLangsAdvanced')}>
+			<!-- Same rows as every card: name on the left, controls and their hint on the right. -->
+			<label class="checkline">
+				<input type="checkbox" bind:checked={settings.search_movies} data-testid="subtitle-search-movies" />
+				<span><b>{t('settings.subtitles.searchMovies')}</b></span>
+			</label>
+			<label class="checkline">
+				<input type="checkbox" bind:checked={settings.search_shows} data-testid="subtitle-search-shows" />
+				<span><b>{t('settings.subtitles.searchShows')}</b></span>
+			</label>
+			<!-- A list for a kind that is not searched would do nothing, so it hides; its languages are kept. -->
+			{#if settings.search_movies || (settings.search_shows && !settings.show_languages)}
+				{#if settings.show_languages && settings.search_shows}<p><b>{t('settings.subtitles.movies')}</b></p>{/if}
+				<WishEditor bind:wants={settings.languages} {langs} id="def" translate={trReady} />
+			{/if}
+			{#if settings.search_movies && settings.search_shows}
+				<label class="checkline">
+					<input type="checkbox" checked={!!settings.show_languages} onchange={(e) => (settings!.show_languages = e.currentTarget.checked ? settings!.languages.map((w) => ({ ...w })) : null)} data-testid="subtitle-shows-own" />
+					<span><b>{t('settings.subtitles.showsOwn')}</b></span>
+				</label>
+			{/if}
+			{#if settings.show_languages && settings.search_shows}
+				<p><b>{t('settings.subtitles.shows')}</b></p>
+				<WishEditor bind:wants={settings.show_languages} {langs} id="def-shows" translate={trReady} />
+			{/if}
+			{#if settings.languages.length || settings.show_languages?.length}<p class="xs muted hint-block">
 				<b>{t('settings.subtitles.hiLabel')}</b> {t('settings.subtitles.hiText')}
 				<b>{t('settings.subtitles.forcedLabel')}</b> {t('settings.subtitles.forcedText')}
 			</p>{/if}
@@ -368,11 +405,12 @@
 				<h2 id="h-sites" class="h2">{t('settings.subtitles.sites')}</h2>
 				<p class="small muted">{t('settings.subtitles.sitesNote')}</p>
 			</div>
-			{#if !editing && sites.length}<Button icon="plus" variant="primary" type="button" onclick={startAdd}>{t('settings.subtitles.add')}</Button>{/if}
+			{#if sites.length}<Button icon="plus" variant="primary" type="button" onclick={startAdd}>{t('settings.subtitles.add')}</Button>{/if}
 		</div>
 
+		<Sheet bind:open={formOpen} keepTyped title={isNew || !editing ? t('settings.subtitles.add') : t('settings.subtitles.change', { name: editing.name })} placement="center" size="lg" onclose={() => ((editing = null), (form = null))}>
 		{#if editing && form}
-			<form class="card" use:editForm={isNew ? null : editing.ID} onsubmit={save} aria-labelledby="h-site-form">
+			<form class="card" use:firstField onsubmit={save} aria-labelledby="h-site-form">
 				<h3 id="h-site-form" class="h3">{isNew ? t('settings.subtitles.add') : t('settings.subtitles.change', { name: editing.name })}</h3>
 				{#if isNew}
 					<fieldset class="group">
@@ -396,7 +434,7 @@
 						<input id="st-prio" class="input narrow" type="number" min="1" max="100" bind:value={form.priority} />
 					</Field>
 				</div>
-				<Field id="st-url" label={t('settings.subtitles.address')} style="margin-top: var(--s-4)">
+				<Field id="st-url" label={t('settings.subtitles.address')}>
 					<input id="st-url" class="input mono" bind:value={form.url} autocomplete="off" spellcheck="false" placeholder={form.kind === 'plugin' ? 'plugin://whisper-subtitles' : undefined} required />
 				</Field>
 				{#if formKind?.needs_account}
@@ -419,7 +457,7 @@
 						{/each}
 					</fieldset>
 				{/if}
-				<details class="more">
+				<details class="more" data-testid="site-limits">
 					<summary>{t('settings.subtitles.limits')}</summary>
 					<div class="two">
 						<Field id="st-gap" label={t('settings.subtitles.gap')}>
@@ -450,20 +488,21 @@
 				</label>
 				{#if formError}<p class="form-error" role="alert">{formError}</p>{/if}
 				<div class="row" style="margin-top: var(--s-5)">
+					<Button type="button" onclick={() => (formOpen = false)}>{t('settings.subtitles.cancel')}</Button>
 					<Button variant="primary" type="submit" disabled={busy || !form.name.trim() || !form.url.trim()} aria-busy={busy}>{t('settings.subtitles.save')}</Button>
-					<Button type="button" onclick={() => ((editing = null), (form = null))}>{t('settings.subtitles.cancel')}</Button>
 				</div>
 			</form>
 		{/if}
+		</Sheet>
 
-		{#if sites.length === 0 && !editing}
+		{#if sites.length === 0}
 			<EmptyState compact icon="subtitle" title={t('settings.subtitles.none')} text={t('settings.subtitles.noneText')} action={{ label: t('settings.subtitles.add'), icon: 'plus', onclick: startAdd }} />
 		{:else}
-			<ul class="list">
-				{#each withoutEditing(sites, editing?.ID, (x) => x.ID) as s (s.ID)}
+			<ul class="list item-cards">
+				{#each sites as s (s.ID)}
 					{@const k = kindOf(s.kind)}
 					{@const st = siteState(s, k, dateTime)}
-					<li class="card" data-testid="subtitle-site" data-edit-row={s.ID}>
+					<li class="card item-card" data-testid="subtitle-site">
 						<div class="head">
 							<span class="ic"><Icon name="subtitle" /></span>
 							<div class="grow">
@@ -475,14 +514,14 @@
 						<p class="small" data-testid="subtitle-site-text">{st.text}</p>
 						<p class="xs muted">
 							{k?.name ?? s.kind} · {k ? kindCovers(k) : ''} · {t('settings.subtitles.priorityN', { n: s.priority })}
-							{#if k?.needs_account} · {s.has_account ? t('settings.subtitles.accountSaved') : t('settings.subtitles.accountNotSet')}{/if}
-							{#if s.allow_local_network} · {t('settings.subtitles.mayReach')}{/if}
-							{#if s.limits.downloads_per_day} · {t('settings.subtitles.downloadsToday', { n: s.downloads_today, max: s.limits.downloads_per_day })}{/if}
+							{#if k?.needs_account}{' · '}{s.has_account ? t('settings.subtitles.accountSaved') : t('settings.subtitles.accountNotSet')}{/if}
+							{#if s.allow_local_network}{' · '}{t('settings.subtitles.mayReach')}{/if}
+							{#if s.limits.downloads_per_day}{' · '}{t('settings.subtitles.downloadsToday', { n: s.downloads_today, max: s.limits.downloads_per_day })}{/if}
 						</p>
 						{#if results[s.ID]}
 							<div class="testline" data-testid="subtitle-site-test"><TestTag ok={results[s.ID].ok} text={results[s.ID].text} app={k?.name} extra={results[s.ID].ok ? testCount(results[s.ID].text) : ''} />{#if !results[s.ID].ok}<span class="small bad-text">{results[s.ID].text}</span>{/if}</div>
 						{/if}
-						<div class="row actions">
+						<div class="row actions item-acts">
 							<Button type="button" disabled={testing === s.ID} aria-busy={testing === s.ID} onclick={() => test(s)} aria-label={t('settings.subtitles.testName', { name: s.name })}>{t('settings.subtitles.test')}</Button>
 							<!-- A saved site whose kind is no longer offered can only be tested or removed. -->
 							{#if k}
@@ -491,7 +530,7 @@
 								{:else}
 									<Button type="button" onclick={() => setPaused(s, true)} aria-label={t('settings.subtitles.pauseName', { name: s.name })}>{t('settings.subtitles.pause')}</Button>
 								{/if}
-								<Button type="button" data-edit-change onclick={() => startChange(s)} aria-label={t('settings.subtitles.changeName', { name: s.name })}>{t('settings.subtitles.changeButton')}</Button>
+								<Button type="button" onclick={() => startChange(s)} aria-label={t('settings.subtitles.changeName', { name: s.name })}>{t('settings.subtitles.changeButton')}</Button>
 							{/if}
 							<Button type="button" onclick={() => remove(s)} aria-label={t('settings.subtitles.removeName', { name: s.name })}>{t('settings.subtitles.remove')}</Button>
 						</div>
@@ -502,14 +541,14 @@
 	</section>
 
 	<div class="sc-form sub-more">
-		<SettingsCard id="when-to-look" title={t('settings.subtitles.whenToLook')} description={t('settings.subtitles.whenToLookDesc')}>
+		<SettingsCard id="when-to-look" title={t('settings.subtitles.whenToLook')} description={t('settings.subtitles.whenToLookDesc')} advancedName={t('settings.subtitles.whenToLookAdvanced')}>
 			<label class="checkline">
 				<input id="better-subs" form="subtitle-form" type="checkbox" bind:checked={settings.better} />
 				<span><b>{t('settings.subtitles.better')}</b><br /><span class="hint">{t('settings.subtitles.betterHint')}</span></span>
 			</label>
 			{#snippet advanced()}
 			<div class="two">
-				<Field id="s-hours" label={t('settings.subtitles.searchHours')}>
+				<Field id="s-hours" label={t('settings.subtitles.searchHours')} unit={t('health.unit.hours')}>
 					<input id="s-hours" form="subtitle-form" class="input narrow" type="number" min="1" max="168" bind:value={settings!.search_hours} />
 				</Field>
 				<Field id="s-batch" label={t('settings.subtitles.batch')} hint={t('settings.subtitles.batchHint')}>
@@ -522,10 +561,10 @@
 				</label>
 				{#if settings!.better}
 					<div class="two">
-						<Field id="b-hours" label={t('settings.subtitles.everyHours')}>
+						<Field id="b-hours" label={t('settings.subtitles.everyHours')} unit={t('health.unit.hours')}>
 							<input id="b-hours" form="subtitle-form" class="input narrow" type="number" min="6" max="168" bind:value={settings!.better_hours} />
 						</Field>
-						<Field id="b-days" label={t('settings.subtitles.lastDays')}>
+						<Field id="b-days" label={t('settings.subtitles.lastDays')} unit={t('health.unit.days')}>
 							<input id="b-days" form="subtitle-form" class="input narrow" type="number" min="0" max="30" bind:value={settings!.better_days} />
 						</Field>
 					</div>
@@ -535,7 +574,7 @@
 	</div>
 	<MoreOptions>
 		<div class="sc-form">
-			<SettingsCard id="inside-video" title={t('settings.subtitles.inside')}>
+			<SettingsCard id="inside-video" title={t('settings.subtitles.inside')} advancedName={t('settings.subtitles.insideAdvanced')}>
 				<label class="checkline">
 					<input id="embedded" form="subtitle-form" type="checkbox" bind:checked={settings.use_built_in} />
 					<span><b>{t('settings.subtitles.countInside')}</b><br /><span class="hint">{t('settings.subtitles.countInsideHint')}</span></span>
@@ -554,13 +593,13 @@
 					</Field>
 				{/snippet}
 			</SettingsCard>
-			<SettingsCard id="clean-subs" title={t('settings.subtitles.clean')} description={t('settings.subtitles.cleanDesc')}>
+			<SettingsCard id="clean-subs" title={t('settings.subtitles.clean')} description={t('settings.subtitles.cleanDesc')} advancedName={t('settings.subtitles.cleanAdvanced')}>
 				<div class="clean-for">
 					<Field id="clean-lang" label={t('settings.subtitles.cleanRow')} hint={cleanLang === '*' ? t('settings.subtitles.cleanEveryHint') : ''}>
 						<select id="clean-lang" class="input narrow" value={cleanLang} onchange={(e) => pickCleanLang(e.currentTarget.value)} data-testid="clean-lang">
 							{#each cleanRows as code (code)}<option value={code}>{cleanRowName(code)}</option>{/each}
 							<optgroup label={t('settings.subtitles.cleanAddLang')}>
-								{#each langs.filter((l) => !cleanRows.includes(l.code)) as l (l.code)}<option value={l.code}>{l.name}</option>{/each}
+								{#each langChoices(langs).filter((l) => !cleanRows.includes(l.code)) as l (l.code)}<option value={l.code}>{l.name}</option>{/each}
 							</optgroup>
 						</select>
 					</Field>
@@ -590,13 +629,13 @@
 					</div>
 				{/snippet}
 			</SettingsCard>
-			<SettingsCard id="sync-fix" title={t('settings.subtitles.syncFix')} description={t('settings.subtitles.syncFixDesc')}>
+			<SettingsCard id="sync-fix" title={t('settings.subtitles.syncFix')} description={t('settings.subtitles.syncFixDesc')} advancedName={t('settings.subtitles.syncFixAdvanced')}>
 				<p class="small muted">
 					{t('settings.subtitles.syncNote')}
 				</p>
 				{#snippet advanced()}
 					<div class="three">
-						<Field id="sy-step" label={t('settings.subtitles.shift')}>
+						<Field id="sy-step" label={t('settings.subtitles.shift')} unit={t('health.unit.ms')}>
 							<input id="sy-step" form="subtitle-form" class="input narrow" type="number" min="10" max="60000" bind:value={settings!.sync_step_ms} />
 						</Field>
 						<Field id="sy-from" label={t('settings.subtitles.fpsFrom')}>
@@ -662,10 +701,10 @@
 	.sites-sec {
 		margin-top: 0;
 	}
-	/* The heading reads like every section heading: small and grey, its note beside it. */
-	.sites-head > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; padding: 0 6px; }
-	.sites-head .h2 { color: var(--text-muted); font: 600 13px/1.2 var(--font-ui); letter-spacing: 0.02em; }
-	.sites-head p { margin: 0; color: var(--text-muted); font: 400 12px/1.2 var(--font-ui); }
+	/* The sites have a heading over their cards, as Folders heads each kind's folders: the name, its note under it, on the start edge. */
+	.sites-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+	.sites-head .h2 { color: var(--text); font: 600 18px/1.3 var(--font-ui); letter-spacing: normal; }
+	.sites-head p { margin: 0; color: var(--text-muted); font: 400 13px/1.4 var(--font-ui); }
 	.sites-head {
 		display: flex;
 		justify-content: space-between;
@@ -734,11 +773,15 @@
 			flex-direction: column;
 		}
 	}
-	/* No languages yet: the note and Add a language share one row. */
-	:global(#lang-card > .body:has(> .wants > li.none)) { flex-direction: row !important; flex-wrap: wrap; column-gap: 12px; align-items: center; justify-content: space-between; min-height: 64px; }
-	:global(#lang-card > .body:has(> .wants > li.none) > *) { margin: 0 !important; box-shadow: none !important; padding-block: 12px !important; }
-	:global(#lang-card > .body:has(> .wants > li.none) > .add) { padding-inline: 14px !important; }
+	/* Default languages reads top to bottom: toggles, then the list (or its empty note), then Add a language. */
+	:global(.settings-content #lang-card > .body) { display: flex !important; flex-direction: column !important; flex-wrap: nowrap !important; align-items: stretch !important; }
 	:global(#lang-card .add .ui-btn) { white-space: nowrap; }
 	/* With languages listed: Add a language sits with the rows (no line above it) and keeps room before the line below. */
 	:global(.settings-content #lang-card > .body > .add) { box-shadow: none !important; padding-bottom: 14px; }
+	/* Default languages reads top to bottom like the other cards: each toggle its own row, the hint and the list under it. */
+	.stack { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+	.kinds-toggles { display: flex; flex-wrap: wrap; gap: 8px 28px; }
+	.stack { width: 100%; align-items: flex-start !important; justify-content: flex-start !important; }
+	.stack :global(.wants), .stack :global(.wants *) { text-align: start; justify-content: flex-start; }
+	.stack :global(.wants), .stack :global(.add) { margin: 0; text-align: start; }
 </style>

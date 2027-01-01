@@ -39,6 +39,10 @@ import (
 // handlers holds every module Handlers the router serves.
 type handlers struct {
 	s services
+	// healthDB shares one look at the database between health tools (healthz.go).
+	healthDB healthCheck
+	// configAPI serves a config file's writes (config_file.go); set by routes.
+	configAPI http.Handler
 	// media serves the media server routes (mediaservers).
 	media *mediaservers.Handlers
 	// titles serves the extras and wiki routes (metadata).
@@ -64,7 +68,7 @@ type handlers struct {
 	// disc serves the Explore rows, details and reviews routes (internal/discover).
 	disc *discover.Handlers
 	// status keeps the Settings status answer for 30 seconds.
-	status health.StatusCache
+	status *health.StatusCache
 	// serviceTop keeps the per-service top lists for 12 hours.
 	serviceTop discover.ServiceTopCache
 	// watchOn keeps each title's TMDB watch providers per region a day.
@@ -92,7 +96,7 @@ type handlers struct {
 func buildHandlers(s services) *handlers {
 	accounts.SetViewKeyCheck(discover.ExploreViewKeyOK)
 	s.fill()
-	a := &handlers{s: s, media: &mediaservers.Handlers{Store: s.Store, Vault: s.Secrets, Linker: s.Media,
+	a := &handlers{s: s, status: &s.Health.Status, media: &mediaservers.Handlers{Store: s.Store, Vault: s.Secrets, Linker: s.Media,
 		AskedBy: func(ctx context.Context) (map[int64][]int64, error) {
 			return requests.AskersByTitle(ctx, s.Store.Read())
 		}, Cleanup: s.Cleanup}}
@@ -107,7 +111,14 @@ func buildHandlers(s services) *handlers {
 	a.mf = &mediafiles.Handlers{Deps: mediafiles.Deps{Store: s.Store, Queue: s.Queue, Metadata: s.Metadata, KidMax: a.kidMax, RouteUsable: routeUsable}}
 	a.mf.DetailsRating = a.detailsRating
 	a.mf.KindShown = a.kindShown
-	a.mf.TitleBatch = discover.WithLookupMemo
+	a.mf.TitleBatch = func(ctx context.Context, ts []mediafiles.Title) (context.Context, error) {
+		sel := mediafiles.SelectTitleIDs(ts)
+		ctx, err := discover.WithTitleFacts(discover.WithLookupMemo(ctx), s.Store.Read(), sel)
+		if err != nil {
+			return ctx, err
+		}
+		return a.tv().WithTitleBatch(ctx, sel)
+	}
 	md := s.Metadata
 	mediafiles.TitleNamer = func(kind, tmdbID, lang string) string {
 		if md == nil {
@@ -156,7 +167,15 @@ func buildHandlers(s services) *handlers {
 	}
 	a.mf.AlbumNames = a.albumNames
 	a.mf.TitleView = func(ctx context.Context, t mediafiles.Title) (any, error) { return a.titleView(ctx, t) }
-	a.mf.CardArt = a.explore.Cards.Library
+	a.mf.FillTitleViews = func(r *http.Request, ts []mediafiles.Title, views []any) {
+		fill := discover.LibraryViewFiller(r, a.s.Metadata, &a.explore.Cards, ts)
+		for i := range views {
+			if v, ok := views[i].(TitleView); ok {
+				fill(&v, ts[i])
+				views[i] = v
+			}
+		}
+	}
 	a.watchOn.Metadata = s.Metadata
 	a.signin.Store, a.signin.Metadata, a.signin.ServeArtwork = s.Store, s.Metadata, library.ServeArtwork
 	a.signin.Artwork = func() *library.ArtworkCache {
@@ -166,6 +185,7 @@ func buildHandlers(s services) *handlers {
 		return a.s.Library.Artwork
 	}
 	a.signin.LibraryArtOn = func(ctx context.Context) bool { return health.SigninLibraryArtOn(ctx, a.s.Store) }
+	a.signin.Discreet = func(ctx context.Context) bool { return health.DiscreetSigninOn(ctx, a.s.Store) }
 	if s.Auth != nil {
 		a.signin.ClientKey = s.Auth.ClientKey
 	}
@@ -220,14 +240,20 @@ func buildHandlers(s services) *handlers {
 		},
 		KindDefaultsFor: a.kindDefaultsFor, TitleID: a.titleID, StateLabels: StateLabels, Trim: func(ctx context.Context, sl map[int64][]EpisodeSlot) {
 			discover.TrimEpisodeSlots(ctx, sl)
-			discover.AddPluginFiles(ctx, a.s.Store.Read(), sl, a.pluginFolderOf())
+			discover.AddPluginFiles(ctx, a.s.Store.Read(), sl, a.pluginFoldersOf())
 		}, LibraryError: library.WriteError})
 	// newTrailers built the music handlers before the trailers and shows existed.
 	mh := a.mh()
 	mh.Trailers, mh.SlotOfTitle, mh.SeasonLabel = a.trailers, a.shows.SlotOfTitle, a.shows.SeasonLabel
 	a.dl = &downloads.Web{Store: s.Store, DLSync: s.DLSync, Downloads: s.Downloads, Live: s.Live, Queue: s.Queue,
 		Secrets: s.Secrets, Auth: s.Auth, Library: s.Library, Metadata: s.Metadata, Search: s.Search,
-		ShowSource: a.shows.ShowSource, AddMovieTitle: a.addMatchedMovie, AddShowTitle: a.addMatchedShow, LibraryError: library.WriteError}
+		ShowSource: a.shows.ShowSource, SeasonNames: shows.SeasonNames, AddMovieTitle: a.addMatchedMovie, AddShowTitle: a.addMatchedShow, LibraryError: library.WriteError}
+	if s.Search != nil && s.Search.SendOutside == nil {
+		dl := a.dl
+		s.Search.SendOutside = func(ctx context.Context, downloaderID int64, protocol, name, link, infoHash string, src domain.Source) (string, error) {
+			return sendOutside(dl.Manager())(ctx, downloaderID, protocol, name, link, infoHash, src)
+		}
+	}
 	a.controls = &setupmod.Handlers{Deps: setupmod.Deps{Store: s.Store, Parts: s.Parts, SafeMode: s.SafeMode, States: s.States, ExitApp: s.ExitApp,
 		TitleAllowed: a.titleAllowed, TestDownloader: a.dl.TestDownloader,
 		TestSource: func(w http.ResponseWriter, r *http.Request) { a.sourceHandlers().TestSource(w, r) },

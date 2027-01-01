@@ -9,6 +9,7 @@ import (
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/webserver"
 
+	"github.com/HolyArrs/holyarrs/app/backend/internal/mediafiles"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/metadata"
 	engine "github.com/HolyArrs/holyarrs/app/backend/internal/suggest"
 )
@@ -49,16 +50,24 @@ func (h *Handlers) exploreTop(w http.ResponseWriter, r *http.Request) {
 			kinds = append(kinds, k)
 		}
 	}
-	genre := ""
+	// genres is the genre per kind: under All a merged movie genre id,
+	// which shows read as their combined genre (Action -> Action & Adventure).
+	genres := map[string]string{}
 	if g := q.Get("genre"); g != "" {
+		gkind := Kinds0(kinds, sw)
 		if sw == "all" {
-			webserver.Fail(w, http.StatusBadRequest, "genre needs type movies or shows")
-			return
+			gkind = "movie"
 		}
-		var gok bool
-		if _, genre, gok = ExploreGenreParam(g, Kinds0(kinds, sw)); !gok {
+		_, genre, gok := ExploreGenreParam(g, gkind)
+		if !gok || (sw == "all" && engine.ShowGenreFor(genre) == "") {
 			webserver.Fail(w, http.StatusBadRequest, "genre must be a TMDB genre id of that type")
 			return
+		}
+		for _, k := range engine.Kinds(sw) {
+			genres[k] = genre
+		}
+		if sw == "all" {
+			genres["show"] = engine.ShowGenreFor(genre)
 		}
 	}
 	if !h.Cache.Allow(h.UserID(r), time.Now()) {
@@ -79,7 +88,7 @@ func (h *Handlers) exploreTop(w http.ResponseWriter, r *http.Request) {
 	src := h.LiveExplore(r.Context())
 	var lists [][]engine.Item
 	for _, k := range kinds {
-		items, err := src.List(r.Context(), engine.Request{List: "weekly", Kind: k, Services: providers, Region: region, Genre: genre, Scope: engine.ScopeShared})
+		items, err := src.List(r.Context(), engine.Request{List: "weekly", Kind: k, Services: providers, Region: region, Genre: genres[k], Scope: engine.ScopeShared})
 		if err != nil {
 			continue
 		}
@@ -144,11 +153,21 @@ func (h *Handlers) exploreGenre(w http.ResponseWriter, r *http.Request) {
 		webserver.Fail(w, http.StatusBadRequest, "genre must be a TMDB genre id of that type")
 		return
 	}
+	// Under All with one part off, the page holds the kind that is on
+	// (otherwise, with Shows off, Action, Adventure, Fantasy and Sci-Fi fail).
+	var kinds []string
 	for _, k := range engine.Kinds(sw) {
-		if len(h.KindsOn(k)) == 0 {
-			webserver.Fail(w, http.StatusNotFound, "that part is off")
-			return
+		if len(h.KindsOn(k)) > 0 {
+			kinds = append(kinds, k)
 		}
+	}
+	if len(kinds) == 0 || (sw != "all" && len(kinds) < len(engine.Kinds(sw))) {
+		webserver.Fail(w, http.StatusNotFound, "that part is off")
+		return
+	}
+	both := sw == "all" && len(kinds) == 2
+	if sw == "all" && kinds[0] == "show" {
+		kind, genre = "show", engine.ShowGenreFor(genre)
 	}
 	if !h.Cache.Allow(h.UserID(r), time.Now()) {
 		w.Header().Set("Retry-After", "60")
@@ -158,7 +177,7 @@ func (h *Handlers) exploreGenre(w http.ResponseWriter, r *http.Request) {
 	st := webserver.NewServerTiming()
 	ctx := r.Context()
 	rows, partial := h.genreBuild(ctx, r, kind, genre)
-	if sw == "all" {
+	if both {
 		more, p2 := h.genreBuild(ctx, r, "show", engine.ShowGenreFor(genre))
 		rows, partial = MergeGenreRows(rows, more), partial || p2
 	}
@@ -220,7 +239,7 @@ func (h *Handlers) genreBuild(ctx context.Context, r *http.Request, kind, genre 
 	now := h.Explore.Now().UTC()
 	lower := strings.ToLower(genre)
 	seed, hasSeed := h.genreSeed(ctx, r, kind, genre)
-	cacheKey := kind + "|" + genre + "|" + h.KidMax(r) + "|" + seed.TMDBID + "|" + now.Format("2006-01-02")
+	cacheKey := kind + "|" + genre + "|" + h.KidMax(r).Max + "|" + seed.TMDBID + "|" + now.Format("2006-01-02")
 	if rows, cached := h.genreRows.Get(cacheKey); cached {
 		return rows, false
 	}
@@ -235,7 +254,7 @@ func (h *Handlers) genreBuild(ctx context.Context, r *http.Request, kind, genre 
 	rows = append(rows, engine.Row{ID: "genre_trending", Type: engine.TypeTrending, Title: "Trending " + lower, Items: trending})
 	rows = append(rows, engine.Row{ID: "genre_best", Type: engine.TypeBest, Title: "Best new " + lower, Items: got[2]})
 	if hasSeed {
-		rows = append(rows, engine.Row{ID: "genre_because", Type: engine.TypeBecauseHave, Title: "Because you have " + seed.Name,
+		rows = append(rows, engine.Row{ID: "genre_because", Type: engine.TypeBecauseHave, Seed: seed.Key(), SeedName: seed.Name, Title: "Because you have " + seed.Name,
 			Items: inGenre(got[len(got)-1])})
 	}
 	rows = append(rows, engine.Row{ID: "genre_classics", Type: engine.TypeClassics, Title: "Top-rated " + lower + " classics", Items: got[3]})
@@ -250,10 +269,11 @@ func (h *Handlers) genreBuild(ctx context.Context, r *http.Request, kind, genre 
 }
 
 // genreSeed is the newest Library title of kind in the genre (a Kid's
-// limit applies).
+// limit applies). A show whose TMDB id is copied is passed over: titles like
+// it would be another show's.
 func (h *Handlers) genreSeed(ctx context.Context, r *http.Request, kind, genre string) (engine.Item, bool) {
 	rows, err := h.Store.Read().QueryContext(ctx, `SELECT json_extract(source_ids, '$.tmdb'), name, rating FROM titles
-		WHERE kind = ? AND state != 'removed' AND json_extract(source_ids, '$.tmdb') IS NOT NULL
+		WHERE kind = ? AND state != 'removed' AND json_extract(source_ids, '$.tmdb') IS NOT NULL AND NOT `+mediafiles.CopiedTMDB("")+`
 		AND EXISTS (SELECT 1 FROM json_each(titles.genres) WHERE value = ?) ORDER BY created_at DESC, id DESC LIMIT 20`, kind, genre)
 	if err != nil {
 		return engine.Item{}, false
@@ -266,7 +286,7 @@ func (h *Handlers) genreSeed(ctx context.Context, r *http.Request, kind, genre s
 		if rows.Scan(&it.TMDBID, &it.Name, &rating) != nil {
 			continue
 		}
-		if max != "" && !metadata.RatingAllows(max, kind, rating) {
+		if !max.Allows(kind, rating) {
 			continue
 		}
 		it.Kind = kind

@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 
 	domain "github.com/HolyArrs/holyarrs/app/backend/internal/core/model"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/importer"
+	"github.com/HolyArrs/holyarrs/app/backend/internal/library"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/database"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/doctor"
@@ -40,6 +42,7 @@ const (
 const (
 	settingGuard = "health_flap_guard"   // runs in a row before an Alert (default 2)
 	settingLowMB = "health_low_space_mb" // warn under this much free space (default 1024)
+	settingFull  = "health_full_days"    // warn when the disk fills within this many days (default 14, 0 off)
 )
 
 // Result is one check's answer about one thing.
@@ -79,7 +82,8 @@ type UpdateState struct {
 
 // Engine runs the checks.
 type Engine struct {
-	Store *database.Store
+	Status StatusCache
+	Store  *database.Store
 	// Version is this program's version, for the update check.
 	Version string
 	// Backups reads the newest backup (nil skips the check).
@@ -99,6 +103,8 @@ type Engine struct {
 	Now func() time.Time
 	// Publish tells the web app the checks changed (may be nil).
 	Publish func(topic string, data any)
+	// IP reads the public addresses (nil skips the check).
+	IP *IPCheck
 	// Trailers reports the trailer lookups (nil skips the check).
 	Trailers func(ctx context.Context) Trailers
 	// PluginTrouble is each plugin whose last import check failed, and why
@@ -119,11 +125,17 @@ type Engine struct {
 	// SavePath is HOLYARRS_SAVE_PATH, the downloads folder HolyArrs may read
 	// ("" means only path pairs).
 	SavePath string
+	// StartedAt is when HolyArrs started. For StartQuiet after it, a Source
+	// or Downloader that cannot be reached shows on the Health page but sends
+	// no Alert (zero: no quiet).
+	StartedAt time.Time
 
-	mu  sync.Mutex
-	low map[string]int64 // folder -> bytes an import needed but could not get
-	run sync.Mutex       // one run at a time
-	wg  sync.WaitGroup   // runs started by LowSpace
+	mu      sync.Mutex
+	low     map[string]int64  // folder -> bytes an import needed but could not get
+	read    map[string]string // folder -> day its free space reading was stored
+	pending map[string]bool   // Recovered checks waiting to start, by group
+	run     sync.Mutex        // one run at a time
+	wg      sync.WaitGroup    // runs started by LowSpace
 }
 
 func (e *Engine) now() time.Time {
@@ -168,7 +180,7 @@ func (e *Engine) LowSpace(ctx context.Context, dir string, free, need int64) {
 	}()
 }
 
-// Wait waits for the runs LowSpace started.
+// Wait waits for the runs LowSpace and Recovered started.
 func (e *Engine) Wait() { e.wg.Wait() }
 
 func (e *Engine) setting(ctx context.Context, key string) string {
@@ -205,7 +217,7 @@ func (e *Engine) update(ctx context.Context) ([]Result, error) {
 // Check runs every check once and returns the results, without storing.
 func (e *Engine) Check(ctx context.Context) ([]Result, error) {
 	var out []Result
-	for _, f := range []func(context.Context) ([]Result, error){e.configFolder, e.folders, e.sources, e.downloaders, e.downloaderKinds, e.sameDownloaders, e.saveFolders, e.waiting, e.clearing, e.backups, e.trailers, e.peopleChecks, e.pluginChecks, e.update} {
+	for _, f := range []func(context.Context) ([]Result, error){e.configFolder, e.folders, e.sources, e.downloaders, e.downloaderKinds, e.sameDownloaders, e.unconfirmedSends, e.saveFolders, e.waiting, e.clearing, e.backups, e.trailers, e.peopleChecks, e.pluginChecks, e.ipCheck, e.update} {
 		rs, err := f(ctx)
 		if err != nil {
 			return nil, err
@@ -231,7 +243,7 @@ func (e *Engine) Probe(ctx context.Context, now time.Time) (bool, any, error) {
 		return true, nil, nil
 	}
 	var rs []Result
-	for _, f := range []func(context.Context) ([]Result, error){e.configFolder, e.folders, e.sources, e.downloaders, e.sameDownloaders, e.saveFolders, e.waiting, e.clearing, e.backups, e.trailers, e.peopleChecks} {
+	for _, f := range []func(context.Context) ([]Result, error){e.configFolder, e.folders, e.sources, e.downloaders, e.sameDownloaders, e.unconfirmedSends, e.saveFolders, e.waiting, e.clearing, e.backups, e.trailers, e.peopleChecks, e.ipCheck} {
 		got, err := f(ctx)
 		if err != nil {
 			return true, nil, err
@@ -324,6 +336,8 @@ func label(kind string) string {
 		return "people check on"
 	case "plugin_import_check":
 		return "import check by plugin"
+	case "ip_check":
+		return "public address of"
 	case "config_folder":
 		return "config folder"
 	case "config_disk":
@@ -405,6 +419,15 @@ func (e *Engine) trailers(ctx context.Context) ([]Result, error) {
 	return []Result{r}, nil
 }
 
+// otherDrive says a Library folder's drive is not the one HolyArrs used before.
+func (e *Engine) otherDrive(ctx context.Context, lf mediafiles.LibraryFolder) bool {
+	lost, err := library.NoteDrive(ctx, e.Store, lf)
+	if err != nil {
+		log.Printf("health: Library folder %s: %v", lf.Path, err)
+	}
+	return lost
+}
+
 func mb(n int64) string { return strconv.FormatInt(n>>20, 10) + " MB" }
 
 // folders checks each movie Library folder: it must be there, and its disk
@@ -421,6 +444,8 @@ func (e *Engine) folders(ctx context.Context) ([]Result, error) {
 	if free == nil {
 		free = importer.FreeSpace
 	}
+	full := e.intSetting(ctx, settingFull, 14, 0, fullFarthest)
+	warned := map[string]bool{} // disks already warned about filling up
 	var out []Result
 	for _, lf := range lfs {
 		id := strconv.FormatInt(lf.ID, 10)
@@ -434,10 +459,15 @@ func (e *Engine) folders(ctx context.Context) ([]Result, error) {
 			r.State, r.Message = Error, "Library folder "+name+" is not a folder"
 		case lf.LookOnly:
 			// look-only: nothing is written there, so writes, hardlinks and room do not matter
+		case e.otherDrive(ctx, lf):
+			r.State, r.Message = Error, "Library folder "+name+" is empty or does not look like the drive used before, so nothing is put there. Check that the disk or share is mounted (in Docker, restart the container after that). If this is the right drive, say so in Settings › Libraries"
 		case lf.Health == "read_only":
 			r.State, r.Message = Error, "HolyArrs cannot write to the Library folder "+name
 		case lf.Health == "no_hardlink" && !lf.CopiesExpected:
 			r.State, r.Message = Warning, "Library folder "+name+" is on another disk or mount than the downloads, so imports are copied, not hardlinked (each file takes its space twice while it seeds); to hardlink, put the downloads and this folder on one disk and one mount"
+		case lf.Health == "unknown" && lf.HealthCheckedAt != nil && !lf.CopiesExpected:
+			// The test could not run, so the downloads may well be on another disk.
+			r.State, r.Message = Warning, "Library folder "+name+": hardlinks from downloads could not be tested, so imports may be copied ("+lf.HealthReason+")"
 		}
 		out = append(out, r)
 		if err != nil || lf.LookOnly {
@@ -446,6 +476,9 @@ func (e *Engine) folders(ctx context.Context) ([]Result, error) {
 		d := Result{Key: "disk_space:" + id, Kind: "disk_space", Subject: name, State: OK}
 		n := free(lf.Path)
 		need, refused := e.refusedIn(lf.Path)
+		if n >= 0 {
+			e.keepReading(ctx, lf.Path, n)
+		}
 		switch {
 		case n < 0:
 			// unknown free space never warns
@@ -455,6 +488,19 @@ func (e *Engine) folders(ctx context.Context) ([]Result, error) {
 			d.State, d.Message = Error, fmt.Sprintf("Only %s are free on %s; imports there are refused under %s", mb(n), name, mb(floor))
 		case n < warn:
 			d.State, d.Message = Warning, fmt.Sprintf("Only %s are free on %s", mb(n), name)
+		}
+		// A disk with several Library folders is warned about once.
+		disk := importer.DiskID(lf.Path)
+		if disk == "" {
+			disk = lf.Path
+		}
+		if d.State == OK && !warned[disk] {
+			if days, ok := daysToFull(ctx, e.Store.Read(), lf.Path, n, e.now()); ok && days <= full {
+				d.State, d.Message = Warning, fmt.Sprintf("The disk holding %s is filling up. Days until it is full at this pace: %d", name, days)
+			}
+		}
+		if d.State != OK {
+			warned[disk] = true
 		}
 		if refused && n >= need+floor {
 			e.mu.Lock()
@@ -509,7 +555,32 @@ func (e *Engine) sources(ctx context.Context) ([]Result, error) {
 		}
 		out = append(out, r)
 	}
-	return out, nil
+	return append(out, sourceCoverage(ss)...), nil
+}
+
+// A recovery can restore the only feed or automatic search before the next full check.
+func sourceCoverage(ss []domain.Source) []Result {
+	var out []Result
+	anyOn, hasAuto, hasFeed := false, false, false
+	for _, s := range ss {
+		if s.State == "enabled" {
+			anyOn = true
+			hasAuto = hasAuto || s.UseFor.AutoSearch
+			hasFeed = hasFeed || s.UseFor.Feed
+		}
+	}
+	// Like the old apps: with Sources on, say when none watch their newest
+	// list or none search on their own, since that half then never runs.
+	// The words match the app's health.check.feed and health.check.auto, so Alerts say the same.
+	if anyOn && !hasFeed {
+		out = append(out, Result{Key: "sources:feed", Kind: "source", Subject: "Indexers", State: Warning,
+			Message: "No enabled Indexer checks for new Releases, so only searches find them. Turn on RSS monitoring for at least one enabled Indexer."})
+	}
+	if anyOn && !hasAuto {
+		out = append(out, Result{Key: "sources:auto", Kind: "source", Subject: "Indexers", State: Warning,
+			Message: "No enabled Indexer is used for automatic searches, so missing titles are never searched for on their own. Turn on Automatic searches for at least one enabled Indexer."})
+	}
+	return out
 }
 
 // downloaders warns about every Downloader that does not answer or turned
@@ -633,7 +704,7 @@ func (e *Engine) configFolder(context.Context) ([]Result, error) {
 }
 
 // backups warns when the newest backup is older than two backup periods
-// (and a day), or the last scheduled backup failed.
+// (and a day), or the last backup it makes by itself failed.
 func (e *Engine) backups(ctx context.Context) ([]Result, error) {
 	if e.Backups == nil {
 		return nil, nil
@@ -645,7 +716,7 @@ func (e *Engine) backups(ctx context.Context) ([]Result, error) {
 		r.State, r.Message = Warning, "The backups folder cannot be read"
 	case b.Off:
 	case b.LastErr != "":
-		r.State, r.Message = Error, "The last scheduled backup failed: "+b.LastErr
+		r.State, r.Message = Error, "The last backup failed: "+b.LastErr
 	case b.Newest.IsZero() && !b.Started:
 		// Right after start: the first scheduled backup is still being made.
 	case b.Newest.IsZero():

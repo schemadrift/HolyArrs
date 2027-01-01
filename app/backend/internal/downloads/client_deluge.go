@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/outbound"
 	"github.com/HolyArrs/holyarrs/app/backend/internal/core/releasename"
@@ -32,12 +33,15 @@ var (
 var delugeStatusKeys = []string{
 	"name", "label", "save_path", "total_wanted", "progress",
 	"download_payload_rate", "upload_payload_rate", "num_seeds", "num_peers", "eta", "state", "is_finished",
+	"move_completed", "move_completed_path", "completed_time",
 }
 
 // Deluge is a Client for the Deluge web JSON-RPC API.
 type Deluge struct {
 	Category string
 	Others   []string // more categories that are also ours
+	// SentWith names the category HolyArrs sent one torrent with (see sentWith).
+	SentWith func(ctx context.Context, id string) string
 
 	base string
 	pass string
@@ -75,6 +79,9 @@ type delugeTorrent struct {
 	ETA                 int64   `json:"eta"`
 	State               string  `json:"state"`
 	Finished            bool    `json:"is_finished"`
+	MoveCompleted       bool    `json:"move_completed"`
+	MoveCompletedPath   string  `json:"move_completed_path"`
+	CompletedTime       float64 `json:"completed_time"`
 }
 
 // NewDeluge returns a client for the Deluge at base, using pass and h.
@@ -174,7 +181,7 @@ func (d *Deluge) Add(ctx context.Context, r AddRequest) (string, error) {
 		}
 	}
 	if r.Skip[expected] {
-		return "", errors.New("the torrent belongs to another download")
+		return "", torrentTaken{expected}
 	}
 	labels, err := d.ready(ctx)
 	if err != nil {
@@ -182,7 +189,7 @@ func (d *Deluge) Add(ctx context.Context, r AddRequest) (string, error) {
 	}
 	if existing, err := d.Get(ctx, expected); err == nil {
 		if r.Skip[existing.ID] {
-			return "", errors.New("the torrent belongs to another download")
+			return "", torrentTaken{expected}
 		}
 		if !sameCategory(existing.Category, r.Category) {
 			return "", fmt.Errorf("deluge torrent %s already belongs to another category", expected)
@@ -237,7 +244,7 @@ func (d *Deluge) List(ctx context.Context, category string) ([]Job, error) {
 	}
 	jobs := make([]Job, 0, len(torrents))
 	for id, torrent := range torrents {
-		if category == "" || torrent.Label == category {
+		if category == "" || sameCategory(torrent.Label, category) {
 			jobs = append(jobs, torrent.job(id))
 		}
 	}
@@ -279,7 +286,7 @@ func (d *Deluge) Remove(ctx context.Context, id string, deleteFiles bool) error 
 		if err != nil {
 			return err
 		}
-		if !sameCategory(job.Category, d.Category) && !hasCategory(d.Others, job.Category) {
+		if !hasCategory(oursFor(ctx, d.SentWith, id, d.Category, d.Others), job.Category) {
 			return errors.New("refusing to remove a torrent outside the configured category")
 		}
 	}
@@ -445,24 +452,25 @@ func (d *Deluge) ready(ctx context.Context) ([]string, error) {
 	return labels, nil
 }
 
-func hasString(items []string, value string) bool {
-	for _, item := range items {
-		if item == value {
-			return true
-		}
-	}
-	return false
-}
-
 func (d *Deluge) ensureLabel(ctx context.Context, labels []string, label string) error {
-	if label == "" || hasString(labels, label) {
+	if label == "" {
 		return nil
 	}
+	// Refused before the torrent is sent. Deluge has no letters outside a to z, and
+	// some of them turn into one in lower case.
+	if _, err := checkCategory(strings.ToLower(label), "deluge"); err != nil || strings.ContainsFunc(label, func(r rune) bool { return r > unicode.MaxASCII }) {
+		return ErrDelugeLabel
+	}
+	if hasCategory(labels, label) {
+		return nil
+	}
+	// Deluge keeps its labels in lower case.
+	label = strings.ToLower(label)
 	if err := d.write(ctx, "label.add", []any{label}, nil); err == nil {
 		return nil
 	} else {
 		var refreshed []string
-		if readErr := d.read(ctx, "label.get_labels", []any{}, &refreshed); readErr == nil && hasString(refreshed, label) {
+		if readErr := d.read(ctx, "label.get_labels", []any{}, &refreshed); readErr == nil && hasCategory(refreshed, label) {
 			return nil
 		}
 		if errors.Is(err, ErrAuth) {
@@ -480,7 +488,8 @@ func (d *Deluge) setLabel(ctx context.Context, id, label string) error {
 	if label == "" {
 		return nil
 	}
-	set := func() error { return d.write(ctx, "label.set_torrent", []any{id, label}, nil) }
+	// Deluge keeps its labels in lower case and set_torrent only knows the stored name.
+	set := func() error { return d.write(ctx, "label.set_torrent", []any{id, strings.ToLower(label)}, nil) }
 	err := set()
 	existing, getErr := d.Get(ctx, id)
 	if getErr == nil && sameCategory(existing.Category, label) {
@@ -527,6 +536,10 @@ func delugeOptions(r AddRequest) map[string]any {
 	if r.SavePath != "" {
 		options["download_location"] = r.SavePath
 	}
+	// Deluge has no seed-time limit; it pauses the torrent at the Source's ratio.
+	if r.SeedGoal != nil && r.SeedGoal.Ratio != nil {
+		options["stop_at_ratio"], options["stop_ratio"] = true, *r.SeedGoal.Ratio
+	}
 	return options
 }
 
@@ -547,9 +560,21 @@ func (t delugeTorrent) job(id string) Job {
 		content = path.Join(t.SavePath, t.Name)
 	}
 	finished := t.Finished && progress >= 1 && content != ""
-	return Job{ID: strings.ToLower(id), Name: t.Name, Category: t.Label, SavePath: t.SavePath, ContentPath: content,
+	moveTo, state, detail := "", delugeState(t.State, finished), t.State
+	if t.MoveCompleted {
+		moveTo = t.MoveCompletedPath
+	}
+	// A finish time in the future (Deluge's clock ahead of ours) holds nothing.
+	if since := time.Since(time.Unix(int64(t.CompletedTime), 0)); state == StateFinished && moveTo != "" && !inFolder(t.SavePath, moveTo) &&
+		t.CompletedTime > 0 && since >= 0 && since < moveWait {
+		// Done, but Deluge moves the files to its completed folder next: import once
+		// they are there, as with qBittorrent's temporary folder. If Deluge removes the
+		// torrent first, the look on disk finds them there (completeOnDisk).
+		state, detail = StateQueued, "moving"
+	}
+	return Job{MoveTo: moveTo, ID: strings.ToLower(id), Name: t.Name, Category: t.Label, SavePath: t.SavePath, ContentPath: content,
 		Size: t.TotalWanted, Progress: progress, Speed: max(t.DownloadPayloadRate, 0), UpSpeed: max(t.UploadPayloadRate, 0), Seeds: max(t.NumSeeds, 0), Peers: max(t.NumPeers, 0), ETA: eta,
-		State: delugeState(t.State, finished), Detail: t.State}
+		State: state, Detail: detail}
 }
 
 func delugeState(state string, finished bool) string {
@@ -627,8 +652,9 @@ func appendDelugeFiles(value any, out *[]File) {
 			if progress > 1 {
 				progress = 1
 			}
+			priority, told := v["priority"].(float64)
 			if name = safeRelName(name); name != "" {
-				*out = append(*out, File{Name: name, Size: int64(size), Progress: progress})
+				*out = append(*out, File{Name: name, Size: int64(size), Progress: progress, Priority: onPriority(!told || priority > 0)})
 			}
 			return
 		}
